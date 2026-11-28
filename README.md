@@ -33,7 +33,8 @@ Chat in the tool window, an editor tab or a detached window. **Open in Window** 
 
 - Add context by dropping files into the composer or choosing **Add to Varro Context** in the editor or Project view.
 - Queue follow-ups while a task runs. On v2, use `/btw` for a side question without interrupting it.
-- Choose models and agents in chat. Set session or project permission rules in Permissions.
+- Choose models and agents in chat. With five or more visible primary or `all` agents, the picker groups them by folder and lets you search by name, description, provider or model. Pin an agent to keep it at the top across chat views.
+- Set session or project permission rules in Permissions.
 - Generate commit messages from the commit toolbar. Generation does not stage files or commit changes.
 - Choose **Tools > Varro > Walk Through Changes with Varro**, or find it with **Find Action**, for an AI-guided Markdown reading order through staged, unstaged or all uncommitted Git changes. It requires v2 and uses the walkthrough model (**Use for reviews** in Models) or the sidebar chat's selected model and reasoning. Nothing runs automatically, and oversized diffs are refused before any request.
 - Use **Mark as ToDo** in the session menu for sessions to come back to. The mark clears when the next prompt reaches the session or the session is deleted.

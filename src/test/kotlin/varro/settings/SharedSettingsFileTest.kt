@@ -12,6 +12,19 @@ import java.nio.file.Path
 class SharedSettingsFileTest {
     @get:Rule val temporary = TemporaryFolder()
 
+    @Test fun `two IDEs can pin and unpin agents from stale snapshots`() {
+        val file = SharedSettingsFile(temporary.root.toPath().resolve("settings.json"))
+        fun withPins(vararg agents: String) = document().apply {
+            getAsJsonObject("models").add("pinnedAgents", Json.array(agents.toList()))
+        }
+        val initial = document()
+        file.update(initial, initial, initialize = true)
+        file.update(initial, withPins("team/reviewer"))
+        assertEquals(withPins("team/reviewer", "plan"), file.update(initial, withPins("plan")))
+        file.update(withPins("team/reviewer"), withPins())
+        assertEquals(withPins("plan"), file.read())
+    }
+
     @Test fun `concurrent last model changes never combine different provider and model identities`() {
         val file = SharedSettingsFile(temporary.root.toPath().resolve("models.json"))
         val initial = document().apply { getAsJsonObject("models").add("lastSelectedModel", Json.obj("providerID" to "one", "modelID" to "first")) }

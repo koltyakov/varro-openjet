@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `64fe91b9d25b`, version 0.38.1. Tested baselines are V1 1.19.6 and V2 2.4.2. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `c4aae61dd9ea`, version 0.38.2. Tested baselines are V1 1.19.6 and V2 2.4.2. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4222,6 +4222,31 @@ a synthetic catalog to verify that a crowded row shrinks its route tags and
 hides its speed label, a short row keeps both, and widening restores the full
 labels. Live provider catalogs, the native settings dialog, and Windows/Linux
 IDE runs were not exercised.
+
+## Upstream sync review, 2026-11-28, c4aae61d
+
+Reviewed Varro `64fe91b9d25b` through `c4aae61dd9ea`. The picker uses the
+existing agent and model catalogs for search, folder groups and model details.
+`model-preferences/update` now carries optional `pinnedAgents`. `VarroModelStore`
+merges pin additions and removals from stale chat views; `SharedSettingsFile`
+applies the same rule when two IDEs share settings. Older preferences need no
+migration. The inline message editor scroll fix is entirely in the webview.
+
+The `cross-spawn` update applies to the Node extension host. OpenJet launches
+OpenCode from Kotlin. No OpenCode endpoint, SDK baseline or support floor changed.
+Upstream's `src/extension/vscode-install.test.ts` still expects `cross-spawn`
+7.0.6 and fails against the new 7.1.1 pin. OpenJet does not use that installer.
+
+The six upstream picker, composer, formatting and preference test files passed
+752 tests. Both affected Chromium specs passed all 15 cases. In an IntelliJ
+IDEA 2026.2.2 JCEF sandbox, the vendored UI searched, pinned and selected a
+nested agent and kept the inline editor in view. The sandbox used a synthetic
+catalog and transcript; Windows and Linux IDEs were not exercised.
+
+`check buildPlugin` passed with 1,111 Kotlin tests and 128 browser host tests.
+Only the opt-in local database benchmark was skipped. The isolated V1 fixture
+passed on 1.19.6, and all seven adapter, managed-service and moved-session tests
+passed on published V2 2.4.2. No OpenJet backend gaps remain in the reviewed changes.
 
 ## Verification
 

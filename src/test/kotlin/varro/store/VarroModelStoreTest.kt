@@ -8,6 +8,35 @@ import org.junit.Test
 import varro.protocol.*
 
 class VarroModelStoreTest {
+    @Test fun `legacy agent pins are normalized but malformed updates do not remove pins`() {
+        val store = VarroModelStore()
+        store.migrate(Json.obj("pinnedAgents" to listOf("plan", 42, "plan", "x".repeat(4097))))
+        val base = store.modelPreferences
+        assertEquals(listOf("plan"), base.arr("pinnedAgents")!!.strings())
+        for (invalid in listOf(42, listOf(false), listOf("x".repeat(4097)), List(10_001) { "a" })) {
+            val malformed = Json.obj("pinnedAgents" to invalid)
+            store.update(malformed, JsonObject())
+            store.update(base, malformed)
+            assertEquals(base, store.modelPreferences)
+        }
+    }
+
+    @Test fun `agent pins from stale views merge and unpinning persists across restart`() {
+        val base = Json.obj("pinnedModels" to listOf("provider:model"))
+        val store = VarroModelStore().apply { migrate(base) }
+        store.update(base, base)
+        assertFalse(store.modelPreferences.has("pinnedAgents"))
+
+        store.update(base, base.deepCopy().apply { add("pinnedAgents", Json.array(listOf("team/reviewer"))) })
+        store.update(base, base.deepCopy().apply { add("pinnedAgents", Json.array(listOf("plan"))) })
+        val pinned = store.modelPreferences
+        assertEquals(listOf("team/reviewer", "plan"), pinned.arr("pinnedAgents")!!.strings())
+
+        store.update(pinned, pinned.deepCopy().apply { add("pinnedAgents", Json.array(listOf("plan"))) })
+        store.update(base, base)
+        assertEquals(listOf("plan"), restore(store).modelPreferences.arr("pinnedAgents")!!.strings())
+    }
+
     @Test fun `concurrent provider pin renames additions and removals survive stale views and restart`() {
         val base = Json.obj("providerLimitPins" to Json.obj("openai" to "", "anthropic" to "Claude"))
         val store = VarroModelStore().apply { modelPreferences = base }

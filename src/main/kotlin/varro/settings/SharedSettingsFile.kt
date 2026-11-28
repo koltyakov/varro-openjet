@@ -2,6 +2,7 @@ package varro.settings
 
 import com.google.gson.JsonObject
 import varro.protocol.Json
+import varro.store.mergePreferenceList
 import java.nio.channels.FileChannel
 import java.nio.file.Files
 import java.nio.file.Path
@@ -69,13 +70,18 @@ class SharedSettingsFile(val path: Path) {
             return base.resolve("settings.json")
         }
 
-        private fun mergeChanges(before: JsonObject, current: JsonObject, target: JsonObject) {
+        private fun mergeChanges(
+            before: JsonObject, current: JsonObject, target: JsonObject,
+            models: JsonObject = target.getAsJsonObject("models"),
+        ) {
             (before.keySet() + current.keySet()).forEach { key ->
                 val old = before.get(key)
                 val value = current.get(key)
                 if (old == value) return@forEach
-                if (key != "lastSelectedModel" && old?.isJsonObject == true && value?.isJsonObject == true && target.get(key)?.isJsonObject == true) {
-                    mergeChanges(old.asJsonObject, value.asJsonObject, target.getAsJsonObject(key))
+                if (target === models && key == "pinnedAgents") {
+                    mergePreferenceList(key, before, current, target)
+                } else if (key != "lastSelectedModel" && old?.isJsonObject == true && value?.isJsonObject == true && target.get(key)?.isJsonObject == true) {
+                    mergeChanges(old.asJsonObject, value.asJsonObject, target.getAsJsonObject(key), models)
                 } else if (value == null) target.remove(key)
                 else target.add(key, value.deepCopy())
             }
