@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `c4aae61dd9ea`, version 0.38.2. Tested baselines are V1 1.19.6 and V2 2.4.2. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `3fd8e546f745`, version 0.38.3. Tested baselines are V1 1.19.6 and V2 2.4.2. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4247,6 +4247,32 @@ catalog and transcript; Windows and Linux IDEs were not exercised.
 Only the opt-in local database benchmark was skipped. The isolated V1 fixture
 passed on 1.19.6, and all seven adapter, managed-service and moved-session tests
 passed on published V2 2.4.2. No OpenJet backend gaps remain in the reviewed changes.
+
+## Varro 0.38.3 sync
+
+Between `c4aae61dd9ea` and `3fd8e546f745`, Varro changed Markdown table
+wrapping and preserved horizontal scroll as streamed rows arrive and settle.
+There were no shared protocol, OpenCode API, settings or SDK baseline changes.
+
+Upstream `src/extension/opencode-cli-spawn.ts` reports Windows command-path
+rejections for server startup, CLI commands and export. OpenJet checks both the
+configured command and the path found by discovery before its Kotlin launcher
+starts a process. Startup errors point to **CLI path** in Varro settings.
+OpenJet exports transcripts through the session and message HTTP routes, so
+export does not start a CLI or create a temporary export directory. The Node
+dependency and VSIX installation changes apply only to the VS Code host.
+
+`check buildPlugin` passed with 1,114 Kotlin tests and 128 browser host tests.
+Only the opt-in database benchmark was skipped. The isolated V1 fixture passed
+on 1.19.6, and all seven adapter, managed-service and moved-session tests passed
+on published V2 2.4.2. Upstream's Markdown renderer suite passed 367 tests;
+all seven streaming-table and resize-observer Chromium cases passed.
+
+In the IntelliJ IDEA 2026.2.2 JCEF sandbox on macOS, a synthetic table retained
+its 60-pixel horizontal offset when a streamed row replaced the table and when
+the response finished. Kotlin tests exercised Windows path rejection and batch
+command construction; native Windows process execution was not verified.
+No known OpenJet backend gaps remain in these changes.
 
 ## Verification
 

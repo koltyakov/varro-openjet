@@ -18,6 +18,8 @@ npm install -g opencode-ai
 
 If the terminal finds OpenCode but Varro does not, open **Settings > Tools > Varro** and set **CLI path** to the executable's absolute path. Use `command -v opencode` on macOS or Linux, or `where.exe opencode` on Windows, to locate it. The setting accepts a command name or executable path, not a shell command with arguments.
 
+On Windows, enter the path without quotes, even if it contains spaces. If startup rejects a path containing `^`, `%`, a line break, or a trailing dot or whitespace, choose an OpenCode installation whose full path avoids those characters. The same check applies to shims found on `PATH`.
+
 GUI-launched IDEs may inherit a different `PATH` from your terminal. Varro searches the inherited path and common global install locations, including OpenCode, Bun, Volta, pnpm, and Homebrew locations. It does not enumerate every Node version managed by nvm, fnm, or asdf. An explicit CLI path is useful for those installations.
 
 After correcting the path, use **Restart OpenCode Server** from Find Action. If the executable is a script or shim, its interpreter must also be available to the IDE process.

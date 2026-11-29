@@ -53,6 +53,7 @@ class OpenCodeCli(
     private val configuredCommand: () -> String,
     private val workingDirectory: () -> String?,
     private val environment: Map<String, String> = System.getenv(),
+    private val windows: Boolean = SystemInfo.isWindows,
 ) {
     private val log = logger<OpenCodeCli>()
 
@@ -74,11 +75,15 @@ class OpenCodeCli(
     }
 
     fun resolve(): OpenCodeCommandInfo {
-        val configured = configuredCommand().trim()
+        val setting = configuredCommand()
+        if (windows && setting.isNotBlank()) validateWindowsCommand(setting)
+        val configured = setting.trim()
         val key = "$configured|${workingDirectory().orEmpty()}"
         cachedInfo?.let { (cachedKey, info) -> if (cachedKey == key) return info }
 
         val info = locate(configured)
+        // A bare command may resolve to a shim under a directory that cmd.exe would reinterpret.
+        if (windows && info.found) validateWindowsCommand(info.command)
         cachedInfo = key to info
         return info
     }
@@ -126,7 +131,7 @@ class OpenCodeCli(
             )
         }
 
-        val candidates = if (SystemInfo.isWindows) {
+        val candidates = if (windows) {
             listOf("opencode2.exe", "opencode2.cmd", "opencode2.bat", "opencode.exe", "opencode.cmd", "opencode.bat")
         } else {
             listOf("opencode2", "opencode")
@@ -148,7 +153,7 @@ class OpenCodeCli(
         }
 
         return OpenCodeCommandInfo(
-            command = if (SystemInfo.isWindows) "opencode.cmd" else "opencode",
+            command = if (windows) "opencode.cmd" else "opencode",
             found = false,
             configuredCommand = "",
             installMethod = OpenCodeInstallMethod.UNKNOWN,
@@ -157,7 +162,7 @@ class OpenCodeCli(
     }
 
     private fun windowsCandidates(command: String): List<String> =
-        if (SystemInfo.isWindows && !command.matches(Regex(""".*\.(exe|cmd|bat)$""", RegexOption.IGNORE_CASE))) {
+        if (windows && !command.matches(Regex(""".*\.(exe|cmd|bat)$""", RegexOption.IGNORE_CASE))) {
             listOf(command, "$command.exe", "$command.cmd", "$command.bat")
         } else {
             listOf(command)
@@ -177,7 +182,7 @@ class OpenCodeCli(
             .split(File.pathSeparatorChar)
             .filter { it.isNotBlank() }
 
-        val extras = if (SystemInfo.isWindows) {
+        val extras = if (windows) {
             listOfNotNull(
                 environment["PNPM_HOME"],
                 environment["APPDATA"]?.let { join(it, "npm") },
@@ -213,7 +218,7 @@ class OpenCodeCli(
      * in a Java map, so the existing spelling has to be preserved.
      */
     fun pathVariableKey(): String {
-        if (!SystemInfo.isWindows) return "PATH"
+        if (!windows) return "PATH"
         return environment.keys.firstOrNull { it.equals("PATH", ignoreCase = true) } ?: "Path"
     }
 
@@ -237,10 +242,11 @@ class OpenCodeCli(
      * Port of `src/extension/util/server-launch.ts`.
      */
     fun launchCommandLine(command: String, args: List<String>): List<String> {
-        if (SystemInfo.isWindows && command.matches(Regex(""".*\.(cmd|bat)$""", RegexOption.IGNORE_CASE))) {
+        if (windows && command.matches(Regex(""".*\.(cmd|bat)$""", RegexOption.IGNORE_CASE))) {
+            require(args.none { '\r' in it || '\n' in it }) { "Arguments cannot contain line breaks when executed through cmd.exe." }
             val comSpec = environment["ComSpec"] ?: "cmd.exe"
             val joined = (listOf(command) + args).joinToString(" ") { quoteCmdArgument(it) }
-            return listOf(comSpec, "/d", "/s", "/c", joined)
+            return listOf(comSpec, "/d", "/q", "/v:off", "/s", "/c", joined)
         }
         return listOf(command) + args
     }
@@ -249,10 +255,9 @@ class OpenCodeCli(
     fun readInstalledVersion(refresh: Boolean = false): String? {
         if (refresh) cachedVersion = null
         cachedVersion?.let { return it }
-        val info = resolve()
-        if (!info.found) return null
-
         val version = runCatching {
+            val info = resolve()
+            if (!info.found) return null
             val process = ProcessBuilder(launchCommandLine(info.command, listOf("--version")))
                 .redirectErrorStream(true)
                 .also { it.environment().putAll(serverEnvironment()) }
@@ -274,7 +279,7 @@ class OpenCodeCli(
         val command = method.upgradeCommand ?: return null
         if (readInstalledVersion()?.startsWith("2.") != true) return command
         return when (method) {
-            OpenCodeInstallMethod.CURL -> if (SystemInfo.isWindows) null else "curl -fsSL https://opencode.ai/v2/install | bash"
+            OpenCodeInstallMethod.CURL -> if (windows) null else "curl -fsSL https://opencode.ai/v2/install | bash"
             OpenCodeInstallMethod.PNPM -> "pnpm add -g --allow-build=@opencode/cli @opencode/cli@latest"
             OpenCodeInstallMethod.BUN -> "bun add -g --trust @opencode/cli@latest"
             OpenCodeInstallMethod.HOMEBREW -> "brew upgrade anomalyco/tap/opencode-v2"
@@ -358,6 +363,17 @@ class OpenCodeCli(
             version.trim().substringBefore('-').split('.').map { part ->
                 part.takeWhile(Char::isDigit).toIntOrNull() ?: 0
             }
+
+        private fun validateWindowsCommand(command: String) {
+            val reason = when {
+                '\r' in command || '\n' in command -> "the path contains a line break"
+                '"' in command -> "enter the path without double quotes"
+                '^' in command || '%' in command -> "the path contains ^ or %"
+                command.endsWith('.') || command.last().isWhitespace() -> "the path ends with a dot or whitespace"
+                else -> return
+            }
+            throw IllegalArgumentException("Cannot start OpenCode from $command: $reason. Set CLI path in Varro settings to the full path of a Windows executable without these characters.")
+        }
 
         private fun quoteCmdArgument(value: String): String {
             if (value.isEmpty()) return "\"\""
