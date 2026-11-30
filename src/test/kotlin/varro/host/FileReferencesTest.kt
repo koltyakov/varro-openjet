@@ -87,8 +87,9 @@ class FileReferencesTest {
         val status = FileReferences.open(Json.obj("path" to "models/file.py", "sessionID" to "session-1", "directory" to "/repo/packages/app",
             "line" to 710, "endLine" to 744), authorizeDirectory = { id, directory ->
             assertEquals("session-1", id); assertEquals("/repo/packages/app", directory); authorized = true; true
-        }, open = { path, line, endLine, kind, directory ->
+        }, open = { path, line, endLine, kind, directory, fragment ->
             assertTrue(authorized)
+            assertNull(fragment)
             assertEquals("models/file.py", path); assertEquals(710, line); assertEquals(744, endLine)
             assertNull(kind); assertEquals("/repo/packages/app", directory)
             "cancelled"
@@ -99,7 +100,7 @@ class FileReferencesTest {
     @Test fun `denied session authorization never resolves or opens a file`() {
         assertThrows(IllegalArgumentException::class.java) {
             FileReferences.open(Json.obj("path" to "file.py", "sessionID" to "session-1", "directory" to "/closed"),
-                { _, _ -> false }, { _, _, _, _, _ -> error("Must not open") })
+                { _, _ -> false }, { _, _, _, _, _, _ -> error("Must not open") })
         }
     }
 
@@ -111,7 +112,24 @@ class FileReferencesTest {
         payloads.forEach { payload ->
             payload.addProperty("path", "file.py")
             assertThrows(IllegalArgumentException::class.java) {
-                FileReferences.open(payload, { _, _ -> error("Must not authorize") }, { _, _, _, _, _ -> error("Must not open") })
+                FileReferences.open(payload, { _, _ -> error("Must not authorize") }, { _, _, _, _, _, _ -> error("Must not open") })
+            }
+        }
+    }
+
+    @Test fun `Markdown heading reaches the editor separately from literal hash in filename`() {
+        val payload = Json.obj("path" to "report #1.MD", "fragment" to "next-steps", "kind" to "file", "exact" to true)
+        assertEquals("opened", FileReferences.open(payload, { _, _ -> error("Unexpected scope") }) { path, line, _, _, _, heading ->
+            assertEquals("report #1.MD", path)
+            assertNull(line)
+            assertEquals("next-steps", heading)
+            "opened"
+        })
+        for ((field, value) in listOf("path" to "report.pdf", "fragment" to 123, "fragment" to "", "fragment" to "a\nb",
+            "fragment" to "x".repeat(4097), "line" to 1, "endLine" to 2, "kind" to "directory", "view" to "diff")) {
+            val invalid = Json.obj("path" to "report.md", "fragment" to "next-steps", field to value)
+            assertThrows(IllegalArgumentException::class.java) {
+                FileReferences.open(invalid, { _, _ -> error("Unexpected scope") }) { _, _, _, _, _, _ -> error("Must not open") }
             }
         }
     }

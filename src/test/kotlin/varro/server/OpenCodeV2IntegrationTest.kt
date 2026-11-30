@@ -216,6 +216,12 @@ class OpenCodeV2IntegrationTest {
             config.add("policies", Json.array(listOf(Json.obj("action" to "provider.use", "resource" to "openai", "effect" to "deny"))))
             Files.writeString(workspace.resolve("opencode.json"), Json.stringify(config))
         }
+        if (OpenCodeCli.compareVersions(installedVersion, "2.4.3") >= 0) {
+            val agents = Files.createDirectories(workspace.resolve(".opencode/agents"))
+            Files.writeString(agents.resolve("fixture-filename.md"),
+                "---\nname: fixture-reviewer\nmode: primary\nrequest:\n  body:\n    icon: binocular\n---\nReview code.\n")
+            Files.writeString(agents.resolve("fixture-observer.md"), "---\nmode: subagent\nicon: eye\n---\nObserve code.\n")
+        }
         val port = ServerSocket(0).use { it.localPort }
         val password = AtomicReference<String?>()
         val parser = OpenCodeStartupOutput { password.set(it) }
@@ -364,7 +370,15 @@ class OpenCodeV2IntegrationTest {
             } finally {
                 transport.request("DELETE", "/api/shell/$shellID")
             }
-            assertTrue(transport.request("GET", "/agent").data!!.isJsonArray)
+            val agents = transport.request("GET", "/agent").data!!.asJsonArray.map { it.asJsonObject }
+            if (OpenCodeCli.compareVersions(version, "2.4.3") >= 0) {
+                assertFalse(agents.any { it.str("name") == "fixture-filename" })
+                for ((name, mode, icon) in listOf(Triple("fixture-reviewer", "primary", "binocular"), Triple("fixture-observer", "subagent", "eye"))) {
+                    val agent = agents.single { it.str("name") == name }
+                    assertEquals(mode, agent.str("mode"))
+                    assertEquals(icon, agent.obj("options").str("icon"))
+                }
+            }
             assertTrue(transport.request("GET", "/provider").data.asObjectOrNull().arr("all") != null)
             val fixture = transport.request("GET", "/config/providers").data.asObjectOrNull().arr("providers")!!.map { it.asJsonObject }.first { it.str("id") == "fixture" }.obj("models").obj("fixture")
             assertEquals(2.0, fixture.obj("cost").num("input"))

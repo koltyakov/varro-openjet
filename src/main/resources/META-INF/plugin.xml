@@ -187,6 +187,7 @@
     <!-- The terminal backs `terminal/run` and terminal-selection context. -->
     <depends optional="true" config-file="varro-terminal.xml">org.jetbrains.plugins.terminal</depends>
     <depends optional="true" config-file="varro-database.xml">com.intellij.database</depends>
+    <depends optional="true" config-file="varro-markdown.xml">org.intellij.plugins.markdown</depends>
     <!-- Grid classes require an explicit classloader dependency. 262 and early
          263 use Grid Core; 263.6800+ merges it into Data Editor and Viewer.
          Both are optional because older IDEs provide these classes directly. -->

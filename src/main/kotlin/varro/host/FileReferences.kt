@@ -11,7 +11,7 @@ import java.util.concurrent.CancellationException
 /** Session-owned citations, with bounded suffix lookup rather than cross-project guesses. */
 internal object FileReferences {
     fun open(payload: JsonObject, authorizeDirectory: (String, String) -> Boolean,
-        open: (String, Int?, Int?, String?, String?) -> String): String {
+        open: (String, Int?, Int?, String?, String?, String?) -> String): String {
         val path = payload.text("path") ?: error("Missing file path")
         require(path.length <= 4096) { "File path is too long" }
         fun parseLine(name: String): Int? {
@@ -26,6 +26,12 @@ internal object FileReferences {
         require(endLine == null || line != null && line >= 1 && endLine >= line) { "Invalid file line range" }
         val kind = payload.str("kind")
         require(kind == null || kind in listOf("auto", "file", "directory")) { "Invalid file kind" }
+        val fragment = payload.str("fragment")
+        if (payload.has("fragment")) {
+            require(fragment != null && fragment.length in 1..4096 && fragment.none { it < ' ' || it == '\u007f' } &&
+                path.substringAfterLast('.', "").lowercase() in markdownExtensions &&
+                line == null && !payload.has("view") && kind != "directory") { "Invalid Markdown heading reference" }
+        }
         val id = payload.text("sessionID")
         val directory = payload.text("directory")
         require(!payload.has("sessionID") || id != null && id.length <= 512 && id.matches(Regex("[A-Za-z0-9_-]+"))) { "Invalid session ID" }
@@ -35,8 +41,10 @@ internal object FileReferences {
             require(authorizeDirectory(id, directory)) { "Session workspace folder is not open" }
             directory
         } else null
-        return open(path, line, endLine, kind, scope)
+        return open(path, line, endLine, kind, scope, fragment)
     }
+
+    private val markdownExtensions = setOf("md", "markdown", "mdown", "mkd", "mkdn", "mdwn", "markdn", "mdtxt", "mdtext")
 
     /** Match the current history scope using fresh server records, never browser-supplied ownership. */
     fun authorizeDirectory(id: String, directory: String, roots: List<String>, historyScope: String,

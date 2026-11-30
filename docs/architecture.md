@@ -45,8 +45,10 @@ fresh session records. Legacy non-exact open actions prefer an exact session-rel
 suffix search within that session, then its containing workspace. Discovery respects generated-directory defaults and JetBrains project exclusions. It does not search an
 unrelated workspace for a missing citation. `EditorIntegration.kt` offers a native chooser
 for ambiguous matches and selects the clamped, inclusive line range. Cancelling returns
-`cancelled`, so the webview does not mark the citation unavailable. Files without a line
-target still use their registered IDE editor.
+`cancelled`, so the webview does not mark the citation unavailable. A Markdown heading
+link carries its decoded heading ID separately from the path, so a literal `#` in
+a filename is preserved. With the Markdown plugin enabled, OpenJet opens the heading
+in preview. Other files without a line target use their registered IDE editor.
 
 ## Layout
 

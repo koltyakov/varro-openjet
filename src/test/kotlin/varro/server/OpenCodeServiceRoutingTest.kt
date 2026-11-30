@@ -48,6 +48,17 @@ class OpenCodeServiceRoutingTest {
         assertEquals(43125, automatic.port)
     }
 
+    @Test fun `empty XDG state home discovers the same global registration as unset`() {
+        val root = temporary.newFolder().toPath()
+        val expected = root.resolve(".local/state/opencode/service.json")
+        registration(expected, 43125)
+        val home = mapOf("HOME" to root.toString())
+        for (environment in listOf(home, home + ("XDG_STATE_HOME" to ""))) {
+            val routing = OpenCodeServiceRouting(environment, root.resolve("servers"))
+            assertEquals(expected, routing.registrations().single().file)
+        }
+    }
+
     @Test fun `verified private discovery never falls back to Desktop after registration disappears`() {
         val root = temporary.newFolder().toPath()
         val global = root.resolve("global/opencode/service.json")

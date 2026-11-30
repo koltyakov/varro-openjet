@@ -71,7 +71,7 @@ class EditorIntegration(private val project: Project) {
      *   `openPathWithResult` promise resolves to.
      */
     fun openPath(path: String, line: Int?, kind: String?, endLine: Int? = null, sessionDirectory: String? = null,
-        isCancelled: () -> Boolean = { false }, exact: Boolean = false): String {
+        isCancelled: () -> Boolean = { false }, exact: Boolean = false, fragment: String? = null): String {
         return try {
             val roots = workspaceRoots()
             val matches = FileReferences.resolve(path, sessionDirectory, roots, exactOnly = exact, excluded = { candidate ->
@@ -86,7 +86,7 @@ class EditorIntegration(private val project: Project) {
             val selected = if (matches.size == 1) matches.single() else chooseReference(path, matches, sessionDirectory ?: roots.firstOrNull())
                 ?: return "cancelled"
             if (isCancelled()) return "cancelled"
-            openResolvedPath(selected.toString(), line, kind, endLine)
+            openResolvedPath(selected.toString(), line, kind, endLine, fragment)
         } catch (_: java.util.concurrent.CancellationException) {
             "cancelled"
         } catch (failure: Exception) {
@@ -114,8 +114,18 @@ class EditorIntegration(private val project: Project) {
         return selected
     }
 
-    private fun openResolvedPath(path: String, line: Int?, kind: String?, endLine: Int?): String {
+    private fun openResolvedPath(path: String, line: Int?, kind: String?, endLine: Int?, fragment: String?): String {
         val file = resolve(path) ?: return "unavailable"
+        if (fragment != null) {
+            if (file.isDirectory) return "unavailable"
+            try {
+                if (project.getService(MarkdownHeadingPreview::class.java)?.open(file, fragment) == true) return "opened"
+            } catch (cancelled: java.util.concurrent.CancellationException) {
+                throw cancelled
+            } catch (failure: Exception) {
+                log.warn("Markdown preview unavailable for $path; opening its registered editor", failure)
+            }
+        }
         var result = "unavailable"
         ApplicationManager.getApplication().invokeAndWait {
             result = when {
@@ -161,15 +171,7 @@ class EditorIntegration(private val project: Project) {
                 isWritable = false
             }
             val editors = FileEditorManager.getInstance(project).openFile(file, true)
-            if (previewOnly) editors.filterIsInstance<TextEditorWithPreview>().forEach { editor ->
-                val state = editor.getState(FileEditorStateLevel.FULL) as? TextEditorWithPreview.MyFileEditorState
-                    ?: return@forEach
-                // Apply a per-editor state without changing the user's global Markdown layout.
-                editor.setState(TextEditorWithPreview.MyFileEditorState(
-                    TextEditorWithPreview.Layout.SHOW_PREVIEW,
-                    state.firstState, state.secondState, state.isVerticalSplit,
-                ))
-            }
+            if (previewOnly) editors.filterIsInstance<TextEditorWithPreview>().forEach(::showPreview)
         }
     }
 
@@ -359,6 +361,15 @@ class EditorIntegration(private val project: Project) {
         title.replace(Regex("""[\\/:*?"<>|]"""), "-").take(120).ifBlank { "varro" }
 
     companion object {
+        internal fun showPreview(editor: TextEditorWithPreview) {
+            val state = editor.getState(FileEditorStateLevel.FULL) as? TextEditorWithPreview.MyFileEditorState ?: return
+            // Apply a per-editor state without changing the user's global Markdown layout.
+            editor.setState(TextEditorWithPreview.MyFileEditorState(
+                TextEditorWithPreview.Layout.SHOW_PREVIEW,
+                state.firstState, state.secondState, state.isVerticalSplit,
+            ))
+        }
+
         private const val MAX_READ_BYTES = 2L * 1024 * 1024
 
         /** Shape of a VS Code language ID, from upstream `webview-message.ts`. */

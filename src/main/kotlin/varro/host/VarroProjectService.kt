@@ -808,8 +808,9 @@ class VarroProjectService(private val project: Project) : Disposable {
                                 })
                             options.checkCancelled()
                             authorized
-                        }, open = { path, line, endLine, kind, directory ->
-                            editor.openPath(path, line, kind, endLine, directory, options.isCancelled, exact = payload.bool("exact") == true)
+                        }, open = { path, line, endLine, kind, directory, fragment ->
+                            editor.openPath(path, line, kind, endLine, directory, options.isCancelled,
+                                exact = payload.bool("exact") == true, fragment = fragment)
                         })
                     } catch (failure: Exception) {
                         log.warn("Failed to open file reference", failure)

@@ -21,8 +21,11 @@ internal object OpenCodeConnection {
     }
     data class Registration(val url: String, val password: String, val pid: Long, val version: String, val file: Path)
     fun registration(environment: Map<String, String>): Registration? = registration(serviceFile(environment))
-    fun serviceFile(environment: Map<String, String>): Path =
-        Path.of(environment["XDG_STATE_HOME"] ?: Path.of(environment["HOME"] ?: System.getProperty("user.home"), ".local", "state").toString(), "opencode", "service.json")
+    fun serviceFile(environment: Map<String, String>): Path {
+        val state = environment["XDG_STATE_HOME"]?.takeIf { it.isNotEmpty() }?.let(Path::of)
+            ?: Path.of(environment["HOME"] ?: System.getProperty("user.home"), ".local", "state")
+        return state.resolve("opencode/service.json")
+    }
     fun registration(path: Path): Registration? = runCatching {
         if (!Files.exists(path) || Files.size(path) > 16384) return null
         val value = Json.parse(Files.readString(path)).asObjectOrNull() ?: return null

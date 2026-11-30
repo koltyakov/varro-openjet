@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `3fd8e546f745`, version 0.38.3. Tested baselines are V1 1.19.6 and V2 2.4.2. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `26184f84a9f1`, version 0.38.6. Tested baselines are V1 1.19.6 and V2 2.4.3. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4274,6 +4274,44 @@ the response finished. Kotlin tests exercised Windows path rejection and batch
 command construction; native Windows process execution was not verified.
 No known OpenJet backend gaps remain in these changes.
 
+## Varro 0.38.6 sync
+
+Between `3fd8e546f745` and `26184f84a9f1`, Varro added a decoded `fragment`
+to `vscode/open` for Markdown heading links. OpenJet validates it separately
+from the file path and keeps session directory authorization and exact matching.
+With the JetBrains Markdown plugin enabled, the host resolves the heading using
+the IDE's own heading IDs and opens the preview. Without the plugin, the file
+opens in its registered editor. Goal and quota reads during session opening
+use the existing host routes; the one-second reveal deadlines live in the
+vendored UI. No settings or persistence migration is needed. Upstream's
+VS Code test launcher and Node lint tools do not apply to the Kotlin host.
+
+OpenCode `v2.4.2` to `v2.4.3` retained the session, history, inbox, permission
+and form schemas. Filesystem, PTY creation and session shell calls gained a 503
+error; successful responses stayed the same. The Kotlin transport already handles
+HTTP errors. OpenJet does not use the seven new experimental space, flag and
+browser-tunnel paths or depend on the new SSE stream ID. The chat catalog already
+filters non-chat model types. Service status and stop now read the registration
+independently of service configuration, with no change to OpenJet's CLI arguments.
+OpenJet now matches the released client when `XDG_STATE_HOME` is empty: it looks
+for the global registration under `~/.local/state`, not in the working directory.
+The isolated 2.4.3 adapter fixture checks that a Markdown agent's frontmatter
+name overrides its filename, that an unnamed agent keeps its filename, and that
+both native and legacy icon fields reach the picker.
+
+`check buildPlugin` passed with 1,116 Kotlin tests and 128 browser host tests.
+Only the opt-in database benchmark was skipped. The V1 fixture passed on 1.19.6;
+all seven V2 adapter, managed-service and moved-session tests passed on 2.4.3.
+Six upstream UI suites passed 1,117 tests, and 19 Chromium cases passed for
+the composer, session goal and transcript scrolling.
+
+In an isolated IntelliJ IDEA 2026.2.2 sandbox on macOS, a citation to `report #1.md`
+opened its heading on line 163 in preview. A second citation to the same file
+scrolled back to its first heading; both headings were verified in the rendered
+viewport. Plugin Verifier passed against IDEA 2025.2.6.3. The full IDE matrix
+and native Windows execution were not run. No known backend gaps remain in the
+reviewed changes.
+
 ## Verification
 
 The opt-in integration test launches a released CLI with isolated HOME, XDG directories and database. Its provider is a local deterministic HTTP fixture. It checks authenticated health and SSE, catalogs, pending input, prompt streaming, reopened history, helper and stateless generation, archive/restore, saved-permission editing when supported, permission and form acknowledgement, fork, tail deletion, session deletion, and read-only V1 import. Steering checks interrupt a stalled turn, resume pending steering, and verify after completion and 0, 75 and 250 ms sampling delays that queued input stays parked. It has been run against OpenCode 2.0.6, 2.0.25, 2.0.26, 2.0.28, 2.0.29, 2.0.32, 2.1.1, 2.1.2, 2.1.3, 2.1.4, 2.2.0, 2.2.1 and 2.2.3; the steering regression has been run against 2.0.26, 2.0.28, 2.0.29, 2.0.32, 2.1.1, 2.1.2, 2.1.3, 2.1.4, 2.2.0, 2.2.1 and 2.2.3. From 2.1.2, the fixture also verifies that native free-model exclusions survive both projected provider catalogs. From 2.2.0, it verifies decision endpoint discovery, signed-out server-owned limits, non-chat model filtering and the renamed text-generation route and selected-model admission error. From 2.2.3, it verifies confirmed cleanup with usage and parent-transcript preservation.
@@ -4283,14 +4321,14 @@ VARRO_OPENCODE_TEST_BINARY=/absolute/path/to/opencode2 \
   ./gradlew test --tests 'varro.server.OpenCodeV2IntegrationTest'
 ```
 
-The adapter, steering and managed-service checks also passed on published 2.2.5, 2.2.6, 2.2.7, 2.3.0, 2.3.2, 2.4.1 and 2.4.2,
+The adapter, steering and managed-service checks also passed on published 2.2.5, 2.2.6, 2.2.7, 2.3.0, 2.3.2, 2.4.1, 2.4.2 and 2.4.3,
 including the offline-maintenance restoration case, as recorded in the latest
 sync review above.
 
 For a sync or version bump, use the pinned-release helper instead:
 
 ```sh
-python3 scripts/check-opencode-compatibility.py --version 2.4.2
+python3 scripts/check-opencode-compatibility.py --version 2.4.3
 ```
 
 `OpenCodeV2MovedSubagentIntegrationTest` is the third released suite (three cases). It moves a
@@ -4335,7 +4373,7 @@ publication ordering and cancellation. Ownership fixtures cover retired-process 
 recovery, unknown and foreign accounts, credential and HTTP PID mismatches, conflicting claims,
 changed records and listener reinspection. These are not released V1 or V2-floor CLI runs, nor
 Windows/Linux or real-IDE verification. Status update hints track upstream's tested SDK/client
-baselines, V1 1.19.6 and V2 2.4.2; that does not claim every Kotlin flow was tested on both releases.
+baselines, V1 1.19.6 and V2 2.4.3; that does not claim every Kotlin flow was tested on both releases.
 
 ```sh
 VARRO_OPENCODE_TEST_BINARY=/absolute/path/to/opencode2 \
