@@ -17,7 +17,11 @@ kotlin {
 }
 
 repositories {
-    mavenCentral()
+    mavenCentral {
+        // The IntelliJ Platform plugin resolves IDE installers from JetBrains.
+        // A 429 probing Central for this synthetic module prevents that fallback.
+        content { excludeModule("idea", "idea") }
+    }
     intellijPlatform {
         defaultRepositories()
     }
