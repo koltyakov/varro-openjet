@@ -4,6 +4,7 @@
     "module": "ESNext",
     "moduleDetection": "force",
     "moduleResolution": "bundler",
+    "paths": { "dompurify": ["./src/markdown-purifier.ts"] },
     "jsx": "preserve",
     "jsxImportSource": "@solidjs/web",
     "lib": ["ES2023", "DOM", "DOM.Iterable"],

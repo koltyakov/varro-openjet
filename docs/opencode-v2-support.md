@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `26184f84a9f1`, version 0.38.6. Tested baselines are V1 1.19.6 and V2 2.4.3. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `0959fa3e5167`, version 0.38.8. Tested baselines are V1 1.19.6 and V2 2.4.3. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4311,6 +4311,36 @@ scrolled back to its first heading; both headings were verified in the rendered
 viewport. Plugin Verifier passed against IDEA 2025.2.6.3. The full IDE matrix
 and native Windows execution were not run. No known backend gaps remain in the
 reviewed changes.
+
+## Varro 0.38.8 sync
+
+Between `26184f84a9f1` and `0959fa3e5167`, the only new host command was
+`varro.chat.copyQuote`. The JetBrains context menu copies the source Markdown
+of the nearest blockquote, including line breaks. Right-clicking a link inside
+the quote also offers the URL or file path. A transcript text selection keeps
+its own menu.
+
+The vendored composer now keeps the visible session's agent and model when
+resizing or switching views. Ask and Plan stay local to the chat, including
+when upgrading from a version that saved them as new-chat defaults. Neither
+the shared protocol nor the storage keys changed. Local image failures collapse
+in the renderer using the existing local-image route. Toolbar fitting, warning
+rotation, pinned-session styling and tooltip clamping are browser changes.
+
+Node is now 24.23.0. DOMPurify 3.5.1 can return `null` for a rejected DOM
+fragment. OpenJet's Markdown renderer adapter supplies an empty fragment in
+that case for both Markdown and Mermaid SVG, without changing vendored files.
+The Windows process-stop edit was formatting only. VS Code menu registration,
+packaging overrides and workspace dependency-tool settings do not apply to the
+Kotlin host. The OpenCode SDK and client baselines and support floors are unchanged.
+
+`check buildPlugin` passed with 1,116 Kotlin tests and 134 browser host tests.
+All seven released V2 cases ran against 2.4.3. The opt-in V1 fixture and database
+benchmark were skipped. Six upstream UI suites passed 505 tests, and all eight
+Chromium dictation and toolbar overlap cases passed. An isolated IDEA 2026.2.2
+sandbox showed both **Copy path** and **Copy quote** for a link inside a quote.
+That check inspected the native popup without changing the system clipboard.
+No known backend gaps remain in the reviewed changes.
 
 ## Verification
 

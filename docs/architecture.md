@@ -204,7 +204,7 @@ Versioned entry assets and hashed chunks use immutable browser caching; HTML use
 
 Markdown math uses bundled KaTeX and local fonts, without a CDN. CSS splitting is disabled so the shell's `webview.css` includes chat and math styles together. `WebviewAssets` serves the emitted WOFF2, WOFF and TTF assets with font MIME types and hashed-asset caching. The upstream screen-reader-dependent MathML optimization requires VS Code's theme identity attribute, which OpenJet does not set; JCEF retains the complete semantic math tree.
 
-`link-integration.ts` handles unclaimed anchor clicks at window-bubble phase, after Solid's delegated document handlers. This prevents duplicate external opens. It translates upstream's `data-vscode-context` link and file metadata into `host/link-context-menu`; `WebviewHost` shows a native copy popup and writes the selected URL or full path to the IDE clipboard. Both layers validate the context, and copying never opens its target.
+`link-integration.ts` handles unclaimed clicks and context menus after the transcript's own handlers. This prevents duplicate external opens and preserves the selection menu. It translates upstream's `data-vscode-context` into `host/link-context-menu`. `WebviewHost` offers to copy the URL, full file path, or quoted Markdown to the IDE clipboard. A link inside a blockquote offers both actions. Both layers validate the context, and copying never opens its target.
 
 **Theme.** `ThemeBridge` derives `--vscode-*` custom properties from IntelliJ UI keys, the editor color scheme and the console ANSI palette. Theme changes update variables without reloading the page.
 

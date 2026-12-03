@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest';
-import { installLinkIntegration, readLinkContext } from './link-integration';
+import { installLinkIntegration } from './link-integration';
+import { getQuoteContext } from '../vendor/webview/lib/link-context';
 
 function setup() {
   const listeners = new Map<string, (event: MouseEvent) => void>();
@@ -7,23 +8,23 @@ function setup() {
     listeners.set(type, listener);
   };
   const addEventListener = vi.fn(register);
-  const addDocumentListener = vi.fn(register);
   const send = vi.fn();
   installLinkIntegration(
-    { addEventListener: addDocumentListener } as unknown as Document,
     { addEventListener } as unknown as Window,
     send
   );
-  return { listeners, addEventListener, addDocumentListener, send };
+  return { listeners, addEventListener, send };
 }
 
-function event(attribute: string | null, prevented = false) {
+function event(attribute: string | null, prevented = false, quoteAttribute?: string) {
+  const quote = quoteAttribute === undefined ? null : { getAttribute: () => quoteAttribute };
+  const nearest = { getAttribute: () => attribute, closest: () => quote };
   return {
     defaultPrevented: prevented,
     button: 0,
     clientX: 24,
     clientY: 48,
-    target: { closest: () => ({ getAttribute: () => attribute }) },
+    target: { closest: () => nearest },
     preventDefault: vi.fn(),
     stopPropagation: vi.fn(),
   } as unknown as MouseEvent;
@@ -86,7 +87,26 @@ it.each([
     payload: { ...context, x: 24, y: 48 },
   });
   expect(menu.preventDefault).toHaveBeenCalledOnce();
-  expect(menu.stopPropagation).toHaveBeenCalledOnce();
+});
+
+it.each([null, { webviewSection: 'varroFileLink', varroFilePath: '/repo/file.ts' }])(
+  'offers the quoted Markdown with any nested link action: %j', (link) => {
+    const text = 'See `file.ts`.\n\n- Keep formatting';
+    const quote = getQuoteContext(text);
+    const { listeners, send } = setup();
+    listeners.get('contextmenu')!(event(link ? JSON.stringify(link) : quote, false, quote));
+    expect(send).toHaveBeenCalledExactlyOnceWith({
+      type: 'host/link-context-menu',
+      payload: { ...link, varroQuoteText: text, x: 24, y: 48 },
+    });
+  }
+);
+
+it('leaves the transcript selection menu in charge inside a quote', () => {
+  const { listeners, send } = setup();
+  const quote = getQuoteContext('selected');
+  listeners.get('contextmenu')!(event(quote, true, quote));
+  expect(send).not.toHaveBeenCalled();
 });
 
 it.each([
@@ -101,10 +121,11 @@ it.each([
   JSON.stringify({ webviewSection: 'varroExternalLink', varroLinkUrl: 42 }),
   JSON.stringify({ webviewSection: 'varroFileLink', varroFilePath: ' ' }),
   JSON.stringify({ webviewSection: 'varroFileLink', varroFilePath: 42 }),
+  JSON.stringify({ varroQuoteText: '' }),
+  JSON.stringify({ varroQuoteText: 42 }),
 ])('ignores malformed or unsupported menu context: %s', (raw) => {
-  expect(readLinkContext(raw)).toBeNull();
   const { listeners, send } = setup();
-  const menu = event(raw ?? null);
+  const menu = event(raw ?? null, false, raw ?? undefined);
   listeners.get('contextmenu')!(menu);
   expect(send).not.toHaveBeenCalled();
   expect(menu.preventDefault).not.toHaveBeenCalled();

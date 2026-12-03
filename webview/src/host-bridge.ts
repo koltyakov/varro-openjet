@@ -102,7 +102,7 @@ function installReceiveChannel() {
  * restart recovers from. Route those intents to the host instead.
  */
 function guardNavigation() {
-  installLinkIntegration(document, window, (message) => hostWindow.__sendToExtension?.(message));
+  installLinkIntegration(window, (message) => hostWindow.__sendToExtension?.(message));
 
   window.addEventListener('dragover', (event) => event.preventDefault());
   document.addEventListener(

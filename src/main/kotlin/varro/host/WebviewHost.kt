@@ -400,18 +400,22 @@ class WebviewHost(
     }
 
     fun showLinkContextMenu(payload: JsonObject) {
-        val item = LinkContextMenu.from(payload) ?: return
+        val items = LinkContextMenu.items(payload)
+        if (items.isEmpty()) return
         val x = payload.int("x") ?: return
         val y = payload.int("y") ?: return
         ApplicationManager.getApplication().invokeLater {
             if (disposed.get() || project.isDisposed || !component.isShowing) return@invokeLater
-            val action = object : AnAction(item.label) {
-                override fun actionPerformed(event: AnActionEvent) {
-                    CopyPasteManager.getInstance().setContents(StringSelection(item.text))
-                }
+            val actions = DefaultActionGroup()
+            for (item in items) {
+                actions.add(object : AnAction(item.label) {
+                    override fun actionPerformed(event: AnActionEvent) {
+                        CopyPasteManager.getInstance().setContents(StringSelection(item.text))
+                    }
+                })
             }
             JBPopupFactory.getInstance().createActionGroupPopup(
-                null, DefaultActionGroup(action),
+                null, actions,
                 com.intellij.ide.DataManager.getInstance().getDataContext(component),
                 JBPopupFactory.ActionSelectionAid.SPEEDSEARCH, false,
             ).show(RelativePoint(component, Point(x.coerceIn(0, component.width), y.coerceIn(0, component.height))))

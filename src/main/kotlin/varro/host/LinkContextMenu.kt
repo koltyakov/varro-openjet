@@ -6,7 +6,12 @@ import java.net.URI
 
 internal data class LinkContextMenu(val label: String, val text: String) {
     companion object {
-        fun from(payload: JsonObject?): LinkContextMenu? = when (payload.str("webviewSection")) {
+        fun items(payload: JsonObject?): List<LinkContextMenu> = listOfNotNull(
+            link(payload),
+            payload.str("varroQuoteText")?.takeIf { it.isNotEmpty() }?.let { LinkContextMenu("Copy quote", it) },
+        )
+
+        private fun link(payload: JsonObject?): LinkContextMenu? = when (payload.str("webviewSection")) {
             "varroExternalLink" -> payload.str("varroLinkUrl")?.takeIf(::isAllowedExternalUrl)?.let { LinkContextMenu("Copy link", it) }
             "varroFileLink" -> payload.str("varroFilePath")?.takeIf { it.isNotBlank() }?.let { LinkContextMenu("Copy path", it) }
             else -> null
