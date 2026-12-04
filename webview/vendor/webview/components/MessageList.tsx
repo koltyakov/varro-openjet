@@ -56,11 +56,7 @@ import {
   type AssistantActivityGroupInfo,
   type AssistantActivityPart,
 } from '../lib/assistant-activity';
-import {
-  getAssistantDiffRequest,
-  isAssistantMessage,
-  isContinuationAssistantFinish,
-} from '../lib/message-metrics';
+import { isAssistantMessage, isContinuationAssistantFinish } from '../lib/message-metrics';
 import {
   registerPermissionRemovalHandler,
   registerQueuedMessageRemovalHandler,
@@ -107,6 +103,7 @@ import {
   mergeOlderHistory,
 } from '../lib/message-window';
 import { loadOlderSessionHistoryPage, loadOlderSessionPrompts } from '../hooks/useOpenCode';
+import { getPendingMeasuredEntranceHeight } from '../lib/measured-entrance';
 import { modelSupportsReasoning } from '../lib/model-capabilities';
 import { createRecordSnapshots } from '../lib/record-snapshots';
 import { navArrowDownIcon, xmarkIcon } from '../lib/ui-icons';
@@ -195,6 +192,7 @@ import {
 import {
   getRenderedMessages,
   getVisibleThreadMessages,
+  isMessageBehindStagedRevert,
   hasVisibleRunningToolPart,
 } from './message-list/thread-visibility';
 import {
@@ -268,14 +266,13 @@ const NEW_TURN_ALIGNMENT_FRAME_LIMIT = 64;
 const NEW_TURN_ALIGNMENT_MAX_STEP_PX = 24;
 const BOTTOM_FOLLOW_SETTLE_FRAME_COUNT = 2;
 const BOTTOM_FOLLOW_RESUME_GAP_MS = 1000;
-// Matches the follow-up cache probe bound that also holds the opening reveal.
-const INITIAL_DIFF_REVEAL_TIMEOUT_MS = 2_000;
 // Paced text may trail the viewport by at most this much before the follower catches up.
 const STREAMING_FOLLOW_MAX_LAG_PX = 64;
 const WIDTH_RESIZE_SETTLE_MS = 100;
 const WIDTH_RESIZE_ANCHOR_INSET_PX = 20;
 const INITIAL_HISTORY_HYDRATION_BATCH_SIZE = 16;
 const APPEND_SCROLL_TRANSITION_MS = 180;
+const APPEND_SCROLL_FRAME_MS = 1000 / 60;
 const EXPANSION_SCROLL_ANCHOR_WINDOW_MS = 250;
 const LOADING_ROW_REAPPEAR_DELAY_MS = 600;
 const LOADING_ROW_RESERVE_RELEASE_DELAY_MS = 600;
@@ -753,8 +750,6 @@ export function MessageList() {
       return current === promptMessageId ? null : current;
     });
   };
-  const isAssistantDiffEligible = (message: MessageEntry) =>
-    getAssistantDiffRequest(message.info, message.info.id === lastAssistantID()) !== null;
   let expectedScrollTop = -1;
   let ignoreScrollUntil = 0;
   let lastObservedScrollTop = 0;
@@ -771,13 +766,9 @@ export function MessageList() {
   const [initialFollowupRestore, setInitialFollowupRestore] = createSignal<{
     sessionId: string;
   } | null>(null);
-  // Change-summary requests that keep the opening transcript hidden. The settle loop parks on
-  // them, and the last release restarts it.
-  const initialDiffRevealHolds = new Set<{ sessionId: string }>();
-  let initialDiffRevealDeadline: number | undefined;
-  let followLoopParkedForDiffSessionId: string | null = null;
   let initialScrollRafId = 0;
   let appendScrollRafId = 0;
+  let appendScrollMessageId: string | null = null;
   let appendScrollSessionId: string | null = null;
   let pendingMeasuredAppendScroll: 'append' | 'virtualization-start' | null = null;
   let pendingMeasuredAppendAnchor: VisibleScrollAnchor | null = null;
@@ -956,13 +947,18 @@ export function MessageList() {
   const displayedStickyUserMessagePreview = createMemo(
     () => pendingStickyJump()?.preview ?? stickyUserMessagePreview()
   );
+  const stagedRevertBoundary = createMemo(
+    () => state.sessions.find((session) => session.id === state.activeSessionId)?.revert?.messageID
+  );
   createEffect(
     () => {
       const jump = pendingStickyJump();
       return (
         jump &&
         (state.activeSessionId !== jump.sessionId ||
-          getSessionMessageWindowStateVersion(jump.sessionId) !== jump.windowVersion)
+          getSessionMessageWindowStateVersion(jump.sessionId) !== jump.windowVersion ||
+          // A rewound prompt never mounts, so its jump would page to the start of the session.
+          isMessageBehindStagedRevert(jump.preview.id, stagedRevertBoundary()))
       );
     },
     (stale) => {
@@ -1921,6 +1917,23 @@ export function MessageList() {
     }
   }
 
+  /**
+   * The corrected position can unmount a rewrapped row whose new height is not published yet.
+   * Its spacer still has the old height, so restore the anchor again before the next paint.
+   * Only resize delivery may queue this: rows it mounts are measured, and could repeat it forever.
+   */
+  function queueWidthResizeAnchorSettle() {
+    queueMicrotask(() => {
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        if (disposed || !widthResizeActive || !containerRef) return;
+        flush();
+        const previousTop = containerRef.scrollTop;
+        restoreWidthResizeAnchor();
+        if (Math.abs(containerRef.scrollTop - previousTop) <= 0.5) return;
+      }
+    });
+  }
+
   function finishWidthResizeNow() {
     if (!widthResizeActive) return;
     if (widthResizeSettleTimer) clearTimeout(widthResizeSettleTimer);
@@ -1932,7 +1945,6 @@ export function MessageList() {
     ReadonlySet<string>
   >(new Set());
   const zeroHeightRenderGeometrySignatures = new Map<string, string>();
-  const assistantDiffContentMessageIds = new Set<string>();
   const forcedVirtualContentMessageIds = new Set<string>();
   const viewportForcedVirtualContentMessageIds = new Set<string>();
   const measuredRowInlineSizes = new WeakMap<HTMLElement, number>();
@@ -2207,6 +2219,7 @@ export function MessageList() {
         : [];
       if (appendedMessageIds.length > 0 && currentMessageIds.length >= VIRTUALIZE_THRESHOLD) {
         pendingMeasuredAppendScroll ??= 'append';
+        if (!appendScrollRafId) appendScrollMessageId = appendedMessageIds[0]!;
         pendingMeasuredAppendAnchor ??= untrack(captureVisibleScrollAnchor);
       }
       const appendedIds = currentMessageIds.length < VIRTUALIZE_THRESHOLD ? appendedMessageIds : [];
@@ -2312,6 +2325,8 @@ export function MessageList() {
   let inlinePreviewBottomFollow: {
     sessionId: string;
     inputEpoch: number;
+    /** False while it only waits for details. Other growth then follows normally. */
+    settling: boolean;
     resume: () => void;
   } | null = null;
   const pendingInlineDiffLoads = new Set<object>();
@@ -2394,24 +2409,6 @@ export function MessageList() {
       };
     }, onInlineDiffMount)
   );
-  // A newer reply takes over the change summary. Removing it shortens the previous reply, which
-  // layout would clamp at the bottom for a painted frame before the reserve catches up. Hold the
-  // row at its painted height, retire the summary, then publish the lost space as reserve before
-  // releasing the hold, the same order as an inline diff height release.
-  function retireAssistantDiffSummary(messageId: string, retire: () => void) {
-    const row = mountedMessageRows.get(messageId);
-    // An inline diff hold already owns this row's min-height and its release.
-    if (!containerRef || !row || inlineDiffHeightHolds.has(messageId) || row.style.minHeight) {
-      retire();
-      return;
-    }
-    row.style.minHeight = `${row.getBoundingClientRect().height}px`;
-    retire();
-    flush();
-    reserveInlineDiffHeightRelease(row);
-    row.style.removeProperty('min-height');
-  }
-
   function reserveInlineDiffHeightRelease(row: HTMLElement) {
     if (
       !containerRef ||
@@ -2532,9 +2529,6 @@ export function MessageList() {
       if (!currentMessageIdSet.has(messageId)) {
         zeroHeightRenderGeometrySignatures.delete(messageId);
       }
-    }
-    for (const messageId of assistantDiffContentMessageIds) {
-      if (!currentMessageIdSet.has(messageId)) assistantDiffContentMessageIds.delete(messageId);
     }
     for (const messageId of forcedVirtualContentMessageIds) {
       if (!currentMessageIdSet.has(messageId)) forcedVirtualContentMessageIds.delete(messageId);
@@ -2816,7 +2810,9 @@ export function MessageList() {
       const owner = {
         sessionId,
         inputEpoch: directScrollInputEpoch,
+        settling: true,
         resume: () => {
+          owner.settling = true;
           attempts = 0;
           stableFrames = 0;
           queueSettle();
@@ -2828,6 +2824,7 @@ export function MessageList() {
       let attempts = 0;
       let stableFrames = 0;
       let previousHeight = -1;
+      let previousStepOffset: number | null = null;
       let settleQueued = false;
       const runSettle = () => {
         // Range changes can synchronously unmount loading diffs and wake this owner again.
@@ -2864,7 +2861,15 @@ export function MessageList() {
         clearActivityExitReserve();
         appendBottomReserveTarget = 0;
         setAppendBottomReserve(0);
-        performScroll({ force: true, immediate: true });
+        // A step appended while details load may still be easing in. Its motion continues from here.
+        // Details push that step down. Growth of the step alone belongs to its own motion.
+        const stepOffset = getAppendingStepOffset();
+        const detailsSettled =
+          stepOffset !== null &&
+          previousStepOffset !== null &&
+          Math.abs(stepOffset - previousStepOffset) <= 1;
+        previousStepOffset = stepOffset;
+        if (!detailsSettled) performScroll({ force: true, immediate: true, duringAppend: true });
         const height = containerRef?.scrollHeight ?? 0;
         stableFrames =
           height === previousHeight && distanceFromBottom() <= 1 ? stableFrames + 1 : 0;
@@ -2878,7 +2883,10 @@ export function MessageList() {
         // A summary can stay geometrically stable while its diff is still loading.
         // Keep this owner until that request settles, without running idle frames.
         // Completion/unmount wakes the bounded settle; input and session epochs still win.
-        if (pendingInlineDiffLoads.size > 0 && (stableFrames >= 2 || attempts >= 12)) return;
+        if (pendingInlineDiffLoads.size > 0 && (stableFrames >= 2 || attempts >= 12)) {
+          owner.settling = false;
+          return;
+        }
         frameId = requestAnimationFrame(runSettle);
       };
       // Let the preference's DOM replacement and row measurements finish before positioning.
@@ -3846,7 +3854,6 @@ export function MessageList() {
     return getMessageEntryRenderGeometrySignature(message, {
       streaming,
       canCompact: canCompactActivityPart,
-      isDiffEligible: isAssistantDiffEligible,
     });
   }
   function getMessageEntryRenderGeometrySignature(
@@ -3854,7 +3861,6 @@ export function MessageList() {
     context: {
       streaming: StreamingLayoutProjection;
       canCompact: (part: AssistantActivityPart) => boolean;
-      isDiffEligible: (message: MessageEntry) => boolean;
     }
   ) {
     const { streaming } = context;
@@ -3868,7 +3874,7 @@ export function MessageList() {
           ? 'aborted'
           : 'error'
         : 'ok';
-    const infoProjection = `${message.info.role}:${summaryHasOmittedDiffs ? 1 : 0}:${errorProjection}:${context.isDiffEligible(message) ? 1 : 0}`;
+    const infoProjection = `${message.info.role}:${summaryHasOmittedDiffs ? 1 : 0}:${errorProjection}`;
     const partProjection = message.parts
       .map((part) => {
         if (streaming.hiddenPartKeys?.has(getPresentationPartKey(part))) return `${part.id}:queued`;
@@ -3882,58 +3888,6 @@ export function MessageList() {
       .join('|');
     return `${infoProjection}|${partProjection}`;
   }
-  // A completed reply's change summary loads after mount. Keep the hydration cover until it
-  // settles, bounded so a slow diff route cannot hold the transcript hidden.
-  function holdInitialRevealForAssistantDiff() {
-    const sessionId = untrack(() => state.activeSessionId);
-    if (!sessionId || untrack(initialPositioningSessionId) !== sessionId || !untrack(autoScroll)) {
-      return undefined;
-    }
-    const now = Date.now();
-    initialDiffRevealDeadline ??= now + INITIAL_DIFF_REVEAL_TIMEOUT_MS;
-    if (now >= initialDiffRevealDeadline) return undefined;
-    const hold = { sessionId };
-    initialDiffRevealHolds.add(hold);
-    // Runs from the row's effect cleanup too, so read list state untracked.
-    const release = () => {
-      clearTimeout(timer);
-      if (!initialDiffRevealHolds.delete(hold) || hasInitialDiffRevealHold(sessionId)) return;
-      if (followLoopParkedForDiffSessionId !== sessionId) return;
-      followLoopParkedForDiffSessionId = null;
-      untrack(() => {
-        if (
-          state.activeSessionId === sessionId &&
-          initialPositioningSessionId() === sessionId &&
-          autoScroll()
-        ) {
-          startFollowLoop(sessionId);
-        }
-      });
-    };
-    const timer = setTimeout(release, initialDiffRevealDeadline - now);
-    return release;
-  }
-
-  function hasInitialDiffRevealHold(sessionId: string) {
-    for (const hold of initialDiffRevealHolds) if (hold.sessionId === sessionId) return true;
-    return false;
-  }
-
-  function handleAssistantDiffSettledEmpty(messageId: string) {
-    if (
-      !forcedVirtualContentMessageIds.has(messageId) ||
-      !knownZeroHeightMessageIds().has(messageId)
-    ) {
-      return;
-    }
-    const row = mountedMessageRows.get(messageId);
-    if (!row || !shouldAcceptRowHeight(row, messageId, 0)) return;
-
-    forcedVirtualContentMessageIds.delete(messageId);
-    markVirtualMetricsDirty(messageId);
-    publishMeasurementVersion({ preserveVisibleAnchor: false });
-  }
-
   function shouldAcceptRowHeight(element: HTMLElement, messageId: string, height: number) {
     // A placeholder's block size comes from virtual metrics; recording it as a measurement would
     // promote a provisional estimate to an exact content height.
@@ -3941,19 +3895,6 @@ export function MessageList() {
     // A reloading summary is not a new exact measurement of the previously painted diff.
     if ((inlineDiffHeightHolds.get(messageId)?.height ?? 0) > 0) return false;
     if (height !== 0) {
-      if (knownZeroHeightMessageIds().has(messageId) && element.querySelector('.diff-summary')) {
-        const index = messageIndexById().get(messageId);
-        const message = index === undefined ? undefined : messages()[index];
-        if (message && isAssistantDiffEligible(message)) {
-          assistantDiffContentMessageIds.add(messageId);
-          setKnownZeroHeightMessageIds((current) => {
-            const next = new Set(current);
-            next.delete(messageId);
-            return next;
-          });
-          markVirtualMetricsDirty(messageId);
-        }
-      }
       zeroHeightRenderGeometrySignatures.delete(messageId);
       forcedVirtualContentMessageIds.delete(messageId);
       return true;
@@ -4184,6 +4125,7 @@ export function MessageList() {
     if (widthReflowOnly) beginWidthResize();
     const result = applyRowHeightMeasurements(measurements, { widthReflow: widthReflowOnly });
     if (!result.changed) return;
+    if (widthReflowOnly) queueWidthResizeAnchorSettle();
 
     scheduleMeasurementPublish(widthReflowOnly ? 'width' : 'content', result.scrollAdjusted);
     restorePendingHistoryAnchorIfMounted();
@@ -5580,6 +5522,10 @@ export function MessageList() {
   }
 
   function reserveActivityExitSpace(key: string) {
+    if (isDetachedReader()) {
+      reserveCollapsedActivityTraySpace(new Set([key]));
+      return;
+    }
     if (
       !containerRef ||
       containerRef.scrollTop <= 0 ||
@@ -5704,6 +5650,15 @@ export function MessageList() {
       lastAutoScrolledTrackHeight = trackRef?.getBoundingClientRect().height ?? lastTrackHeight;
       lastAutoScrolledBottomScrollTop = activityExitBottomTarget ?? lastAutoScrolledBottomScrollTop;
     });
+  }
+
+  function isDetachedReader() {
+    return (
+      !untrack(autoScroll) &&
+      !pointerScrollOwnershipActive &&
+      !diffFocusPauseActive &&
+      !untrack(editingMessage)
+    );
   }
 
   function hasActivityTrayBeforeSummary(summary: HTMLElement) {
@@ -5972,9 +5927,15 @@ export function MessageList() {
     appendBottomReserveTarget = collapseTarget;
     // Replacement trays may grow and collapse without a painted reconciliation between them.
     // Keep only the range this collapse would remove below the existing target, not its full height.
+    // A replacement card mounted in this update still has its final height here, but its measured
+    // entrance starts at zero before paint, so it cannot hold the range yet.
     const shortfall = Math.max(
       0,
-      collapseTarget - (containerRef.scrollHeight - containerRef.clientHeight - reserve)
+      collapseTarget -
+        (containerRef.scrollHeight -
+          containerRef.clientHeight -
+          reserve -
+          getPendingMeasuredEntranceHeight(containerRef))
     );
     if (shortfall > 0.5) setAppendBottomReserve((current) => current + shortfall);
     activityExitBottomTarget = collapseTarget;
@@ -6055,24 +6016,29 @@ export function MessageList() {
   function reserveCollapsedActivityTraySpace(keys: ReadonlySet<string>, animated = false) {
     // Detached thumbs need the same pre-removal reservation as bottom-follow. ResizeObserver
     // runs after native scrollbar geometry has already seen the shorter range.
+    const detached = isDetachedReader();
     if (
       keys.size === 0 ||
       !containerRef ||
       containerRef.scrollTop <= 0 ||
-      (!pointerScrollOwnershipActive &&
+      (!detached &&
+        !pointerScrollOwnershipActive &&
         (!autoScroll() || (!pinnedToBottom && getDistanceFromBottom(containerRef) > 2))) ||
       stickyNavigationOwnsScroll()
     ) {
       return;
     }
 
+    const containerTop = containerRef.getBoundingClientRect().top;
     const partIds = new Set([...keys].map((key) => key.slice(key.lastIndexOf('\u0000') + 1)));
     const trays = new Set<HTMLElement>();
     for (const item of containerRef.querySelectorAll<HTMLElement>('[data-activity-part-id]')) {
       if (!partIds.has(item.dataset.activityPartId || '')) continue;
       if (item.getClientRects().length === 0) continue;
       const tray = item.closest<HTMLElement>('.assistant-active-activity-tray');
-      if (tray) trays.add(tray);
+      // A tray above the reader is compensated by scroll anchoring, not by space below.
+      if (!tray || (detached && tray.getBoundingClientRect().bottom <= containerTop)) continue;
+      trays.add(tray);
     }
     let reserve = 0;
     const collapsingTrays: Array<{
@@ -6160,6 +6126,9 @@ export function MessageList() {
       }
     }
     if (pointerScrollOwnershipActive) reserveHeldScrollbarRange(reserve);
+    // Keep the reader's position reachable without arming an owner that could undo their next
+    // movement. Otherwise the browser clamps them down as the tray shrinks.
+    else if (detached) reserveDisclosureCollapse(Math.ceil(reserve));
     else if (animated) {
       activityExitBottomTarget ??= containerRef.scrollTop;
       captureActivityExitSummaryAnchor();
@@ -6338,6 +6307,7 @@ export function MessageList() {
     elapsedMs?: number;
     visibilityRestore?: boolean;
     reconcileReserve?: boolean;
+    duringAppend?: boolean;
   }) {
     const releasedOnReveal = releaseSuspendedBottomReserve() && options?.visibilityRestore;
     if (releasedOnReveal && trackRef) {
@@ -6367,7 +6337,10 @@ export function MessageList() {
       bottomFollowMotion.reset();
       return;
     }
-    if (appendScrollRafId || (!options?.force && userScrollRecentlyActive() && !followModeLocked)) {
+    if (
+      (appendScrollRafId && !options?.duringAppend) ||
+      (!options?.force && userScrollRecentlyActive() && !followModeLocked)
+    ) {
       bottomFollowMotion.reset();
       return;
     }
@@ -6390,8 +6363,9 @@ export function MessageList() {
       !bottomFollowResumePending &&
       !widthResizeActive &&
       !(
-        inlinePreviewBottomFollow?.sessionId === state.activeSessionId &&
-        inlinePreviewBottomFollow?.inputEpoch === directScrollInputEpoch
+        inlinePreviewBottomFollow?.settling &&
+        inlinePreviewBottomFollow.sessionId === state.activeSessionId &&
+        inlinePreviewBottomFollow.inputEpoch === directScrollInputEpoch
       ) &&
       currentBottom > lastAutoScrolledBottomScrollTop + 1 &&
       !userScrollRecentlyActive() &&
@@ -6435,6 +6409,16 @@ export function MessageList() {
       if (containerRef) setViewportHeight(containerRef.clientHeight);
     })();
     hideStickyPreviewAfterProgrammaticDownwardScroll(previousScrollTop);
+  }
+
+  /** Content height above the step that is easing in, or null without such a step. */
+  function getAppendingStepOffset() {
+    const row =
+      appendScrollRafId && appendScrollMessageId
+        ? mountedMessageRows.get(appendScrollMessageId)
+        : undefined;
+    if (!row || !trackRef) return null;
+    return row.getBoundingClientRect().top - trackRef.getBoundingClientRect().top;
   }
 
   function cancelAppendScrollTransition() {
@@ -6818,8 +6802,9 @@ export function MessageList() {
     initialScrollRafId = 0;
     activeFollowLoopSessionId = null;
 
-    const startedAt = performance.now();
-    const startTop = containerRef.scrollTop;
+    let startedAt = performance.now();
+    let startTop = containerRef.scrollTop;
+    let previousTarget = bottomScrollTop();
     appendScrollSessionId = sessionId;
     followModeLocked = true;
     pinnedToBottom = true;
@@ -6841,6 +6826,13 @@ export function MessageList() {
 
       reconcileAppendBottomReserve();
       const target = bottomScrollTop();
+      // A step can arrive empty and get its rows later. Time spent at rest must not count toward
+      // that growth, or most of it moves in one frame.
+      if (target > previousTarget + 1 && container.scrollTop >= previousTarget - 1) {
+        startTop = container.scrollTop;
+        startedAt = now - APPEND_SCROLL_FRAME_MS;
+      }
+      previousTarget = target;
       const progress = Math.min(1, Math.max(0, (now - startedAt) / APPEND_SCROLL_TRANSITION_MS));
       const interpolatedTop = startTop + (target - startTop) * progress;
       const nextTop =
@@ -7186,18 +7178,6 @@ export function MessageList() {
         isWorking
           ? BOTTOM_FOLLOW_SETTLE_FRAME_COUNT
           : 1;
-      if (
-        bottomFollowSettleFrames >= settleFrameCount &&
-        initialFollowupRestore()?.sessionId !== sessionId &&
-        hasInitialDiffRevealHold(sessionId)
-      ) {
-        // The layout is settled except for a pending change summary. Stop polling; releasing
-        // the hold restarts this loop, which positions the grown tail before revealing it.
-        followLoopParkedForDiffSessionId = sessionId;
-        activeFollowLoopSessionId = null;
-        if (!activityExitSummarySettleRafId) lastBottomScrollFrameAt = null;
-        return;
-      }
       if (
         bottomFollowSettleFrames >= settleFrameCount &&
         initialFollowupRestore()?.sessionId !== sessionId
@@ -8598,7 +8578,7 @@ export function MessageList() {
           !isAssistantActivityPartRunning(part) ||
           !activeToolActivityMessageIds().has(part.messageID) ||
           !shouldCompactAssistantActivityPart(part, {
-            keepEditInline: keepTrailingTurnEditMessageIds().has(part.messageID),
+            keepEditInline: keepInlineActivityMessageIds().has(part.messageID),
             keepReasoningInline: inlineThinkingMessageIds().has(part.messageID),
           }) ||
           getQuestionRequestForTool(part)
@@ -9284,16 +9264,19 @@ export function MessageList() {
         stickyUserMessagePreviewCandidate(),
         stickyNavigationOwnsScroll(),
         state.activeSessionId && isSessionHistoryTruncated(state.activeSessionId),
+        stagedRevertBoundary(),
       ] as const,
-    ([candidate, navigating, truncated]) => {
+    ([candidate, navigating, truncated, revertBoundary]) => {
       // Compare against the last published overlay without making it select itself.
       const current = untrack(stickyUserMessagePreview);
+      // A staged rewind hides this prompt even when it is still on an unloaded page.
+      const currentRewound = !!current && isMessageBehindStagedRevert(current.id, revertBoundary);
 
       // Navigation already handed the overlay to its source. Coalesced viewport geometry can
       // still nominate the old preview while measurements settle; do not paint it again.
       if (!current && navigating) return;
 
-      if (current && shouldDeferStickyDuringUpwardHandoff()) return;
+      if (current && !currentRewound && shouldDeferStickyDuringUpwardHandoff()) return;
 
       if (
         current?.id === candidate?.id &&
@@ -9327,7 +9310,7 @@ export function MessageList() {
         return;
       }
 
-      if (shouldHideStickyUserMessagePreviewAfterLayout(current)) {
+      if (currentRewound || shouldHideStickyUserMessagePreviewAfterLayout(current)) {
         setStickyUserMessagePreview(null);
         previousStickyPreviewId = current?.id ?? null;
         return;
@@ -9414,17 +9397,13 @@ export function MessageList() {
       pendingWheelResizeAnchor = null;
       measuredHeights.clear();
       zeroHeightRenderGeometrySignatures.clear();
-      assistantDiffContentMessageIds.clear();
       forcedVirtualContentMessageIds.clear();
       viewportForcedVirtualContentMessageIds.clear();
       setMeasurementVersion((version) => version + 1);
       pendingInitialScrollSessionId = editingAtSessionStart ? null : sessionId;
       pendingInitialHistoryFillSessionId = editingAtSessionStart ? null : sessionId;
       setInitialFollowupRestore(null);
-      initialDiffRevealHolds.clear();
-      initialDiffRevealDeadline = undefined;
       thinkingReadingAnchor = null;
-      followLoopParkedForDiffSessionId = null;
       setInitialPositioningSessionId(
         !editingAtSessionStart && untrack(() => state.messagesLoading || messages().length > 0)
           ? sessionId
@@ -9458,6 +9437,56 @@ export function MessageList() {
       }
     }
   );
+
+  // A staged rewind hides every loaded message when its prompt is on an older page. Nothing is left
+  // to scroll, so load the pages before the boundary through the ordinary history owner.
+  const rewindHidesLoadedHistory = createMemo(
+    () => {
+      const sessionId = state.activeSessionId;
+      const boundary = stagedRevertBoundary();
+      if (!sessionId || !boundary || state.messagesLoading || messages().length > 0) return null;
+      return {
+        sessionId,
+        boundary,
+        truncated: isSessionHistoryTruncated(sessionId),
+        windowVersion: getSessionMessageWindowStateVersion(sessionId),
+      };
+    },
+    {
+      equals: (a, b) =>
+        a?.sessionId === b?.sessionId &&
+        a?.boundary === b?.boundary &&
+        a?.truncated === b?.truncated &&
+        a?.windowVersion === b?.windowVersion,
+    }
+  );
+  createEffect(rewindHidesLoadedHistory, (hidden, previous) => {
+    if (hidden) {
+      // A failed page waits for Retry or the next upward gesture instead of looping here.
+      if (hidden.truncated && !untrack(() => isSessionHistoryLoadFailed(hidden.sessionId))) {
+        void untrack(() => handleLoadOlderHistory());
+      }
+      return;
+    }
+    if (
+      !previous ||
+      pendingNewTurnMessageId ||
+      untrack(
+        () =>
+          state.activeSessionId !== previous.sessionId ||
+          state.messagesLoading ||
+          messages().length === 0
+      )
+    ) {
+      return;
+    }
+    // The empty view had no reading position, even if the user scrolled it. Open at the end of the
+    // visible transcript and fill the viewport like a newly opened session.
+    pendingInitialScrollSessionId = previous.sessionId;
+    pendingInitialHistoryFillSessionId = previous.sessionId;
+    pinnedToBottom = true;
+    setAutoScroll(true);
+  });
 
   createEffect(
     () => [state.activeSessionId, messages().length, state.messagesLoading] as const,
@@ -9907,7 +9936,7 @@ export function MessageList() {
   );
   createEffect(fileEditTotals, (totals) => publishFileEditTotals(totals));
   onCleanup(() => publishFileEditTotals(null));
-  const trailingTurnInlineEditRetention = createMemo<{
+  const inlineActivityRetention = createMemo<{
     sessionId: string | null;
     userMessageId: string | null;
     messageIds: ReadonlySet<string>;
@@ -9954,52 +9983,13 @@ export function MessageList() {
         }
       : retained;
   });
-  const keepTrailingTurnEditMessageIds = createMemo(
-    () => trailingTurnInlineEditRetention().messageIds
+  const keepInlineActivityMessageIds = createMemo(() => inlineActivityRetention().messageIds);
+  // Thoughts follow the same rule as file edits: whatever ran while this chat was open stays in place
+  // through later prompts, and folds into Explored when the chat is reopened.
+  const noThinkingMessageIds: ReadonlySet<string> = new Set();
+  const inlineThinkingMessageIds = createMemo(() =>
+    expandThinking() ? keepInlineActivityMessageIds() : noThinkingMessageIds
   );
-  const inlineThinkingTurn = createMemo<{
-    sessionId: string | null;
-    userMessageId: string | null;
-    messageIds: ReadonlySet<string>;
-  }>((previous = { sessionId: null, userMessageId: null, messageIds: new Set<string>() }) => {
-    const sessionId = state.activeSessionId;
-    const turn = trailingAssistantTurn();
-    const empty = {
-      sessionId,
-      userMessageId: null,
-      messageIds: new Set<string>(),
-    };
-    if (!expandThinking() || !sessionId || messages().length === 0 || !turn) return empty;
-    if (turn.assistantMessageIds.size === 0) return empty;
-
-    const working = isSessionTreeStatusWorking(sessionId) || isSessionAwaitingInput(sessionId);
-    if (working) {
-      return {
-        sessionId,
-        userMessageId: turn.userMessageId,
-        messageIds: turn.assistantMessageIds,
-      };
-    }
-
-    const completedWhileOpen =
-      previous.sessionId === sessionId &&
-      previous.userMessageId === turn.userMessageId &&
-      previous.messageIds.size > 0 &&
-      !!turn.latestAssistant?.time.completed;
-    return completedWhileOpen
-      ? {
-          sessionId,
-          userMessageId: turn.userMessageId,
-          messageIds: turn.assistantMessageIds,
-        }
-      : empty;
-  });
-  const inlineThinkingTurnKey = createMemo(() => {
-    const turn = inlineThinkingTurn();
-    return turn.sessionId && turn.userMessageId
-      ? `${turn.sessionId}\u0000${turn.userMessageId}`
-      : null;
-  });
   const streamingThinkingTurnKey = createMemo(() => {
     const sessionId = state.activeSessionId;
     const turn = trailingAssistantTurn();
@@ -10027,15 +10017,11 @@ export function MessageList() {
     return () => window.clearTimeout(timer);
   });
   const expandedThinkingMessageIds = createMemo<ReadonlySet<string>>(() => {
-    const turn = inlineThinkingTurn();
-    if (!inlineThinkingTurnKey() || autoExpandedThinkingTurnKey() !== inlineThinkingTurnKey()) {
-      return new Set<string>();
-    }
-    return turn.messageIds;
+    const turnKey = streamingThinkingTurnKey();
+    return turnKey !== null && autoExpandedThinkingTurnKey() === turnKey
+      ? (trailingAssistantTurn()?.assistantMessageIds ?? noThinkingMessageIds)
+      : noThinkingMessageIds;
   });
-  const inlineThinkingMessageIds = createMemo<ReadonlySet<string>>(
-    () => inlineThinkingTurn().messageIds
-  );
   const historyThinkingLayoutSignatures = mergeHistorySegmentMaps(
     mapHistorySegments((segment) => {
       const expandedMessageIds = segment.restrictMessages(expandedThinkingMessageIds);
@@ -10274,29 +10260,23 @@ export function MessageList() {
       (part.type !== 'tool' ||
         (!getQuestionRequestForTool(part) && !getPermissionMatchForTool(part)));
   const canCompactActivityPart = createCanCompactActivityPart(
-    keepTrailingTurnEditMessageIds,
+    keepInlineActivityMessageIds,
     inlineThinkingMessageIds
   );
   const historySegmentActivity = mapHistorySegments((segment, index) => ({
     ...historySegmentPresentation[index]!,
     activeMessageIds: segment.restrictMessages(activeActivityMessageIds),
     canCompact: createCanCompactActivityPart(
-      segment.restrictMessages(keepTrailingTurnEditMessageIds),
+      segment.restrictMessages(keepInlineActivityMessageIds),
       segment.restrictMessages(inlineThinkingMessageIds)
     ),
   }));
   const historyMessageRenderGeometrySignatures = mergeHistorySegmentMaps(
     mapHistorySegments((segment, index) => {
-      const lastAssistantId = createMemo(() => {
-        const messageId = lastAssistantID();
-        return messageId !== null && segment.messageIds().has(messageId) ? messageId : null;
-      });
       return createMemo(() => {
         const context = {
           streaming: historySegmentActivity[index]!.streaming(),
           canCompact: historySegmentActivity[index]!.canCompact,
-          isDiffEligible: (message: MessageEntry) =>
-            getAssistantDiffRequest(message.info, message.info.id === lastAssistantId()) !== null,
         };
         return new Map(
           segment
@@ -11009,27 +10989,17 @@ export function MessageList() {
       const modelChanges = modelChangeMap();
       const dialogSummaries = rowAssistantDialogSummaryMap();
       const pauses = rowSessionPauseMap();
-      const staleDiffIds = new Set<string>();
-      for (const messageId of assistantDiffContentMessageIds) {
-        const index = messageIndexById().get(messageId);
-        const message = index === undefined ? undefined : messages()[index];
-        if (!message || !isAssistantDiffEligible(message)) {
-          staleDiffIds.add(messageId);
-        }
-      }
       const next = new Set(
         [...candidates].filter(
           (messageId) =>
             !modelChanges.has(messageId) &&
             !dialogSummaries.has(messageId) &&
-            !pauses.has(messageId) &&
-            (!assistantDiffContentMessageIds.has(messageId) || staleDiffIds.has(messageId))
+            !pauses.has(messageId)
         )
       );
-      return { next, staleDiffIds };
+      return next;
     },
-    ({ next, staleDiffIds }) => {
-      for (const messageId of staleDiffIds) assistantDiffContentMessageIds.delete(messageId);
+    (next) => {
       const previous = untrack(knownZeroHeightMessageIds);
       if (previous.size === next.size && [...next].every((messageId) => previous.has(messageId))) {
         return;
@@ -12003,6 +11973,37 @@ export function MessageList() {
             )}
           </Show>
           <Show
+            when={
+              !state.pendingSessionSelectionId &&
+              (messages().length > 0 || rewindHidesLoadedHistory()) &&
+              showTruncatedHistoryBanner()
+            }
+          >
+            <Show
+              when={historyLoadFailed()}
+              fallback={
+                <div
+                  class={`message-history-banner${loadingOlderHistory() ? ' is-loading' : ''}`}
+                  aria-hidden="true"
+                />
+              }
+            >
+              <div class="message-history-banner is-error" role="alert">
+                <span class="message-history-banner-error-text">
+                  Couldn't load earlier messages
+                </span>
+                <button
+                  type="button"
+                  class="message-history-banner-retry"
+                  disabled={loadingOlderHistory()}
+                  onClick={() => void handleLoadOlderHistory()}
+                >
+                  {loadingOlderHistory() ? 'Retrying…' : 'Retry'}
+                </button>
+              </div>
+            </Show>
+          </Show>
+          <Show
             when={!state.pendingSessionSelectionId && messages().length > 0}
             fallback={
               <Show when={!state.messagesLoading && shouldShowStarterLogo()}>
@@ -12051,31 +12052,6 @@ export function MessageList() {
               </Show>
             }
           >
-            <Show when={showTruncatedHistoryBanner()}>
-              <Show
-                when={historyLoadFailed()}
-                fallback={
-                  <div
-                    class={`message-history-banner${loadingOlderHistory() ? ' is-loading' : ''}`}
-                    aria-hidden="true"
-                  />
-                }
-              >
-                <div class="message-history-banner is-error" role="alert">
-                  <span class="message-history-banner-error-text">
-                    Couldn't load earlier messages
-                  </span>
-                  <button
-                    type="button"
-                    class="message-history-banner-retry"
-                    disabled={loadingOlderHistory()}
-                    onClick={() => void handleLoadOlderHistory()}
-                  >
-                    {loadingOlderHistory() ? 'Retrying…' : 'Retry'}
-                  </button>
-                </div>
-              </Show>
-            </Show>
             <VirtualizedContent
               presentation={presentation}
               messages={messages()}
@@ -12149,9 +12125,6 @@ export function MessageList() {
               observeMeasuredRow={observeMeasuredRow}
               questionRequestForTool={getQuestionRequestForTool}
               permissionMatchForTool={getPermissionMatchForTool}
-              onAssistantDiffSettledEmpty={handleAssistantDiffSettledEmpty}
-              onAssistantDiffLoadStart={holdInitialRevealForAssistantDiff}
-              onAssistantDiffSummaryRetire={retireAssistantDiffSummary}
               onWorkedSummaryHoverChange={handleWorkedSummaryHoverChange}
               onUserMessageHoverChange={handleWorkedSummaryHoverChange}
             />

@@ -28,6 +28,10 @@ class ProviderQuotaBackend(
     private data class Entry(val identity: String, val status: JsonObject, val expires: Long)
     private val cache = ConcurrentHashMap<Key, Entry>()
     private val lastGood = ConcurrentHashMap<Key, Entry>()
+    private val zaiAccounts = ConcurrentHashMap<String, Entry>()
+    private data class CatalogKey(val provider: String, val directory: String?)
+    private val zaiProviders = ConcurrentHashMap<CatalogKey, JsonObject>()
+    private val zaiIdentities = ConcurrentHashMap<CatalogKey, String>()
     private val backoff = ConcurrentHashMap<Key, Long>()
     private data class AuthFailure(val identity: String, val note: String, val retryAt: Long, val backoff: Long)
     private val authFailures = ConcurrentHashMap<String, AuthFailure>()
@@ -48,6 +52,7 @@ class ProviderQuotaBackend(
         val now = clock()
         cache.entries.removeIf { it.value.expires <= now }
         lastGood.entries.removeIf { it.value.expires <= now }
+        zaiAccounts.entries.removeIf { it.value.expires <= now }
         val fresh = CompletableFuture<JsonObject>()
         val future = inFlight.putIfAbsent(key, fresh) ?: fresh.also {
             val version = generation.get()
@@ -87,9 +92,31 @@ class ProviderQuotaBackend(
             val v2 = apiVersion() == 2
             if (attached && !v2) return status(key, "unsupported",
                 "Provider quota checks need server-side credentials and are not supported in attach-only mode. Check usage with your provider or on the OpenCode server host.")
-            val metadata = request("GET", "/config/providers", null, key.directory)
-            val providers = metadata.asObjectOrNull().elements("providers").ifEmpty { metadata.asArrayOrNull()?.toList().orEmpty() }
-            val provider = providers.firstOrNull { it.asObjectOrNull().str("id") == key.provider }.asObjectOrNull()
+            val catalogKey = CatalogKey(key.provider, key.directory)
+            val localZai = isZai(key) && !attached
+            if (localZai) poll.identity = zaiIdentities[catalogKey].orEmpty()
+            fun readProvider(): JsonObject? {
+                val metadata = request("GET", "/config/providers", null, key.directory)
+                val providers = metadata.asObjectOrNull().elements("providers").ifEmpty { metadata.asArrayOrNull()?.toList().orEmpty() }
+                return providers.firstOrNull { it.asObjectOrNull().str("id") == key.provider }.asObjectOrNull()
+            }
+            val known = if (localZai) zaiProviders[catalogKey] else null
+            val provider = if (known == null) readProvider() else {
+                val lookup = executor.submit<JsonObject?> { readProvider() }
+                try { lookup.get(1500, TimeUnit.MILLISECONDS) }
+                catch (_: java.util.concurrent.TimeoutException) { known }
+                catch (_: java.util.concurrent.ExecutionException) { known }
+                finally { lookup.cancel(true) }
+            }
+            if (localZai && provider == null) {
+                synchronized(lifecycle) {
+                    if (!poll.retired && version == generation.get() && zaiProviders[catalogKey] === known) {
+                        zaiProviders.remove(catalogKey)
+                        zaiIdentities.remove(catalogKey)
+                    }
+                }
+                return status(key, "unsupported", "Provider was not found in OpenCode configuration")
+            }
             val native = if (v2 && (key.provider in setOf("opencode", "opencode-go") || provider.str("integrationID") == "opencode")) {
                 try {
                     val response = requestUsageLimits(key.directory).asObjectOrNull()
@@ -123,7 +150,8 @@ class ProviderQuotaBackend(
                 }
                 // Re-read identity before using a quota cache, so logging in with a new
                 // account cannot show the previous account's remaining allowance.
-                identity = if (attached) QuotaCredentials.fingerprint("attached-v2", Json.stringify(provider), Json.stringify(auth))
+                identity = if (localZai) QuotaCredentials.fingerprint(key.provider, token.orEmpty())
+                    else if (attached) QuotaCredentials.fingerprint("attached-v2", Json.stringify(provider), Json.stringify(auth))
                     else QuotaCredentials.fingerprint(Json.stringify(provider), Json.stringify(auth),
                     Json.stringify(if (key.provider == "anthropic" && auth.obj("anthropic").str("type") != "oauth") credentials.read(credentials.claudePath) else null),
                     Json.stringify(if (key.provider == "openai") credentials.codex(auth) else null),
@@ -131,12 +159,17 @@ class ProviderQuotaBackend(
                     token.orEmpty(), claudeAgentToken.orEmpty(),
                     if (key.provider == "github-copilot" && token == null) credentials.copilotFallback().orEmpty() else "")
                 poll.identity = identity
+                if (localZai) synchronized(lifecycle) {
+                    if (poll.retired || closed || version != generation.get()) return status(key, "error", "Provider settings changed during the poll; retrying")
+                    zaiProviders[catalogKey] = provider
+                    zaiIdentities[catalogKey] = identity
+                }
                 poll.authFailure = authFailures[key.provider]
                 authFailures[key.provider]?.let { failure ->
                     if (failure.identity != identity) authFailures.remove(key.provider, failure)
                     else if (failure.retryAt > clock()) return status(key, "unsupported", failure.note).apply {
                         if (isZai(key)) { addProperty("failureKind", "authentication"); addProperty("retryAt", failure.retryAt) }
-                    }
+                    }.let { retainedZai(key, identity, it) ?: it }
                 }
                 cache[key]?.takeIf { it.identity == identity && it.expires > clock() }?.let { return it.status }
                 val writeAuth: ((String, JsonObject) -> Unit)? = if (v2) null else { id, value ->
@@ -171,7 +204,7 @@ class ProviderQuotaBackend(
             // Keep stable credential identities host-only, including in cached and pushed status.
             warning.text("connectionID")?.let { warning.addProperty("connectionID", QuotaCredentials.fingerprint(it)) }
         }
-        poll.identity = identity
+        if (identity.isNotEmpty()) poll.identity = identity
         return synchronized(lifecycle) {
             if (poll.retired) return@synchronized result
             finish(key, version, poll, result, rejectedCredentials)
@@ -182,18 +215,21 @@ class ProviderQuotaBackend(
         var result = initial
         val identity = poll.identity
         if (closed || generation.get() != version) return status(key, "error", "Provider settings changed during the poll; retrying")
+        if (isZai(key) && identity.isNotEmpty() && identity != zaiIdentities[CatalogKey(key.provider, key.directory)]) {
+            return status(key, "error", "Provider credentials changed during the poll; retrying")
+        }
         val currentAuth = authFailures[key.provider]
         if (isZai(key) && result.str("status") == "available" && currentAuth != null &&
             currentAuth !== poll.authFailure && currentAuth.identity == identity) return status(key, "unsupported", currentAuth.note).apply {
             addProperty("failureKind", "authentication"); addProperty("retryAt", currentAuth.retryAt)
-        }
+        }.let { retainedZai(key, identity, it) ?: it }
         if (rejectedCredentials && identity.isNotEmpty()) {
             val previous = authFailures[key.provider]
-            val delay = if (previous?.identity == identity) minOf(previous.backoff * 2, 3_600_000L) else 300_000L
+            val delay = if (previous?.identity == identity) minOf(previous.backoff * 2, if (isZai(key)) 300_000L else 3_600_000L)
+                else if (isZai(key)) 60_000L else 300_000L
             authFailures[key.provider] = AuthFailure(identity, result.str("note").orEmpty(), clock() + delay, delay)
             if (isZai(key)) {
                 cache.keys.filter { it.provider == key.provider }.forEach(cache::remove)
-                lastGood.keys.filter { it.provider == key.provider }.forEach(lastGood::remove)
                 result.addProperty("failureKind", "authentication")
             }
         } else if (result.str("status") == "available") authFailures.remove(key.provider)
@@ -201,17 +237,19 @@ class ProviderQuotaBackend(
             "available" -> { backoff.remove(key); 30_000L }
             "unsupported" -> { backoff.remove(key); 60_000L }
             else -> if (result.str("note")?.contains("429") == true) {
-                backoff.compute(key) { _, previous -> ((previous ?: 30_000L) * 2).coerceAtMost(3_600_000L) }!!
+                backoff.compute(key) { _, previous -> ((previous ?: 30_000L) * 2).coerceAtMost(if (isZai(key)) 300_000L else 3_600_000L) }!!
             } else { backoff.remove(key); 15_000L }
         }
-        val previous = lastGood[key]?.takeIf { it.identity == identity && identity.isNotEmpty() }
+        val previous = (if (isZai(key)) zaiAccounts[identity] else lastGood[key])?.takeIf { it.identity == identity && identity.isNotEmpty() }
         val resets = previous?.status.obj("usageLimitResets")?.takeIf {
             clock() - (it.long("checkedAt") ?: previous?.status.long("checkedAt") ?: 0) < 900_000
         }?.deepCopy()?.apply {
             if (!has("checkedAt")) addProperty("checkedAt", previous!!.status.long("checkedAt"))
             addProperty("stale", true)
         }
-        if (result.str("status") == "error") {
+        if (isZai(key) && (result.str("status") == "error" || rejectedCredentials)) {
+            result = retainedZai(key, identity, result) ?: result
+        } else if (result.str("status") == "error") {
             previous?.takeIf { it.expires > clock() && clock() - (it.status.long("checkedAt") ?: 0) < 900_000 }?.let {
                 result = it.status.deepCopy().apply {
                     addProperty("note", "Last successful quota snapshot. ${result.str("note")}")
@@ -222,15 +260,19 @@ class ProviderQuotaBackend(
             }
         } else if (result.str("status") == "available") {
             if (result.bool("usageLimitResetsUnavailable") == true && resets != null) result.add("usageLimitResets", resets)
-            lastGood[key] = Entry(identity, result.deepCopy(), clock() + 900_000)
+            if (isZai(key)) {
+                val at = result.long("checkedAt") ?: clock()
+                if (at >= (previous?.status.long("checkedAt") ?: 0)) zaiAccounts[identity] = Entry(identity, result.deepCopy(), at + ZAI_RETENTION)
+            } else lastGood[key] = Entry(identity, result.deepCopy(), clock() + 900_000)
         } else {
             lastGood.remove(key)
         }
-        var expires = if (result.str("status") == "available") minOf(clock() + ttl, (result.long("checkedAt") ?: clock()) + 900_000)
+        var expires = if (result.str("status") == "available") minOf(clock() + ttl, (result.long("checkedAt") ?: clock()) + if (isZai(key)) ZAI_RETENTION else 900_000)
             else clock() + ttl
+        if (isZai(key)) result.elements("windows").mapNotNull { it.asObjectOrNull().long("resetAt") }.minOrNull()?.let { expires = minOf(expires, it) }
         result.obj("usageLimitResets")?.takeIf { it.bool("stale") == true }?.long("checkedAt")?.let { expires = minOf(expires, it + 900_000) }
         if (isZai(key) && (result.str("status") != "available" || result.bool("stale") == true)) {
-            result.addProperty("retryAt", if (result.str("failureKind") == "authentication") authFailures[key.provider]?.retryAt ?: expires else expires)
+            result.addProperty("retryAt", if (rejectedCredentials) authFailures[key.provider]?.retryAt ?: expires else expires)
         }
         cache[key] = Entry(identity, result, expires)
         onUpdate(Json.obj("directory" to key.directory, "status" to result.deepCopy()))
@@ -238,6 +280,24 @@ class ProviderQuotaBackend(
     }
 
     private fun isZai(key: Key) = key.provider in setOf("zai", "zai-coding-plan")
+
+    private fun retainedZai(key: Key, identity: String, failure: JsonObject): JsonObject? {
+        val entry = zaiAccounts[identity]?.takeIf { it.expires > clock() } ?: return null
+        val windows = entry.status.elements("windows").filter { (it.asObjectOrNull().long("resetAt") ?: Long.MAX_VALUE) > clock() }
+        if (windows.isEmpty()) return null
+        return entry.status.deepCopy().apply {
+            add("windows", Json.array(windows))
+            addProperty("modelID", key.model)
+            addProperty("stale", true)
+            addProperty("note", "Showing the last successful quota snapshot. ${failure.str("note")}")
+            failure.long("retryAt")?.let { addProperty("retryAt", it) }
+            obj("usageLimitResets")?.let {
+                if (clock() - (it.long("checkedAt") ?: 0) >= 900_000) remove("usageLimitResets") else it.addProperty("stale", true)
+            }
+        }
+    }
+
+    private companion object { const val ZAI_RETENTION = 86_400_000L }
 
     /** Credentials stay host-only. No local database, files, inactive account or env fallback. */
     private fun attachedOpenAI(response: JsonElement?): JsonObject {
@@ -272,6 +332,9 @@ class ProviderQuotaBackend(
         closed = true
         inFlight.forEach { (key, future) -> future.complete(status(key, "error", "Provider quota backend is disposed")) }
         clearCache()
+        zaiAccounts.clear()
+        zaiProviders.clear()
+        zaiIdentities.clear()
         executor.shutdownNow()
         Unit
     }

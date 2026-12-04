@@ -10,6 +10,9 @@ enum class ServerErrorKind(val id: String) {
     UPDATE_REQUIRED("update-required"),
     UPDATE_BLOCKED("update-blocked"),
     UPDATE_FAILED("update-failed"),
+    CRASHED("server-crashed"),
+    NOT_STARTING("server-not-starting"),
+    UNRESPONSIVE("server-unresponsive"),
     GENERIC("generic"),
 }
 
@@ -39,6 +42,7 @@ data class ServerErrorDetail(
     val observed: String? = null,
     val required: String? = null,
     val cause: String? = null,
+    val retrying: Boolean? = null,
 ) {
     fun toJson(): JsonObject = JsonObject().apply {
         addProperty("kind", kind.id)
@@ -51,6 +55,7 @@ data class ServerErrorDetail(
         observed?.let { addProperty("observed", it) }
         required?.let { addProperty("required", it) }
         cause?.let { addProperty("cause", it) }
+        retrying?.let { addProperty("retrying", it) }
     }
 }
 
@@ -64,8 +69,10 @@ enum class EventStreamState(val id: String) { HEALTHY("healthy"), DEGRADED("degr
 sealed interface ServerStatus {
     fun toJson(): JsonObject
 
-    data object Starting : ServerStatus {
-        override fun toJson(): JsonObject = Json.obj("state" to "starting")
+    data class Starting(val waitingForWindow: Boolean = false) : ServerStatus {
+        override fun toJson(): JsonObject = Json.obj("state" to "starting").apply {
+            if (waitingForWindow) addProperty("waitingForWindow", true)
+        }
     }
 
     data object Stopped : ServerStatus {

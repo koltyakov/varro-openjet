@@ -407,6 +407,12 @@ class OpenCodeV2IntegrationTest {
                         "url" to "data:text/plain;charset=utf-8,Fixture%20annotation%20text")))).data.asObjectOrNull()
             assertTrue(answer.arr("parts")!!.any { it.asObjectOrNull().str("text") == "OpenJet stream verified." })
             val completedHistory = transport.request("GET", "/session/$id/message").data!!.asJsonArray
+            if (OpenCodeCli.compareVersions(version, "2.4.4") >= 0) {
+                val local = varro.host.LocalStepFiles.read(root.resolve("test.db"), id, 2, { false }, {})
+                val record = requireNotNull(local) { "Released step history did not use the local database reader" }.first()
+                assertTrue(record.steps.isNotEmpty())
+                assertEquals(workspace.toRealPath(), java.nio.file.Path.of(record.steps.last().location!!.directory).toRealPath())
+            }
             val sourceUserID = completedHistory.map { it.asJsonObject }.single { it.obj("info").str("id") == answer.obj("info").str("id") }.obj("info").str("parentID")!!
             assertEquals("Verify fixture", transport.request("GET", "/session/$id/message/$sourceUserID").data.asObjectOrNull().obj("info").str("followupTitle"))
             val nativePrompt = transport.request("GET", "/api/session/$id/message/$sourceUserID").data.asObjectOrNull().obj("data")!!

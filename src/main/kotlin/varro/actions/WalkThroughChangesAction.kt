@@ -35,7 +35,6 @@ import varro.host.WalkthroughTooLargeException
 import varro.server.ServerStatus
 import varro.settings.VarroSettings
 import java.util.concurrent.CancellationException
-import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
 /**
@@ -206,17 +205,8 @@ class WalkThroughChangesAction : AnAction(), DumbAware {
 
         private fun awaitServer(service: VarroProjectService, indicator: ProgressIndicator) {
             service.ensureServerStarted()
-            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(SERVER_START_SECONDS)
-            while (true) {
-                check(indicator)
-                when (val status = service.server.currentStatus()) {
-                    is ServerStatus.Running -> return
-                    is ServerStatus.Error -> error(status.message)
-                    else -> Unit
-                }
-                if (System.nanoTime() - deadline >= 0) error("OpenCode did not become available within $SERVER_START_SECONDS seconds")
-                Thread.sleep(100)
-            }
+            service.server.awaitStartup { check(indicator) }
+            check(service.server.currentStatus() is ServerStatus.Running) { "OpenCode is not running" }
         }
     }
 
@@ -240,7 +230,6 @@ class WalkThroughChangesAction : AnAction(), DumbAware {
     }
 
     internal companion object {
-        private const val SERVER_START_SECONDS = 30L
 
         /**
          * Offers only scopes that were captured. A scope over a capture limit is never

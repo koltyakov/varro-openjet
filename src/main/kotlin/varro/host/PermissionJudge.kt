@@ -32,6 +32,7 @@ class PermissionJudge(
     fun judge(body: JsonElement?): JsonObject {
         val input = body.asObjectOrNull()
         val permission = input.obj("permission") ?: return ask("Missing permission context.")
+        if (permission.obj("metadata").bool("required") == true) return ask("OpenCode requires a manual decision.")
         val type = (permission.text("type") ?: permission.text("permission") ?: "").lowercase()
         if (permission.text("sessionID") == null || type.isEmpty()) return ask("Missing permission context.")
         if (apiVersion() == 2 && type in setOf("bash", "shell")) {

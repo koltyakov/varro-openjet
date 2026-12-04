@@ -39,6 +39,7 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
 
     /** Start OpenCode automatically the first time the tool window needs it. */
     var serverAutoStart: Boolean = true
+    var serverAutoRestart: Boolean = true
 
     // --- chat -----------------------------------------------------------------
 
@@ -102,7 +103,7 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
         decisionsJevAutoApprove = false
     }
 
-    var chatAutoRenameUntitledSessions: Boolean = false
+    var chatAutoRenameUntitledSessions: Boolean = true
     var chatEnableAskAgent: Boolean = true
 
     /**

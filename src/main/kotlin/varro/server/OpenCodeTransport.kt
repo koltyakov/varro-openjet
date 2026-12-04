@@ -48,6 +48,7 @@ data class RequestOptions(
     val deadlineNanos: Long? = null,
     /** Local database maintenance must compare and address exact native stored paths. */
     val nativePaths: Boolean = false,
+    val onResponseBytes: ((Int) -> Unit)? = null,
 ) {
     fun checkCancelled() {
         if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
@@ -273,7 +274,7 @@ class OpenCodeTransport(
 
         val text = response.body().use { stream ->
             run {
-                val read = CompletableFuture.supplyAsync({ readBounded(stream, options.maxResponseBytes) }, bodyExecutor)
+                val read = CompletableFuture.supplyAsync({ readBounded(stream, options.maxResponseBytes, options.onResponseBytes) }, bodyExecutor)
                 inFlight.add(read)
                 try {
                     var text: String? = null
@@ -708,13 +709,14 @@ class OpenCodeTransport(
         bodyExecutor.shutdownNow()
     }
 
-    private fun readBounded(stream: InputStream, maxBytes: Long): String {
+    private fun readBounded(stream: InputStream, maxBytes: Long, onBytes: ((Int) -> Unit)? = null): String {
         val buffer = ByteArray(16 * 1024)
         val out = java.io.ByteArrayOutputStream()
         var total = 0L
         while (true) {
             val read = stream.read(buffer)
             if (read < 0) break
+            onBytes?.invoke(read)
             total += read
             if (total > maxBytes) throw OpenCodeResponseTooLargeException(maxBytes)
             out.write(buffer, 0, read)

@@ -71,6 +71,11 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                     .comment("Turn off if you run the server yourself. Some CLI and server configuration actions are then unavailable.")
             }
             row {
+                checkBox("Restart OpenCode if it stops unexpectedly")
+                    .bindSelected(settings::serverAutoRestart)
+                    .comment("Requires automatic startup. Other windows can still reconnect to a replacement server.")
+            }
+            row {
                 checkBox("Install OpenCode CLI updates in the background")
                     .bindSelected(settings::serverAutoUpdate)
                     .comment("Updates stay on the installed major version and run only while no session is active.")
@@ -250,6 +255,7 @@ class VarroConfigurable : BoundConfigurable("Varro") {
             row {
                 checkBox("Generate a fallback title for untitled sessions")
                     .bindSelected(settings::chatAutoRenameUntitledSessions)
+                    .comment("Uses an additional model request when OpenCode leaves a chat untitled.")
             }
         }
     }

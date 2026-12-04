@@ -27,6 +27,8 @@ If no providers are configured, Varro opens Models and the provider connection d
 
 Automatic CLI updates are enabled by default for Varro-managed servers. You can disable them in settings.
 
+If a managed server crashes, Varro shares the restart count with other open windows. After three quick relaunches it shows the failure in chat and waits longer between attempts. Disable automatic restarts in **Settings > Tools > Varro** to leave relaunches to you. A window can still reconnect to a replacement started elsewhere.
+
 ## Using Varro
 
 Chat in the tool window, an editor tab or a detached window. **Open in Window** requires IDE 2026.1+; on older IDEs, drag an editor tab into a separate window. Unsent text follows session navigation within each view and workspace. Other views and workspaces keep separate drafts.

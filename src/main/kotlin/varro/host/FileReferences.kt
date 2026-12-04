@@ -25,6 +25,7 @@ internal object FileReferences {
         val endLine = parseLine("endLine")
         require(endLine == null || line != null && line >= 1 && endLine >= line) { "Invalid file line range" }
         val kind = payload.str("kind")
+        require(!payload.has("view") || payload.str("view") in setOf("diff", "workspace-diff")) { "Invalid file view" }
         require(kind == null || kind in listOf("auto", "file", "directory")) { "Invalid file kind" }
         val fragment = payload.str("fragment")
         if (payload.has("fragment")) {

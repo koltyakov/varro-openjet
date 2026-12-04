@@ -390,15 +390,17 @@ internal class OpenCodeV2Adapter(
             when (action) {
                 "children" -> {
                     val children = JsonArray()
-                    val list = "/api/session?parentID=${encode(id)}&limit=1000"
+                    val limit = if (options.captureNextCursor) query["limit"]?.toIntOrNull()?.coerceIn(1, 1000) ?: 1000 else 1000
+                    val list = "/api/session?parentID=${encode(id)}&limit=$limit"
                     val seen = mutableSetOf<String>()
-                    var cursor: String? = null
+                    var cursor: String? = query["cursor"].takeIf { options.captureNextCursor }
                     do {
                         val page = raw("GET", list + (cursor?.let { "&cursor=${encode(it)}" } ?: "")).asObjectOrNull()
                         val records = objects(page?.get("data"))
                         check(children.size() + records.size <= 10_000) { "Session tree is too large" }
                         records.forEach { children.add(session(it, options)) }
-                        cursor = page.obj("cursor").str("next")
+                        cursor = page.obj("cursor").str("next")?.takeIf { records.isNotEmpty() && (!options.captureNextCursor || records.size >= limit) }
+                        if (options.captureNextCursor) return OpenCodeResponse(children, cursor)
                         check(cursor == null || records.isNotEmpty() && seen.add(cursor)) { "Invalid child session cursor" }
                     } while (cursor != null)
                     return result(children)
@@ -620,13 +622,36 @@ internal class OpenCodeV2Adapter(
             }
         }
         val context = contexts[id]?.deepCopy() ?: Json.obj()
+        var latest = directory?.let { SessionPlacement(it, null, null) }
+        var source: SessionPlacement? = null
+        fun beforeMove(owner: String, message: JsonObject): SessionPlacement? {
+            val at = message.obj("time").long("created") ?: return null
+            val page = raw("/api/session/${encode(owner)}/message?type=location-switched&limit=100&order=desc")
+            return SessionPlacement.beforeMove(objects(page.asObjectOrNull()?.get("data")), at)
+        }
+        try {
+            val copied = records.firstOrNull { it.str("type") == "assistant" && SessionPlacement.copied.matches(it.str("id").orEmpty()) }
+            if (copied != null) {
+                val info = raw(endpoint).asObjectOrNull().obj("data")
+                latest = SessionPlacement.parse(info) ?: latest
+                source = info.obj("fork").text("sessionID")?.let { beforeMove(it, copied) }
+            }
+            if (query.containsKey("before")) records.firstOrNull { it.str("type") == "assistant" }?.let {
+                latest = beforeMove(id, it) ?: latest
+            }
+        } catch (failure: Exception) {
+            options.checkCancelled()
+            if (failure is OpenCodeResponseTooLargeException) throw failure
+            // Older servers and deleted fork sources can lack move history.
+        }
+        val placements = SessionPlacement.locate(records, latest, source)
         val messages = mutableListOf<JsonObject>()
         ordered.forEach { message ->
             if (message.str("type") == "agent-switched") context.add("agent", message.get("agent"))
             if (message.str("type") == "model-switched") context.add("model", message.get("model"))
             if (!OpenCodeV2Projection.transcript(message) || (message.str("type") == "idle" && message.str("outcome") == "failed" && assistantFailed)) return@forEach
             val details = context.deepCopy().apply { failures[message.str("id")]?.entrySet()?.forEach { add(it.key, it.value) } }
-            val projected = OpenCodeV2Projection.message(message, id, directory.orEmpty(), parent, details)
+            val projected = OpenCodeV2Projection.message(message, id, placements[message.str("id")]?.directory.orEmpty(), parent, details)
             if (OpenCodeV2Projection.userPrompt(message)) { parent = message.str("id").orEmpty(); assistantFailed = false }
             if (message.str("type") == "assistant" && message.hasNonNull("error")) assistantFailed = true
             if (projected.obj("info").str("role") == "assistant" && parent.isNotEmpty()) parents[message.str("id")!!] = parent

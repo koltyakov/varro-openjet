@@ -40,16 +40,6 @@ export default defineConfig({
   base: './',
   define: { __VARRO_PLUGIN_VERSION__: JSON.stringify(pluginVersion) },
   plugins: [
-    {
-      name: 'varro-markdown-purifier',
-      enforce: 'pre',
-      resolveId(id, importer) {
-        if (id === 'dompurify' && importer?.endsWith('/vendor/webview/components/MarkdownRenderer.tsx')) {
-          return resolve(projectRoot, 'src/markdown-purifier.ts');
-        }
-        return null;
-      },
-    },
     solid(), tailwindcss(), assetVersionPlugin,
   ],
   worker: { format: 'iife' },

@@ -7,7 +7,7 @@ import com.google.gson.JsonObject
 internal object SharedCoreSettings {
     private val gson = Gson()
     private val names = setOf(
-        "serverPort", "serverCommand", "serverAutoUpdate", "serverAutoStart",
+        "serverPort", "serverCommand", "serverAutoUpdate", "serverAutoStart", "serverAutoRestart",
         "chatDefaultPermissionMode", "chatAutoApproveModel", "chatPromptCompletionModel", "commitMessageModel", "reviewModel",
         "chatAutoApproveDecisionModel",
         "chatFollowupsEnabled", "chatFollowupModel",

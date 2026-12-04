@@ -41,7 +41,7 @@ import {
   wrenchIcon,
   xmarkIcon,
 } from '../../lib/ui-icons';
-import { prepareMeasuredEntrance } from '../../lib/measured-entrance';
+import { markMeasuredEntrancePending, prepareMeasuredEntrance } from '../../lib/measured-entrance';
 import { prepareForMessageBlockRemoval } from '../../lib/message-list-layout';
 import { getSmoothBottomFollowTop } from '../message-list/scrolling';
 import { modalFocus } from '../../lib/modal-focus';
@@ -117,7 +117,6 @@ export function stripCompactionBoundaryMarkdown(text: string, preserveTrailingWh
 
 export function getAssistantContainerVariant(params: {
   isUser: boolean;
-  visibleDiffCount: number;
   isSubagent: boolean;
   hasStructuredAssistantParts: boolean;
   layoutParts: Part[];
@@ -135,7 +134,6 @@ export function getAssistantContainerVariant(params: {
     return 'plain';
   }
 
-  if (params.visibleDiffCount > 0) return 'plain';
   if (!params.highlightFinalAnswer) {
     return 'plain';
   }
@@ -1005,8 +1003,9 @@ export function AssistantMessageContent(props: {
         () => new Map(item().parts.map((part) => [partRenderKeys().get(part.id)!, part]))
       );
       let stack: HTMLDivElement | undefined;
+      const entersMeasured = !!revealClass && !untrack(() => props.outerListVirtualized);
       onSettled(() => {
-        if (stack && revealClass && !props.outerListVirtualized)
+        if (stack && entersMeasured)
           return prepareMeasuredEntrance(stack, {
             animationName: 'streamed-assistant-item-in',
             heightProperty: '--streamed-assistant-item-height',
@@ -1018,6 +1017,7 @@ export function AssistantMessageContent(props: {
         <div
           ref={(element) => {
             stack = element;
+            if (entersMeasured) markMeasuredEntrancePending(element);
           }}
           class={`assistant-message-flow-item${borderedFlowClasses(true)}${revealClass}`}
           data-assistant-render-key={entry.key}
@@ -1053,10 +1053,12 @@ export function AssistantMessageContent(props: {
     // SAFETY: The surrounding shape or discriminator check establishes the Extract<AssistantRenderItem, { kind: 'part' }> contract used below.
     const item = () => entry.item() as Extract<AssistantRenderItem, { kind: 'part' }>;
     let partElement: HTMLDivElement | undefined;
+    // Measured bottom-follow reveals tool growth without a second height animation.
+    const entersMeasured =
+      !!revealClass && untrack(() => !props.outerListVirtualized || item().part.type !== 'tool');
     onSettled(() => {
       const element = partElement;
-      // Measured bottom-follow reveals tool growth without a second height animation.
-      if (element && revealClass && (!props.outerListVirtualized || item().part.type !== 'tool'))
+      if (element && entersMeasured)
         return prepareMeasuredEntrance(element, {
           animationName: 'streamed-assistant-item-in',
           heightProperty: '--streamed-assistant-item-height',
@@ -1083,6 +1085,7 @@ export function AssistantMessageContent(props: {
       <div
         ref={(element) => {
           partElement = element;
+          if (entersMeasured) markMeasuredEntrancePending(element);
         }}
         data-assistant-render-key={entry.key}
         class={`${getAssistantFlowItemClass(

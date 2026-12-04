@@ -71,9 +71,24 @@ class EditorIntegration(private val project: Project) {
      *   `openPathWithResult` promise resolves to.
      */
     fun openPath(path: String, line: Int?, kind: String?, endLine: Int? = null, sessionDirectory: String? = null,
-        isCancelled: () -> Boolean = { false }, exact: Boolean = false, fragment: String? = null): String {
+        isCancelled: () -> Boolean = { false }, exact: Boolean = false, fragment: String? = null,
+        workspaceDiff: Boolean = false): String {
         return try {
             val roots = workspaceRoots()
+            if (workspaceDiff) {
+                val base = sessionDirectory ?: roots.firstOrNull()
+                val file = (base?.let { Path.of(it).resolve(path) } ?: Path.of(path)).normalize()
+                var opened = false
+                ApplicationManager.getApplication().invokeAndWait {
+                    if (!isCancelled()) opened = try {
+                        WorkspaceDiff.open(project, file)
+                    } catch (_: NoClassDefFoundError) {
+                        // A product without the optional VCS classes can still open the file.
+                        false
+                    }
+                }
+                if (opened) return "opened"
+            }
             val matches = FileReferences.resolve(path, sessionDirectory, roots, exactOnly = exact, excluded = { candidate ->
                 ApplicationManager.getApplication().runReadAction<Boolean> {
                     LocalFileSystem.getInstance().findFileByNioFile(candidate)?.let {

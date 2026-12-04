@@ -320,6 +320,9 @@ object ApiRoutes {
         route("${Endpoints.SESSION}/:id/followup-usage") { request, _ ->
             request.method == "GET" && request.optionalDirectory()
         },
+        route("${Endpoints.SESSION}/:id/step-files") { request, _ ->
+            request.method == "GET" && request.optionalDirectory()
+        },
         route("${Endpoints.SESSION}/:id/activate", methodsNoQuery("POST")),
         route("${Endpoints.SESSION}/:id/reference", methodsNoQuery("GET", "POST")),
         route("${Endpoints.SESSION}/:id/location") { request, _ ->

@@ -67,6 +67,15 @@ class NativePermissionRulesTest {
         "id" to "perm", "sessionID" to "child", "type" to "bash", "patterns" to resources, "always" to listOf("*"),
         "metadata" to Json.obj("command" to "git fetch origin")))
 
+    @Test fun `managed approvals require a person and never infer savable scopes from resources`() {
+        val pending = varro.server.OpenCodeV2Projection.permission(Json.obj("id" to "perm", "sessionID" to "child",
+            "action" to "shell", "resources" to listOf("git fetch origin"), "metadata" to Json.obj("required" to true)))
+        assertEquals(listOf("git fetch origin"), pending.arr("patterns")!!.strings())
+        assertEquals(0, pending.arr("always")!!.size())
+        val judge = PermissionJudge({ error("No model lookup") }, { _, _, _, _ -> error("No automatic review") }, {})
+        assertEquals("ask", judge.judge(Json.obj("permission" to pending)).str("decision"))
+    }
+
     @Test fun `configured shell decisions precede inference recheck every request and preserve deny and ask exceptions`() {
         var config = rules()
         var reads = 0

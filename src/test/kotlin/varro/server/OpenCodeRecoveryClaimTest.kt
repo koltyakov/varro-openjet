@@ -17,6 +17,28 @@ import java.util.concurrent.TimeUnit
 class OpenCodeRecoveryClaimTest {
     @JvmField @Rule val temporary = TemporaryFolder()
 
+    @Test fun `windows share the restart budget and a reset supersedes delayed failures`() {
+        val root = temporary.newFolder().toPath()
+        val owner = ServerOwnership(4096, root, root)
+        val follower = ServerOwnership(4096, root, root)
+        val failure = ServerOwnership.Failure(3, "OpenCode exited", System.currentTimeMillis() - 1000)
+        owner.recordFailure(failure)
+        assertEquals(failure, follower.failure())
+        follower.resetFailure()
+        owner.recordFailure(failure)
+        assertNull(follower.failure())
+    }
+
+    @Test fun `crash output reports recent errors with credentials removed`() {
+        var now = 1000L
+        val output = ServerCrashOutput { now }
+        output.write("fatal: password=example https://example.invalid/?token=private\nat stack frame\n")
+        output.write("shutting down\n")
+        assertEquals("fatal: password=[redacted] [URL]", output.reason())
+        now += 11_000
+        assertNull(output.reason())
+    }
+
     @Test fun `recovering followers wait for credential publication before any endpoint probe`() {
         for (version in listOf("1.19.0", "2.0.5", "2.0.26")) fixture(version) { server, root, port, claim, probed ->
             startRecovery(server)
@@ -51,6 +73,17 @@ class OpenCodeRecoveryClaimTest {
         server.dispose()
         assertFalse(probed.await(300, TimeUnit.MILLISECONDS))
         assertTrue(Files.exists(root.resolve("varro-opencode-server-$port.json.claim")))
+    }
+
+    @Test fun `explicit restart takes over a start waiting for another window`() = fixture("2.0.26") { server, root, port, claim, probed ->
+        startRecovery(server)
+        assertFalse(probed.await(300, TimeUnit.MILLISECONDS))
+        publish(root, port, "replacement-password")
+        assertEquals(OpenCodeServer.RestartOutcome.RESTARTED, server.restart(false))
+        claim.endLaunch()
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(10)
+        server.awaitStartup { assertTrue("Restart did not finish", System.nanoTime() < deadline) }
+        assertTrue(server.currentStatus().toString(), server.currentStatus() is ServerStatus.Running)
     }
 
     private fun startRecovery(server: OpenCodeServer) {

@@ -47,6 +47,9 @@ class ProviderQuotaBackendTest {
                 val expiredCredits = backend.get(provider, "model", "/work")
                 assertFalse(expiredCredits.has("usageLimitResets"))
                 now += 30_000
+                assertEquals(true, backend.get(provider, "other-model", "/other").bool("stale"))
+                backend.clearCache()
+                now = first + 86_400_000L + 30_000
                 assertEquals("error", backend.get(provider, "model", "/work").str("status"))
                 quotaFails = false; resetsFail = false
                 resetPayload = """{"code":200,"data":{"weekResets":[],"fiveHourResets":[]}}"""
@@ -67,9 +70,10 @@ class ProviderQuotaBackendTest {
             assertEquals("available", backend.get("zai", "two", "/work").str("status"))
             now += 30_000; rejected = true
             val failure = backend.get("zai", "one", "/work")
-            assertEquals("authentication", failure.str("failureKind"))
-            assertEquals(now + 300_000, failure.long("retryAt"))
-            assertEquals("authentication", backend.get("zai", "two", "/work").str("failureKind"))
+            assertEquals(true, failure.bool("stale"))
+            assertEquals(now + 60_000, failure.long("retryAt"))
+            assertEquals("two", backend.get("zai", "two", "/work").str("modelID"))
+            assertEquals(true, backend.get("zai", "two", "/work").bool("stale"))
             Files.writeString(creds.authPath, """{"zai":{"type":"api","key":"second"}}""")
             rejected = false
             assertEquals("available", backend.get("zai", "one", "/work").str("status"))
@@ -103,8 +107,8 @@ class ProviderQuotaBackendTest {
                 now += 30_000; blocked = true
                 val result = backend.get("zai", "model", "/work")
                 assertTrue(entered.await(1, TimeUnit.SECONDS))
-                assertEquals(if (identityResolved) "available" else "error", result.str("status"))
-                if (identityResolved) assertEquals(true, result.bool("stale"))
+                assertEquals("available", result.str("status"))
+                assertEquals(true, result.bool("stale"))
                 assertEquals(now + 15_000, result.long("retryAt"))
                 release.countDown()
                 backend.clearCache()

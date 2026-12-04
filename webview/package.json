@@ -29,12 +29,12 @@
     "solid-js": "2.0.4"
   },
   "devDependencies": {
-    "@opencode/client": "^2.4.3",
+    "@opencode/client": "^2.4.4",
     "@solidjs/vite-plugin": "3.0.1",
     "@types/node": "26.6.11",
     "@tailwindcss/vite": "4.3.5",
     "iconoir": "7.12.2",
-    "material-icon-theme": "5.40.0",
+    "material-icon-theme": "5.41.0",
     "tailwindcss": "4.3.5",
     "typescript": "7.0.2",
     "vite": "8.4.1",

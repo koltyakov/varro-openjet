@@ -4,6 +4,8 @@ import com.google.gson.JsonObject
 import varro.protocol.Json
 import varro.protocol.asObjectOrNull
 import varro.protocol.str
+import varro.protocol.long
+import varro.protocol.obj
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.StandardCopyOption
@@ -251,7 +253,7 @@ internal class ServerOwnership(
         if (existing != null && !retired(existing)) return@coordinated false
         val lease = Json.obj("version" to 1, "pid" to pid, "port" to port,
             "executable" to inspect.executable(pid), "birthIdentity" to inspect.birth(pid),
-            "owner" to UUID.randomUUID().toString(), "createdAt" to System.currentTimeMillis())
+            "owner" to (launchClaim.obj("launch").str("owner") ?: UUID.randomUUID().toString()), "createdAt" to System.currentTimeMillis())
         identifyHost(lease)
         configPath?.let {
             check(Files.isRegularFile(it, NOFOLLOW_LINKS) && !Files.isSymbolicLink(it.parent)) { "Unsafe managed runtime configuration" }
@@ -305,7 +307,7 @@ internal class ServerOwnership(
         val connection = Connection(port, password, username)
         if (!verifyCredentials(connection)) return false
         return coordinated {
-            val value = writeConnection(port, password, username, UUID.randomUUID().toString())
+            val value = writeConnection(port, password, username, launchClaim.obj("launch").str("owner") ?: UUID.randomUUID().toString())
             attachment = Attachment(Path.of("$path.credentials"), value, connection)
             admitted = null
             verifiedAt = System.currentTimeMillis()
@@ -330,9 +332,103 @@ internal class ServerOwnership(
 
     @Synchronized fun assertLaunchAllowed() {
         check(launchClaim != null && read(claim) == launchClaim) { "OpenCode launch requires the shared Varro claim" }
+        val unresolved = Path.of("$path.unresolved")
+        if (Files.exists(unresolved, NOFOLLOW_LINKS)) {
+            val value = read(unresolved)
+            check(value?.obj("launch") != null && settleLaunch(value)) { "Previous OpenCode launch could not be verified" }
+            Files.deleteIfExists(unresolved)
+        }
         val existing = record(path) ?: if (!Files.exists(path)) record(marker, false) else error("Invalid OpenCode ownership record; it was left untouched")
         check(existing != null || !Files.exists(marker)) { "Invalid OpenCode ownership marker; it was left untouched" }
         check(existing == null || retired(existing)) { "A registered OpenCode process is still alive or cannot be verified; it was left untouched" }
+    }
+
+    @Synchronized fun recordSpawn(port: Int): String {
+        val own = checkNotNull(launchClaim)
+        val token = UUID.randomUUID().toString()
+        val next = own.deepCopy().apply { add("launch", Json.obj("port" to port, "owner" to token)) }
+        write(claim, next)
+        launchClaim = next
+        return token
+    }
+
+    @Synchronized fun recordSpawnPid(pid: Long) {
+        val next = checkNotNull(launchClaim).deepCopy()
+        next.obj("launch")!!.apply {
+            addProperty("pid", pid)
+            runCatching { inspect.birth(pid) }.getOrNull()?.let { addProperty("birthIdentity", it) }
+        }
+        write(claim, next)
+        launchClaim = next
+    }
+
+    @Synchronized fun recordUnresolved() = write(Path.of("$path.unresolved"), checkNotNull(launchClaim))
+
+    @Synchronized fun settleTerminatedLaunch() {
+        val current = checkNotNull(launchClaim)
+        if (runCatching { settleLaunch(current) }.getOrDefault(false)) return
+        recordUnresolved()
+        error("Previous OpenCode launch could not be verified")
+    }
+
+    data class Failure(val count: Int, val reason: String, val at: Long)
+    fun replacementEvidence(): String? {
+        val lease = record(path)
+        if (lease != null && inspect.alive(lease.long("pid")!!)) return "lease:${lease.str("owner")}"
+        return connectionRecord(Path.of("$path.credentials"))?.let { "connection:${it.str("owner")}:${it.long("createdAt")}" }
+    }
+    fun failure(): Failure? {
+        val value = read(Path.of("$path.failure")) ?: return null
+        val at = value.long("at") ?: return null
+        val now = System.currentTimeMillis()
+        val reset = read(Path.of("$path.failure-reset")).long("at") ?: 0
+        if (now - at !in 0..600_000L || reset in at..now) return null
+        return Failure(value.long("count")?.coerceIn(0, 100)?.toInt() ?: return null, value.str("reason")?.take(1000) ?: return null, at)
+    }
+    fun recordFailure(value: Failure) {
+        if ((failure()?.at ?: 0) <= value.at) write(Path.of("$path.failure"), Json.obj("count" to value.count, "at" to value.at, "reason" to value.reason))
+    }
+    fun resetFailure() = write(Path.of("$path.failure-reset"), Json.obj("at" to System.currentTimeMillis()))
+
+    /** No signals unless the dead host's private claim still identifies an unpublished process. */
+    private fun settleLaunch(value: JsonObject): Boolean {
+        val launch = value.obj("launch") ?: return true
+        val token = launch.str("owner")?.takeIf(String::isNotBlank) ?: return false
+        val port = launch.long("port")?.takeIf { it in 1..65535 }?.toInt() ?: return false
+        val pid = launch.long("pid")
+        val created = value.long("createdAt") ?: return false
+        val recent = System.currentTimeMillis() - created < 60_000
+        var damaged = false
+        for (file in listOf(path, marker, Path.of("$path.credentials"))) {
+            val publication = when (file) {
+                path -> record(path)
+                marker -> record(marker, false)
+                else -> connectionRecord(file)
+            }
+            if (publication == null && Files.exists(file, NOFOLLOW_LINKS)) damaged = true
+            if (publication != null && (publication.str("owner") == token || pid != null && publication.long("pid") == pid)) return true
+        }
+        if (damaged) return !recent && inspect.listeners(port).isEmpty()
+        fun stop(candidate: Long, identified: () -> Boolean): Boolean {
+            val handle = processHandle(candidate) ?: return true
+            for (force in listOf(false, true)) {
+                if (!handle.isAlive) return true
+                if (!identified()) return false
+                if (force) handle.destroyForcibly() else handle.destroy()
+                try { handle.onExit().get(2, TimeUnit.SECONDS); return true } catch (_: java.util.concurrent.TimeoutException) { }
+            }
+            return !handle.isAlive
+        }
+        val listener = inspect.listeners(port).singleOrNull()
+        if (listener != null && inspect.launchToken(listener) == token && !stop(listener) {
+                inspect.listeners(port) == setOf(listener) && inspect.launchToken(listener) == token
+            }) return false
+        if (pid == null) return !recent && inspect.listeners(port).isEmpty()
+        if (inspect.alive(pid)) {
+            val birth = launch.str("birthIdentity") ?: return !recent && inspect.listeners(port).isEmpty()
+            if (!stop(pid) { inspect.matchesBirth(birth, inspect.birth(pid), created) }) return !recent && inspect.listeners(port).isEmpty()
+        }
+        return !recent || inspect.listeners(port).isEmpty()
     }
 
     @Synchronized fun endLaunch() {
@@ -434,13 +530,39 @@ internal class ServerOwnership(
             val old = read(claim) ?: return null
             val pid = old.get("hostPid")?.asLong ?: return null
             if (inspect.alive(pid) && (old.str("hostBirthIdentity") == null || hostAlive(old))) return null
-            // Only retire the exact claim inspected above.
-            if (read(claim) != old) return null
-            Files.deleteIfExists(claim)
+            if (!reclaim(old, own)) return null
             try { privateWrite(claim, Json.stringify(own)) }
             catch (_: java.nio.file.FileAlreadyExistsException) { return null }
         }
         return own
+    }
+
+    /** Lock names include the exact on-disk bytes, matching other Varro hosts. */
+    private fun reclaim(old: JsonObject, own: JsonObject): Boolean {
+        val observed = try { Files.readString(claim) } catch (_: java.nio.file.NoSuchFileException) { return false }
+        if (Json.parseOrNull(observed) != old) return false
+        val hash = java.security.MessageDigest.getInstance("SHA-256").digest(observed.toByteArray())
+        val prefix = "$claim.reclaim-${java.util.HexFormat.of().formatHex(hash).take(16)}"
+        val locks = mutableListOf<Path>()
+        for (index in 0 until 16) {
+            val lock = Path.of("$prefix-$index")
+            locks.add(lock)
+            try { privateWrite(lock, Json.stringify(own)) }
+            catch (_: java.nio.file.FileAlreadyExistsException) {
+                val holder = read(lock)
+                if (holder == null) {
+                    if (!Files.exists(lock) || System.currentTimeMillis() - Files.getLastModifiedTime(lock).toMillis() < 10_000) return false
+                } else if (hostAlive(holder)) return false
+                continue
+            }
+            var retired = false
+            try {
+                if (read(claim) != old || !settleLaunch(old) || read(claim) != old) return false
+                retired = Files.deleteIfExists(claim)
+                return retired
+            } finally { (if (retired) locks.asReversed() else listOf(lock)).forEach { Files.deleteIfExists(it) } }
+        }
+        return false
     }
 
     private fun <T> coordinated(action: () -> T): T? {
@@ -563,6 +685,17 @@ internal open class ProcessIdentity {
     private val windows = os.contains("windows")
     private val mac = os.contains("mac")
     open fun alive(pid: Long): Boolean = ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+    open fun launchToken(pid: Long): String? = runCatching {
+        when {
+            windows -> null
+            mac -> Regex("""(?:^|\s)VARRO_SERVER_OWNER=([a-zA-Z0-9-]+)(?=\s|$)""")
+                .find(command("ps", "eww", "-p", "$pid", "-o", "command="))?.groupValues?.get(1)
+            else -> Files.newInputStream(Path.of("/proc/$pid/environ")).use { input ->
+                input.readNBytes(1024 * 1024).toString(Charsets.UTF_8).split('\u0000')
+                    .firstOrNull { it.startsWith("VARRO_SERVER_OWNER=") }?.substringAfter('=')
+            }
+        }
+    }.getOrNull()
     /** Missing OS account evidence is unknown, never same-user proof. */
     open fun account(pid: Long): Account = runCatching {
         check(alive(pid)) { "OpenCode listener exited during account inspection" }

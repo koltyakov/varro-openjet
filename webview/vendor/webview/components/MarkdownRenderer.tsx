@@ -1117,6 +1117,7 @@ function sanitizeHtml(
     FORBID_ATTR: ['style'],
     RETURN_DOM_FRAGMENT: true,
   });
+  if (!fragment) throw new Error('Markdown sanitization returned no document fragment');
 
   // Restore KaTeX's layout styles from TeX after sanitization, without allowing
   // model-authored style attributes through the general Markdown sanitizer.
@@ -1579,6 +1580,10 @@ function renderIncompleteStreamingMarkdown(
     ) {
       hiddenStarts.push(trailingLineStart);
       suppressedFenceSuffixStart = trailingLineStart;
+    } else {
+      // Code is literal. A marker inside it would also reach the copy payload, which comes first
+      // in the HTML, so the replacement would miss the visible marker.
+      return { content, marker: null, pendingText: null, hidePendingText: false };
     }
   }
   let pendingStart = hiddenStarts.length === 0 ? content.length : Math.min(...hiddenStarts);
@@ -2335,11 +2340,13 @@ function sanitizeMermaidSvg(svg: string) {
 }
 
 function createSanitizedMermaidFragment(svg: string) {
-  return DOMPurify.sanitize(svg, {
-    USE_PROFILES: { svg: true, svgFilters: true },
-    FORBID_TAGS: ['script', 'foreignObject', 'iframe'],
-    RETURN_DOM_FRAGMENT: true,
-  });
+  return (
+    DOMPurify.sanitize(svg, {
+      USE_PROFILES: { svg: true, svgFilters: true },
+      FORBID_TAGS: ['script', 'foreignObject', 'iframe'],
+      RETURN_DOM_FRAGMENT: true,
+    }) ?? document.createDocumentFragment()
+  );
 }
 
 function mountMermaidSvg(diagram: HTMLElement, svg: string) {

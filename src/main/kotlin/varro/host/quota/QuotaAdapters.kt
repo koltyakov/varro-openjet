@@ -182,7 +182,8 @@ internal class QuotaAdapters(
                 available(QuotaParsers.gemini(json("https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota", access, body = JsonObject()), now))
             }
             "zai", "zai-coding-plan" -> {
-                val payload = json("https://api.z.ai/api/monitor/usage/quota/limit", headers = mapOf("Authorization" to token()))
+                val payload = checked(http.send(QuotaRequest("https://api.z.ai/api/monitor/usage/quota/limit",
+                    mapOf("Authorization" to token()), timeoutMs = 8_000))).json()
                 if (payload.bool("success") == false || payload.int("code")?.let { it !in setOf(0, 200) } == true) {
                     throw QuotaFailure("Z.ai quota endpoint returned ${payload.int("code") ?: "an error"}", payload.int("code"))
                 }
@@ -191,7 +192,8 @@ internal class QuotaAdapters(
                 if (windows.isEmpty()) throw QuotaFailure("Z.ai quota endpoint did not expose any bounded quotas")
                 val result = available(windows)
                 try {
-                    val resets = json("https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL", headers = mapOf("Authorization" to token()))
+                    val resets = checked(http.send(QuotaRequest("https://api.z.ai/api/biz/customer-package-reset/list?targetType=PERSONAL",
+                        mapOf("Authorization" to token()), timeoutMs = 2_000))).json()
                     if (resets.int("code") !in setOf(401, 403)) {
                         require(resets.int("code") == 200 && resets.bool("success") != false) { "Reset credits unavailable" }
                         val data = resets.obj("data")

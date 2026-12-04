@@ -14,6 +14,7 @@ data class QuotaRequest(
     val headers: Map<String, String> = emptyMap(),
     val body: ByteArray? = null,
     val contentType: String = "application/json",
+    val timeoutMs: Int? = null,
 )
 
 data class QuotaResponse(val code: Int, val bytes: ByteArray, val headers: Map<String, String> = emptyMap()) {
@@ -30,6 +31,22 @@ fun interface QuotaHttp {
 /** Uses the IDE's proxy and certificate configuration, not a child process's networking. */
 class IdeQuotaHttp : QuotaHttp {
     override fun send(request: QuotaRequest): QuotaResponse {
+        val timeout = request.timeoutMs ?: return send(request) {}
+        val active = java.util.concurrent.atomic.AtomicReference<HttpURLConnection?>()
+        val work = java.util.concurrent.FutureTask { send(request) { active.set(it) } }
+        Thread.ofVirtual().start(work)
+        return try {
+            work.get(timeout.toLong(), java.util.concurrent.TimeUnit.MILLISECONDS)
+        } catch (failure: java.util.concurrent.ExecutionException) {
+            throw failure.cause ?: failure
+        } catch (_: java.util.concurrent.TimeoutException) {
+            throw java.net.SocketTimeoutException("Provider quota request timed out")
+        } finally {
+            if (work.cancel(true)) Thread.ofVirtual().start { active.get()?.disconnect() }
+        }
+    }
+
+    private fun send(request: QuotaRequest, opened: (HttpURLConnection) -> Unit): QuotaResponse {
         val uri = URI(request.url)
         require(uri.scheme == "https" || isLoopbackUrl(request.url)) { "Invalid provider quota URL" }
         require(uri.userInfo == null) { "Provider quota URLs cannot contain credentials" }
@@ -40,10 +57,11 @@ class IdeQuotaHttp : QuotaHttp {
         // the initial request and fails on redirects without forwarding auth.
         // Newer IDEs can return the redirect response instead of throwing.
         followRedirects?.invoke(builder, false)
-        return builder.connectTimeout(10_000).readTimeout(15_000).redirectLimit(1)
+        return builder.connectTimeout(request.timeoutMs ?: 10_000).readTimeout(request.timeoutMs ?: 15_000).redirectLimit(1)
             .throwStatusCodeException(false).gzip(false)
             .tuner { connection ->
                 (connection as HttpURLConnection).instanceFollowRedirects = false
+                opened(connection)
                 connection.setRequestProperty("Accept", "application/json")
                 connection.setRequestProperty("User-Agent", "Varro-OpenJet/${VarroBuild.version}")
                 request.headers.forEach(connection::setRequestProperty)

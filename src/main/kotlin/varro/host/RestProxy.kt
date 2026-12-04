@@ -66,8 +66,10 @@ class RestProxy internal constructor(
             ?.getService(varro.settings.VarroSettings::class.java)
         PermissionReviewPolicy.guidance(preferences?.permissionRejectionMode ?: "default", preferences?.permissionRejectionCustom.orEmpty())
     },
+    private val titleFallback: SessionTitleFallback = SessionTitleFallback(backend::request, { backend.apiVersion },
+        { varro.settings.VarroSettings.getInstance().chatAutoRenameUntitledSessions }, store::hideSession),
 ) {
-    constructor(
+    internal constructor(
         project: Project,
         server: OpenCodeServer,
         store: VarroStore,
@@ -83,8 +85,9 @@ class RestProxy internal constructor(
         transfers: SessionTransfers? = null,
         grants: SessionGrants? = null,
         catalog: SessionCatalog? = null,
+        titleFallback: SessionTitleFallback,
     ) : this(ServerBackend(server), ProjectWorkspace(project, context), store, services, postResponse, admitQueuedDispatch,
-        completeQueuedDispatch, selections, isPermissionAutomationLeaseCurrent, transfers, grants, catalog)
+        completeQueuedDispatch, selections, isPermissionAutomationLeaseCurrent, transfers, grants, catalog, titleFallback = titleFallback)
 
     /** The OpenCode server as the proxy uses it. Tests supply a recording fake. */
     interface Backend {
@@ -117,8 +120,10 @@ class RestProxy internal constructor(
 
     private class ServerBackend(private val server: OpenCodeServer) : Backend {
         override val apiVersion get() = server.transport.apiVersion
-        override fun request(method: String, path: String, body: JsonElement?, options: RequestOptions) =
-            server.transport.request(method, path, body, options)
+        override fun request(method: String, path: String, body: JsonElement?, options: RequestOptions): OpenCodeResponse {
+            server.awaitStartup(options::checkCancelled)
+            return server.transport.request(method, path, body, options)
+        }
         override fun workspaceDirectory() = server.workspaceDirectory()
         override fun url() = server.url()
         override fun requestGeneration() = server.requestGeneration()
@@ -161,6 +166,11 @@ class RestProxy internal constructor(
     private val followupUsage = FollowupUsage(backend::request, { backend.apiVersion },
         { backend.requestGeneration() to backend.url() }, ::workspaceRoots,
         { it in store.hiddenSessionIds || trash.isHidden(it) }, ::authorizedTransfer)
+    private val stepFiles = SessionStepFileReader(backend,
+        { id, dir -> workspaceRoots().any { WorkspacePaths.isSame(it, dir) } || authorizedGrant(id, dir) || WorkspacePaths.isSame(catalogDirectory(id), dir) },
+        { it in store.hiddenSessionIds || trash.isHidden(it) },
+        { LocalUsageDatabase.defaultPath(com.intellij.util.EnvironmentUtil.getEnvironmentMap()) },
+        { LocalUsageDatabase.defaultPath(com.intellij.util.EnvironmentUtil.getEnvironmentMap() - "OPENCODE_DB").parent })
     private val locations = SessionLocations(backend::request, { backend.apiVersion },
         { Triple(backend.requestGeneration(), backend.url(), store.sessionHistoryScope) }, ::workspaceRoots)
     private fun authorizedTransfer(id: String, directory: String): Boolean = transfers?.get(id)?.let {
@@ -908,6 +918,10 @@ class RestProxy internal constructor(
             "diff-summary" ->
                 services.sessionDiffSummary(sessionId, directory, request.query["revision"]?.firstOrNull())
             "followup-usage" -> followupUsage.read(sessionId, body, directory, isCancelled) ?: JsonNull.INSTANCE
+            "step-files" -> {
+                require(body == null) { "Step files do not accept a body" }
+                stepFiles.read(sessionId, directory, isCancelled)
+            }
 
             "pin" -> {
                 val pinned = body.asObjectOrNull().bool("pinned") ?: true
@@ -940,41 +954,18 @@ class RestProxy internal constructor(
                 selections.updateMode(sessionId, body.asObjectOrNull() ?: error("Missing permission mode"), directory)
             }
 
-            "rename-if-untitled" -> renameIfUntitled(sessionId, body, directory, isCancelled)
+            "rename-if-untitled" -> {
+                require(sessionId !in store.hiddenSessionIds && !trash.isHidden(sessionId)) { "404 Session not found" }
+                val generation = backend.requestGeneration()
+                titleFallback.rename(sessionId, body.asObjectOrNull().text("title"), directory) {
+                    isCancelled() || generation != backend.requestGeneration()
+                } ?: JsonNull.INSTANCE
+            }
 
             "delete" -> { trash.recycle(sessionId, directory); Json.toElement(true) }
 
             else -> throw IllegalArgumentException("Unsupported session action: $action")
         }
-    }
-
-    /**
-     * Gives an untitled session a fallback title. OpenCode normally titles a
-     * session from its first exchange; this only fills the gap when it did not,
-     * and never overwrites a title the user or OpenCode already set.
-     */
-    private fun renameIfUntitled(sessionId: String, body: JsonElement?, directory: String?, isCancelled: () -> Boolean): JsonElement {
-        val title = body.asObjectOrNull().text("title") ?: return JsonNull.INSTANCE
-        val current = runCatching {
-            backend.request(
-                "GET",
-                "/session/${encode(sessionId)}",
-                options = RequestOptions(directory = directory, isCancelled = isCancelled),
-            ).data.asObjectOrNull()
-        }.getOrNull() ?: return JsonNull.INSTANCE
-
-        val existing = current.str("title").orEmpty()
-        if (existing.isNotBlank() && !UNTITLED.matches(existing)) return JsonNull.INSTANCE
-
-        return runCatching {
-            backend.request(
-                "PATCH",
-                "/session/${encode(sessionId)}",
-                body = Json.obj("title" to title),
-                options = RequestOptions(directory = directory, isCancelled = isCancelled),
-            )
-            Json.obj("id" to sessionId, "title" to title)
-        }.getOrElse { JsonNull.INSTANCE }
     }
 
     // --- Recycle bin ----------------------------------------------------------
@@ -1029,6 +1020,5 @@ class RestProxy internal constructor(
         private const val SCOPED_CATALOG_PAGES = 20
 
         /** Titles OpenCode leaves as placeholders. */
-        private val UNTITLED = Regex("""^(?:untitled|new session)$""", RegexOption.IGNORE_CASE)
     }
 }

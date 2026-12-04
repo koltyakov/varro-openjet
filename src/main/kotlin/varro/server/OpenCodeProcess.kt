@@ -109,6 +109,10 @@ class OpenCodeProcess(
     fun registrationChanged(): Boolean = ownership.registrationChanged()
     fun beginLaunch(): Boolean = ownership.beginLaunch()
     fun endLaunch() = ownership.endLaunch()
+    internal fun sharedFailure() = ownership.failure()
+    internal fun replacementEvidence() = ownership.replacementEvidence()
+    internal fun recordFailure(value: ServerOwnership.Failure) = ownership.recordFailure(value)
+    internal fun resetFailure() = ownership.resetFailure()
 
     fun refreshOwnership(takeover: Boolean = false): Boolean = ownership.refresh(port, takeover,
         serverPassword?.takeIf { credentialPort == port }, serverUsername).also { managed.set(it) }
@@ -225,6 +229,7 @@ class OpenCodeProcess(
         serverUsername = environment["OPENCODE_SERVER_USERNAME"]?.takeIf { it.isNotEmpty() } ?: "opencode"
         require(':' !in serverUsername) { "OpenCode server username must not contain a colon" }
         environment["OPENCODE_SERVER_PASSWORD"] = serverPassword!!
+        environment["VARRO_SERVER_OWNER"] = ownership.recordSpawn(launchPort)
         val general = GeneralCommandLine(commandLine).apply {
             workspaceCwd()?.let { withWorkDirectory(it) }
             withEnvironment(environment)
@@ -265,6 +270,8 @@ class OpenCodeProcess(
         })
 
         handler.set(processHandler)
+        runCatching { ownership.recordSpawnPid(processHandler.process.pid()) }
+            .onFailure { log.warn("Could not record OpenCode launch PID", it) }
         managed.set(true)
         processHandler.startNotify()
         return processHandler
@@ -314,7 +321,12 @@ class OpenCodeProcess(
     private fun stopProcess(gracePeriodMs: Long) {
         val processHandler = handler.getAndSet(null) ?: return
         managed.set(false)
-        if (processHandler.isProcessTerminated) return
+        if (processHandler.isProcessTerminated) {
+            // A wrapper can exit before its unpublished listener. Keep its launch
+            // identity for the next claim holder instead of losing it on endLaunch.
+            if (!hasPortInUseDetected()) ownership.settleTerminatedLaunch()
+            return
+        }
 
         // Snapshot the tree first. A launcher shim (`cmd /c opencode.cmd`, a Node
         // bin wrapper) exits as soon as it is signalled, after which its children
@@ -332,6 +344,10 @@ class OpenCodeProcess(
             runCatching { processHandler.process.waitFor(2, TimeUnit.SECONDS) }
         }
         stopSurvivors(descendants, gracePeriodMs)
+        if (processHandler.process.isAlive || descendants.any { it.isAlive }) {
+            ownership.recordUnresolved()
+            error("Previous OpenCode launch could not be verified")
+        }
     }
 
     private fun stopSurvivors(descendants: List<ProcessHandle>, gracePeriodMs: Long) {
@@ -346,7 +362,7 @@ class OpenCodeProcess(
             // Disposal interrupts the start thread; finish the kill rather than leak.
             Thread.currentThread().interrupt()
         }
-        survivors.filter { it.isAlive }.forEach { runCatching { it.destroyForcibly() } }
+        survivors.filter { it.isAlive }.forEach { runCatching { it.destroyForcibly(); it.onExit().get(2, TimeUnit.SECONDS) } }
     }
 
     /** Upgrades the CLI in place. Returns the combined output for diagnostics. */

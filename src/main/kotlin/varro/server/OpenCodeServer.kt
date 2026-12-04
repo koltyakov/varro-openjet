@@ -66,7 +66,6 @@ class OpenCodeServer(
     private val status = AtomicReference<ServerStatus>(ServerStatus.Stopped)
     private val phase = AtomicReference(Phase.IDLE)
     private val disposeGeneration = AtomicInteger(0)
-    private val startInFlight = AtomicBoolean(false)
     private val offlineRunning = AtomicBoolean(false)
     private val offlineResult = AtomicReference<java.util.concurrent.CompletableFuture<*>?>(null)
     private val serverVersion = AtomicReference<String?>(null)
@@ -89,6 +88,21 @@ class OpenCodeServer(
     private val maintenanceStarted = AtomicBoolean(false)
     private val runtimeConfigRecoveryPending = AtomicBoolean(false)
     private var recoveryAttempts = 0
+    private class Outage(val generation: Int, val crash: String? = null) {
+        val started = System.currentTimeMillis()
+        var healthBudget = STARTUP_TIMEOUT_MS
+        @Volatile var quiet = false
+        var canRelaunch = true
+        var attachOnlyAttempt = false
+        var evidence: String? = null
+        var checkedEvidence = 0L
+        var waits = 0
+        var nextLaunch = 0L
+        var failure: ServerStatus.Error? = null
+    }
+    private val outage = AtomicReference<Outage?>(null)
+    private var ignoreFailuresBefore = 0L
+    private val explicitLaunch = AtomicBoolean(false)
     private var runningSince = 0L
     @Volatile private var followsManagedRegistration = false
 
@@ -189,6 +203,19 @@ class OpenCodeServer(
 
     fun isManaged(): Boolean = process.isManaged
 
+    /** A request arriving during recovery waits for that outage, including an explicit restart taking it over. */
+    fun awaitStartup(checkCancelled: () -> Unit) {
+        while (true) {
+            checkCancelled()
+            val current = status.get()
+            if (current is ServerStatus.Running) return
+            if (current is ServerStatus.Error && (outage.get()?.quiet != false)) error(current.message)
+            if (phase.get() == Phase.DISPOSING) throw java.util.concurrent.CancellationException("OpenCode was disposed")
+            if (outage.get() == null && phase.get() == Phase.IDLE && current !is ServerStatus.Starting) return
+            Thread.sleep(75)
+        }
+    }
+
     fun isAttachOnly(): Boolean = process.isCredentialOnly || (!settings.serverAutoStart && !process.isManaged)
 
     /** Serialize config changes with startup/restart, then refresh agents after OpenCode reloads. */
@@ -227,29 +254,76 @@ class OpenCodeServer(
      * onto the one in-flight attempt.
      */
     fun ensureStarted() {
-        if (status.get() is ServerStatus.Running) return
-        if (phase.get() != Phase.IDLE) return
-        if (!startInFlight.compareAndSet(false, true)) return
-        scheduler.execute {
-            try {
-                runStart()
-            } finally {
-                startInFlight.set(false)
-            }
-        }
+        if (status.get() is ServerStatus.Running || phase.get() != Phase.IDLE || scheduler.isShutdown) return
+        val current = Outage(disposeGeneration.get())
+        if (!outage.compareAndSet(null, current)) return
+        scheduler.execute { supervise(current) }
     }
 
-    private fun runStart(claimHeld: Boolean = false) {
+    private fun supervise(current: Outage) {
+        if (outage.get() !== current || disposeGeneration.get() != current.generation) return
+        if (current.quiet) {
+            val now = System.currentTimeMillis()
+            val evidence = runCatching { process.replacementEvidence() }.getOrNull()
+            val attach = evidence != null && (evidence != current.evidence || now - current.checkedEvidence >= 30_000L)
+            val relaunch = current.canRelaunch && settings.serverAutoRestart && settings.serverAutoStart && now >= current.nextLaunch
+            if (!attach && !relaunch) {
+                scheduler.schedule({ supervise(current) }, 3, TimeUnit.SECONDS)
+                return
+            }
+            current.evidence = evidence
+            current.checkedEvidence = now
+            current.attachOnlyAttempt = !relaunch
+        }
+        val previous = current.failure
+        current.failure = null
+        runStart(attempt = current)
+        if (outage.get() !== current || current.generation != disposeGeneration.get()) return
+        if (current.quiet && current.attachOnlyAttempt && status.get() !is ServerStatus.Running) {
+            current.failure = previous
+            scheduler.schedule({ supervise(current) }, 3, TimeUnit.SECONDS)
+            return
+        }
+        val failure = current.failure
+        if (failure == null || status.get() is ServerStatus.Running) {
+            outage.compareAndSet(current, null)
+            return
+        }
+        val kind = failure.detail?.kind
+        current.canRelaunch = kind in setOf(ServerErrorKind.CRASHED, ServerErrorKind.NOT_STARTING, ServerErrorKind.UNRESPONSIVE)
+        followsManagedRegistration = true
+        val now = System.currentTimeMillis()
+        val retry = current.canRelaunch && settings.serverAutoStart && settings.serverAutoRestart
+        val quick = !current.quiet && retry && current.waits < 3 && recoveryAttempts < 3 && now - current.started < 120_000
+        val delay = if (quick) 1000L shl maxOf(current.waits++, recoveryAttempts).coerceIn(0, 2) else 3000L
+        if (!quick) {
+            if (!current.quiet) {
+                current.nextLaunch = now + healingDelay()
+                current.quiet = true
+                setStatus(if (current.canRelaunch) failure.copy(detail = failure.detail?.copy(retrying = retry)) else failure)
+            }
+        }
+        scheduler.schedule({ supervise(current) }, delay, TimeUnit.MILLISECONDS)
+    }
+
+    private fun healingDelay() = listOf(30_000L, 60_000L, 120_000L, 300_000L)[(recoveryAttempts - 3).coerceIn(0, 3)]
+
+    private fun runStart(claimHeld: Boolean = false, attempt: Outage? = null) {
         val generation = disposeGeneration.get()
-        phase.compareAndSet(Phase.IDLE, Phase.STARTING)
-        setStatus(ServerStatus.Starting)
+        if (!claimHeld && !phase.compareAndSet(Phase.IDLE, Phase.STARTING)) return
+        fun report(next: ServerStatus) {
+            if (disposeGeneration.get() != generation) return
+            if (next is ServerStatus.Error && attempt != null) attempt.failure = next
+            else if (attempt?.quiet != true || next !is ServerStatus.Starting) setStatus(next)
+        }
+        report(ServerStatus.Starting())
 
         var recoveryClaimHeld = claimHeld
         try {
             // A replacement listener can open before its owner publishes the new credentials.
             // Recovering followers must wait for that publication before registration or HTTP reads.
             if (followsManagedRegistration && settings.serverAutoStart && !recoveryClaimHeld) {
-                if (!awaitLaunchClaim(generation)) return
+                if (!awaitLaunchClaim(generation, { report(ServerStatus.Starting(true)) })) return
                 recoveryClaimHeld = true
             }
             val restored = settings.serverAutoStart && process.restoreConnection { disposeGeneration.get() != generation }
@@ -282,12 +356,16 @@ class OpenCodeServer(
                 existing = transport.readHealthInfo()
             }
             if (probeExisting && !existing.healthy && transport.healthFailure?.contains("authentication") == true) {
+                if (attempt?.quiet == true) {
+                    report(ServerStatus.Error("OpenCode replacement credentials could not be verified.", ServerErrorDetail(ServerErrorKind.UNRESPONSIVE)))
+                    return
+                }
                 val endpoint = url()
                 existing = authentication.recover(endpoint, checkCurrent = {
                     check(disposeGeneration.get() == generation && url() == endpoint) { "OpenCode connection changed during authentication" }
                 }, health = transport::readHealthInfo, rejected = { transport.healthFailure?.contains("authentication") == true })
                 if (!existing.healthy) {
-                    setStatus(ServerStatus.Error(transport.healthFailure ?: "Could not verify OpenCode server credentials."))
+                    report(ServerStatus.Error(transport.healthFailure ?: "Could not verify OpenCode server credentials."))
                     return
                 }
             }
@@ -297,19 +375,20 @@ class OpenCodeServer(
                 serverVersion.set(existing.version)
                 val compatibility = checkCompatibility(existing.version)
                 if (compatibility != null) {
-                    setStatus(compatibility)
+                    report(compatibility)
                     return
                 }
                 finishStart(generation)
                 return
             }
             transport.healthFailure?.takeIf { probeExisting }?.let { message ->
-                setStatus(ServerStatus.Error(message))
+                report(ServerStatus.Error(message))
                 return
             }
+            if (attempt?.attachOnlyAttempt == true) return
 
             if (!settings.serverAutoStart) {
-                setStatus(
+                report(
                     ServerStatus.Error(
                         message = "No OpenCode server is running on ${url()} and automatic startup is disabled.",
                         detail = ServerErrorDetail(
@@ -326,19 +405,19 @@ class OpenCodeServer(
             // 2. Verify the CLI before spawning, so a missing CLI reports as such.
             val info = cli.resolve()
             if (!info.found) {
-                setStatus(missingCliStatus(info))
+                report(missingCliStatus(info))
                 return
             }
 
             // 3. Version floor.
             val installed = cli.readInstalledVersion()
             checkCompatibility(installed)?.let {
-                setStatus(it)
+                report(it)
                 return
             }
 
             // 4. Spawn, retrying across ports while the port is taken.
-            if (!recoveryClaimHeld && !awaitLaunchClaim(generation)) return
+            if (!recoveryClaimHeld && !awaitLaunchClaim(generation, { report(ServerStatus.Starting(true)) })) return
             try {
                 // The editor holding the claim may have just published its server.
                 val sharedRestored = process.restoreConnection { disposeGeneration.get() != generation }
@@ -347,21 +426,41 @@ class OpenCodeServer(
                 if (shared.healthy) {
                     process.refreshOwnership()
                     serverVersion.set(shared.version)
-                    checkCompatibility(shared.version)?.let { setStatus(it); return }
+                    checkCompatibility(shared.version)?.let { report(it); return }
                     finishStart(generation)
                     return
                 }
-                transport.healthFailure?.takeIf { probeShared }?.let { setStatus(ServerStatus.Error(it)); return }
+                transport.healthFailure?.takeIf { probeShared }?.let { report(ServerStatus.Error(it)); return }
+                if (explicitLaunch.getAndSet(false)) {
+                    recoveryAttempts = 0
+                    ignoreFailuresBefore = System.currentTimeMillis()
+                    process.resetFailure()
+                }
+                val sharedFailure = process.sharedFailure()?.takeIf { it.at > ignoreFailuresBefore }
+                recoveryAttempts = maxOf(recoveryAttempts, sharedFailure?.count ?: 0)
+                val recovering = attempt != null && (attempt.crash != null || followsManagedRegistration || recoveryAttempts >= 3)
                 process.resetPortState()
                 while (true) {
                     if (disposeGeneration.get() != generation) return
-                    val started = spawnAndAwaitHealth(generation)
+                    val now = System.currentTimeMillis()
+                    val tooSoon = attempt?.quiet == true && now < maxOf(attempt.nextLaunch, (sharedFailure?.at ?: 0) + healingDelay())
+                    if (!settings.serverAutoStart || recovering && (!attempt.canRelaunch || !settings.serverAutoRestart || tooSoon || recoveryAttempts >= 3 && !attempt.quiet)) {
+                        val reason = sharedFailure?.reason ?: attempt?.crash ?: "OpenCode did not start."
+                        report(ServerStatus.Error(reason, ServerErrorDetail(if (attempt?.crash != null) ServerErrorKind.CRASHED else ServerErrorKind.NOT_STARTING)))
+                        return
+                    }
+                    if (recovering) {
+                        recoveryAttempts++
+                        process.recordFailure(ServerOwnership.Failure(recoveryAttempts, sharedFailure?.reason ?: attempt.crash ?: "OpenCode stopped before startup completed.", now))
+                        if (attempt.quiet) attempt.nextLaunch = now + healingDelay()
+                    }
+                    val started = spawnAndAwaitHealth(generation, attempt, ::report)
                     if (started) break
                     if (process.hasPortInUseDetected()) {
                         if (process.tryAdvancePort()) continue
                         val hint = if (fixedPort == null) "Set an available port in Varro settings."
                             else "Clear the port in Varro settings to select one automatically, or set an available port."
-                        setStatus(ServerStatus.Error("Port ${process.port} is already in use. $hint"))
+                        report(ServerStatus.Error("Port ${process.port} is already in use. $hint"))
                     }
                     return
                 }
@@ -373,15 +472,16 @@ class OpenCodeServer(
             finishStart(generation)
         } catch (failure: OpenCodeCliMissingException) {
             if (disposeGeneration.get() != generation) return
-            setStatus(missingCliStatus(failure.info))
+            report(missingCliStatus(failure.info))
         } catch (failure: Exception) {
             if (failure is InterruptedException) Thread.currentThread().interrupt()
             if (disposeGeneration.get() != generation) return
             log.warn("OpenCode server start failed", failure)
-            setStatus(
+            report(
                 ServerStatus.Error(
                     message = failure.message ?: "OpenCode server failed to start.",
-                    detail = ServerErrorDetail(kind = ServerErrorKind.GENERIC, cause = failure.message),
+                    detail = ServerErrorDetail(kind = if (failure.message?.contains("could not be verified", true) == true ||
+                        failure.message?.contains("still alive") == true || failure.message?.contains("timed out") == true) ServerErrorKind.UNRESPONSIVE else ServerErrorKind.GENERIC, cause = failure.message),
                 ),
             )
         } finally {
@@ -390,14 +490,17 @@ class OpenCodeServer(
         }
     }
 
-    private fun awaitLaunchClaim(generation: Int): Boolean {
-        val deadline = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(STARTUP_TIMEOUT_MS)
+    private fun awaitLaunchClaim(generation: Int, waiting: () -> Unit = {}): Boolean {
+        val start = System.nanoTime()
+        val deadline = start + TimeUnit.MINUTES.toNanos(2)
+        var announced = false
         while (disposeGeneration.get() == generation) {
             if (process.beginLaunch()) {
                 if (disposeGeneration.get() == generation) return true
                 process.endLaunch()
                 return false
             }
+            if (!announced && System.nanoTime() - start >= 1_000_000_000L) { waiting(); announced = true }
             check(System.nanoTime() < deadline) { "Another Varro editor is still preparing the OpenCode server; retry startup" }
             Thread.sleep(HEALTH_POLL_INTERVAL_MS)
         }
@@ -405,15 +508,17 @@ class OpenCodeServer(
     }
 
     /** Spawns the process and polls health. Returns `false` when the attempt fails. */
-    private fun spawnAndAwaitHealth(generation: Int): Boolean {
+    private fun spawnAndAwaitHealth(generation: Int, attempt: Outage? = null, report: (ServerStatus) -> Unit = ::setStatus): Boolean {
         process.setPortInUseDetected(false)
 
+        val crashOutput = ServerCrashOutput()
         process.launch(object : ProcessLaunchCallbacks {
             override fun onStdout(text: String) {
                 if (OpenCodeProcess.isPortInUseMessage(text)) process.setPortInUseDetected(true)
             }
 
             override fun onStderr(text: String) {
+                crashOutput.write(text)
                 if (OpenCodeProcess.isPortInUseMessage(text)) process.setPortInUseDetected(true)
                 log.debug("opencode: ${text.trimEnd()}")
             }
@@ -423,7 +528,8 @@ class OpenCodeServer(
                 // attempt, so it is reported rather than retried silently.
                 if (disposeGeneration.get() != generation) return
                 if (status.get() is ServerStatus.Running) {
-                    if (recoverRegisteredServer(generation)) return
+                    val reason = "OpenCode stopped unexpectedly (code $exitCode)" + (crashOutput.reason()?.let { ": $it" } ?: ".")
+                    if (recoverRegisteredServer(generation, reason, observedExit = true)) return
                     log.warn("OpenCode server exited unexpectedly with code $exitCode")
                     transport.stopEventStream()
                     setStatus(
@@ -444,15 +550,16 @@ class OpenCodeServer(
         // must stop it, or it outlives the IDE holding a password nobody saved.
         var started = false
         try {
-            started = awaitLaunchedHealth(generation)
+            started = awaitLaunchedHealth(generation, attempt, report)
             return started
         } finally {
             if (!started) runCatching { process.stop() }.onFailure { log.warn("Could not stop an unconfirmed OpenCode launch", it) }
         }
     }
 
-    private fun awaitLaunchedHealth(generation: Int): Boolean {
-        val deadline = System.currentTimeMillis() + STARTUP_TIMEOUT_MS
+    private fun awaitLaunchedHealth(generation: Int, attempt: Outage?, report: (ServerStatus) -> Unit): Boolean {
+        val healthBudget = attempt?.healthBudget ?: STARTUP_TIMEOUT_MS
+        val deadline = System.currentTimeMillis() + healthBudget
         while (System.currentTimeMillis() < deadline) {
             if (disposeGeneration.get() != generation) {
                 process.stop()
@@ -477,7 +584,7 @@ class OpenCodeServer(
                 }
                 if (transport.healthFailure != null) {
                     process.stop()
-                    setStatus(ServerStatus.Error(transport.healthFailure!!))
+                    report(ServerStatus.Error(transport.healthFailure!!))
                     return false
                 }
             }
@@ -489,11 +596,11 @@ class OpenCodeServer(
                 val output = process.output
                 process.stop()
                 if (OpenCodeCli.isMissingCliFailure(output)) throw OpenCodeCliMissingException(cli.resolve())
-                setStatus(
+                report(
                     ServerStatus.Error(
                         message = "The OpenCode server exited before it became healthy.",
                         detail = ServerErrorDetail(
-                            kind = ServerErrorKind.GENERIC,
+                            kind = ServerErrorKind.NOT_STARTING,
                             cause = output.takeLast(2_000).ifBlank { null },
                         ),
                     ),
@@ -504,11 +611,12 @@ class OpenCodeServer(
         }
 
         process.stop()
-        setStatus(
+        attempt?.healthBudget = minOf(120_000L, healthBudget * 2)
+        report(
             ServerStatus.Error(
-                message = transport.healthFailure ?: "The OpenCode server did not become healthy within ${STARTUP_TIMEOUT_MS / 1000}s.",
+                message = transport.healthFailure ?: "The OpenCode server did not become healthy within ${healthBudget / 1000}s.",
                 detail = ServerErrorDetail(
-                    kind = ServerErrorKind.GENERIC,
+                    kind = ServerErrorKind.NOT_STARTING,
                     cause = process.output.takeLast(2_000).ifBlank { null },
                 ),
             ),
@@ -650,8 +758,23 @@ class OpenCodeServer(
      * too - and the caller is told so it can say that in the UI.
      */
     fun restart(force: Boolean): RestartOutcome {
+        // The scheduler owns runStart. Let it unwind the unconfirmed child and release
+        // its claim before the replacement attempt probes or launches anything.
+        if (status.get() !is ServerStatus.Running && outage.get() != null && phase.compareAndSet(Phase.STARTING, Phase.RESTARTING)) {
+            val successor = Outage(disposeGeneration.incrementAndGet())
+            outage.set(successor)
+            explicitLaunch.set(true)
+            followsManagedRegistration = false
+            cli.clearCache()
+            setStatus(ServerStatus.Starting())
+            scheduler.execute {
+                if (outage.get() === successor && phase.compareAndSet(Phase.RESTARTING, Phase.IDLE)) supervise(successor)
+            }
+            return RestartOutcome.RESTARTED
+        }
         if (isAttachOnly()) {
             if (status.get() is ServerStatus.Running) return RestartOutcome.NOT_MANAGED
+            outage.get()?.takeIf { it.quiet }?.let { outage.compareAndSet(it, null) }
             ensureStarted()
             return RestartOutcome.RESTARTED
         }
@@ -663,6 +786,9 @@ class OpenCodeServer(
                 if (!process.refreshOwnership(takeover = true)) return RestartOutcome.NOT_MANAGED
             }
             disposeGeneration.incrementAndGet()
+            outage.set(null)
+            explicitLaunch.set(true)
+            followsManagedRegistration = false
             transport.stopEventStream()
             transport.abortRequests()
             transport.clearPendingAttentionRequests()
@@ -821,28 +947,26 @@ class OpenCodeServer(
     }
 
     /** Followers reconnect through the shared registration, never stop the former owner's process. */
-    private fun recoverRegisteredServer(generation: Int): Boolean {
+    private fun recoverRegisteredServer(generation: Int, reason: String = "OpenCode stopped unexpectedly.", observedExit: Boolean = false): Boolean {
         if (process.registeredPid == null || isAttachOnly() || scheduler.isShutdown) return false
         scheduler.execute {
             if (disposeGeneration.get() != generation || phase.get() != Phase.IDLE || status.get() !is ServerStatus.Running) return@execute
-            if (System.currentTimeMillis() - runningSince >= 30_000) recoveryAttempts = 0
-            if (recoveryAttempts >= 3) {
-                transport.stopEventStream()
-                setStatus(ServerStatus.Error("The registered OpenCode server stopped repeatedly. Retry startup."))
-                return@execute
+            if (System.currentTimeMillis() - runningSince >= 30_000) {
+                recoveryAttempts = 0
+                ignoreFailuresBefore = runningSince + 30_000
             }
-            recoveryAttempts += 1
             followsManagedRegistration = true
-            disposeGeneration.incrementAndGet()
+            if (observedExit) runCatching { process.recordFailure(ServerOwnership.Failure(recoveryAttempts, reason, System.currentTimeMillis())) }
+            val current = Outage(disposeGeneration.incrementAndGet(), reason)
+            outage.set(current)
             transport.stopEventStream()
             transport.abortRequests()
             transport.clearPendingAttentionRequests()
             process.disconnect()
             serverVersion.set(null)
             transport.resetProtocol()
-            setStatus(ServerStatus.Stopped)
-            // Give the owning editor time to publish its replacement first.
-            scheduler.schedule({ if (phase.get() != Phase.DISPOSING) ensureStarted() }, 1000, TimeUnit.MILLISECONDS)
+            setStatus(ServerStatus.Starting())
+            scheduler.schedule({ supervise(current) }, 1000L shl recoveryAttempts.coerceIn(0, 2), TimeUnit.MILLISECONDS)
         }
         return true
     }

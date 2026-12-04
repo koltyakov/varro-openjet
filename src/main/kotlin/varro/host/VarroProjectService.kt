@@ -361,7 +361,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             onMessage = { message -> handleMessage(host, message) },
             onReadinessChanged = ::reconcilePermissionOwner,
         )
-        proxies[host] = RestProxy(project, server, store, context, hostServices, host::post,
+        proxies[host] = RestProxy(project, server, store, context, hostServices, host::post, titleFallback = titleFallback,
             admitQueuedDispatch = { request -> queue.admit(viewId, request) },
             completeQueuedDispatch = { request, success, rejected ->
                 queue.complete(request, success, rejected)
@@ -423,6 +423,10 @@ class VarroProjectService(private val project: Project) : Disposable {
     }
 
     // --- Startup --------------------------------------------------------------
+
+    private val titleFallback by lazy {
+        SessionTitleFallback(server.transport::request, { server.transport.apiVersion }, { settings.chatAutoRenameUntitledSessions }, store::hideSession)
+    }
 
     /**
      * Starts OpenCode if it is not already running. Called when a surface first
@@ -810,7 +814,8 @@ class VarroProjectService(private val project: Project) : Disposable {
                             authorized
                         }, open = { path, line, endLine, kind, directory, fragment ->
                             editor.openPath(path, line, kind, endLine, directory, options.isCancelled,
-                                exact = payload.bool("exact") == true, fragment = fragment)
+                                exact = payload.bool("exact") == true, fragment = fragment,
+                                workspaceDiff = payload.str("view") in setOf("workspace-diff", "diff"))
                         })
                     } catch (failure: Exception) {
                         log.warn("Failed to open file reference", failure)
@@ -1345,14 +1350,8 @@ class VarroProjectService(private val project: Project) : Disposable {
 
     private fun awaitServer(indicator: com.intellij.openapi.progress.ProgressIndicator) {
         ensureServerStarted()
-        val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.SECONDS.toNanos(30)
-        while (lastStatus.get() !is ServerStatus.Running) {
-            indicator.checkCanceled()
-            val status = lastStatus.get()
-            if (status is ServerStatus.Error) error(status.message)
-            check(System.nanoTime() < deadline) { "OpenCode did not become available within 30 seconds" }
-            Thread.sleep(100)
-        }
+        server.awaitStartup(indicator::checkCanceled)
+        check(server.currentStatus() is ServerStatus.Running) { "OpenCode is not running" }
     }
 
     private fun usageReport(indicator: com.intellij.openapi.progress.ProgressIndicator) = UsageReport(

@@ -60,7 +60,7 @@ internal object OpenCodeV2Projection {
     fun permission(value: JsonObject) = value.deepCopy().apply {
         addProperty("permission", legacyAction(value.str("action")))
         add("patterns", value.get("resources"))
-        add("always", value.get("save") ?: value.get("resources"))
+        add("always", value.arr("save") ?: com.google.gson.JsonArray())
         add("metadata", value.obj("metadata") ?: Json.obj())
         value.obj("source")?.let { add("tool", Json.obj("messageID" to it.get("messageID"), "callID" to (it.get("callID") ?: it.get("id")))) }
     }
