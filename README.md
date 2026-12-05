@@ -34,7 +34,7 @@ If a managed server crashes, Varro shares the restart count with other open wind
 Chat in the tool window, an editor tab or a detached window. **Open in Window** requires IDE 2026.1+; on older IDEs, drag an editor tab into a separate window. Unsent text follows session navigation within each view and workspace. Other views and workspaces keep separate drafts.
 
 - Add context by dropping files into the composer or choosing **Add to Varro Context** in the editor or Project view.
-- Queue follow-ups while a task runs. On v2, use `/btw` for a side question without interrupting it.
+- Queue follow-ups while a task runs. On v2, `/btw` asks a side question without interrupting it. The question can use up to 8,000 characters. Captured file context and previous answers share a separate 128,000-character limit with the question.
 - Choose models and agents in chat. With five or more visible primary or `all` agents, the picker groups them by folder and lets you search by name, description, provider or model. Pin an agent to keep it at the top across chat views.
 - Set session or project permission rules in Permissions.
 - Generate commit messages from the commit toolbar. Generation does not stage files or commit changes.
@@ -48,6 +48,8 @@ Open **Settings > Tools > Varro** for server startup, models, fonts and chat opt
 
 - The active file or selection is attached automatically. IDE problems are off by default. Both have separate toggles under **Chat**.
 - The composer groups panels into tabs when at least three are visible. Turn off **Chat > Group composer panels into tabs** to keep them stacked.
+- To fold finished file edits into **Explored** while a turn is running, enable **Chat > Group finished edits in Explored during the running turn**.
+- In V2 Claude Agent chats, shell steps list the changed files named in the command separately from other files changed during the same step. Expand a file to see its diff when local OpenCode snapshots are available. An attached server shows paths only.
 - Permission mode starts at `auto`. `default` follows OpenCode's rules; `full` allows actions without confirmation. Use **Permissions > Rejected-permission guidance** to keep the built-in instructions, write your own, or omit them.
 - **Permissions > Decision model** selects one reviewer for Auto mode: a direct TypeSafe Jev route such as `typesafe/jev-latest`, or an OpenCode-hosted decision model. Reviewer failures fall back to the chat model judge. Permission details and prior rejection feedback go to the selected reviewer.
 - Notifications are off by default. Enable desktop alerts or sounds under **Notifications**.

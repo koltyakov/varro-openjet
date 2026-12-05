@@ -41,6 +41,7 @@ it('accepts an explicit opt-out from composer tabs in host config updates', () =
   const message = { type: 'config/update', payload: {
     desktopSessionPaneSide: 'right', defaultPermissionMode: 'auto',
     chatFontSize: 13, chatEditorFontSize: 12, chatFontFamily: 'default', groupComposerBlocks: false,
+    groupActiveEdits: true,
   } };
   expect(parseExtensionMessage(message)).toEqual(message);
 });

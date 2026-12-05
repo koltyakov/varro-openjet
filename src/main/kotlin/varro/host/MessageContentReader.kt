@@ -7,6 +7,7 @@ import varro.server.RequestOptions
 
 internal class MessageContentReader(
     private val thumbnails: ImageThumbnails,
+    private val snapshotDirectory: () -> java.nio.file.Path? = { null },
     private val requestMessage: (String, RequestOptions) -> JsonElement?,
 ) {
     fun read(request: ApiRoutes.Request, directory: String?, serverIdentity: String, isCancelled: () -> Boolean): JsonElement {
@@ -25,6 +26,11 @@ internal class MessageContentReader(
             Json.obj("url" to thumbnails.get(key, {
                 original().takeIf { it.str("type") == "file" }?.str("url")
             }, isCancelled))
-        } else MessageContent.attachments(original(), directory)
+        } else {
+            val part = original()
+            if (part.str("tool") == varro.server.OpenCodeV2StepFiles.TOOL && part.str("id") == "${part.str("messageID")}:step-files")
+                StepSnapshots.details(part, snapshotDirectory()).also { options.checkCancelled() }
+            else MessageContent.attachments(part, directory)
+        }
     }
 }

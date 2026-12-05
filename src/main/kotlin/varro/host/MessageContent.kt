@@ -50,6 +50,10 @@ internal object MessageContent {
             }
         }
         if (part.str("type") != "tool") return part
+        if (part.str("tool") == varro.server.OpenCodeV2StepFiles.TOOL) return part.deepCopy().apply {
+            if (obj("state").obj("metadata").obj("stepFiles")?.remove("snapshot")?.isJsonObject == true)
+                addProperty("deferred", path)
+        }
         val projected = attachments(part, directory)
         val state = projected.obj("state") ?: return projected
         val name = part.str("tool").orEmpty().trim().lowercase().substringAfterLast('.')

@@ -45,6 +45,7 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
 
     var chatShowFileDiffs: Boolean = false
     var chatExpandThinking: Boolean = false
+    var chatGroupActiveEdits: Boolean = false
     var chatShowChangedFiles: Boolean = false
     var chatShowTurnTimer: Boolean = true
     var chatGroupComposerBlocks: Boolean = true

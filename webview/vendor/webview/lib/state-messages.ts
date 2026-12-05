@@ -12,6 +12,8 @@ import {
   state,
   streamingDeltaQueue,
 } from './app-state';
+import type { AppState } from './app-state';
+import { logInfo } from './log';
 import {
   areMessageEntriesEquivalent,
   areMessageInfosEquivalent,
@@ -36,6 +38,39 @@ let cachedChildRunsByParentId = EMPTY_CHILD_RUNS_BY_PARENT_ID;
 
 function flushPendingStreamingDeltas() {
   flushPendingStreamingDeltasFor(defaultAppState);
+}
+
+/**
+ * Diagnostics only: names the path that ended a text stream, so a mid-reply "Thinking…" can be
+ * matched with its streamingPartId change. Reports identifiers and outcomes, never reply text.
+ */
+export function describeStreamEnd(
+  messages: readonly MessageEntry[],
+  partId: string,
+  path: string,
+  stream: 'live' | 'interrupted',
+  detail?: string
+): string {
+  const info = messages.find((entry) => entry.parts.some((part) => part.id === partId))?.info;
+  const reply =
+    info?.role !== 'assistant'
+      ? 'reply state unknown'
+      : info.time.completed === undefined && !info.error
+        ? 'reply unfinished'
+        : 'reply finished';
+  return `Text stream ended by ${path} in ${info?.sessionID ?? 'unknown session'} message ${
+    info?.id ?? 'unknown'
+  } part ${partId}: ${stream === 'live' ? 'streamingPartId cleared' : 'interrupted part cleared'}${
+    detail ? `; ${detail}` : ''
+  }; ${reply}`;
+}
+
+/** How an update's text relates to the text already shown, without revealing either. */
+function compareShownText(incoming: string, shown: string) {
+  if (incoming === shown) return 'same text as shown';
+  if (incoming.startsWith(shown)) return 'longer than shown';
+  if (shown.startsWith(incoming)) return 'shorter than shown';
+  return 'different from shown';
 }
 
 export function upsertMessage(msg: MessageEntry) {
@@ -149,7 +184,33 @@ function isPendingOptimisticUserMessage(entry: MessageEntry) {
 
 export function upsertPart(part: Part) {
   flushPendingStreamingDeltas();
+  let streamEnd: string | null = null;
   setState((draft) => {
+    const stream =
+      draft.streamingPartId === part.id
+        ? 'live'
+        : draft.interruptedStreamingPartId === part.id
+          ? 'interrupted'
+          : null;
+    if (stream && (part.type === 'text' || part.type === 'reasoning')) {
+      // Compare the update as received; materializing would extend it with the streamed text.
+      const shownPart = draft.messages
+        .find((entry) => entry.info.id === part.messageID)
+        ?.parts.find((candidate) => candidate.id === part.id);
+      const shown =
+        stream === 'live'
+          ? draft.streamingText
+          : shownPart?.type === 'text' || shownPart?.type === 'reasoning'
+            ? shownPart.text
+            : '';
+      streamEnd = describeStreamEnd(
+        draft.messages,
+        part.id,
+        'full-part update',
+        stream,
+        `${part.type}, ${part.time?.end === undefined ? 'no end time' : 'end time'}, ${compareShownText(part.text, shown)}`
+      );
+    }
     const nextPart = materializeStreamingTextInPart(part, getStreamingTextSnapshot(draft));
     // SAFETY: The surrounding shape or discriminator check establishes the owner type contract used below.
     const msgId = (nextPart as { messageID: string }).messageID;
@@ -227,7 +288,9 @@ export function upsertPart(part: Part) {
       draft.streamingPartId = null;
       draft.streamingText = '';
     }
+    if (draft.interruptedStreamingPartId === nextPart.id) draft.interruptedStreamingPartId = null;
   });
+  if (streamEnd) logInfo(streamEnd);
 }
 
 function findMatchingOptimisticPartIndex(entry: MessageEntry, incoming: Part) {
@@ -325,18 +388,51 @@ function getAssistantDialogPartSignature(part: Part | undefined): string | null 
   ]);
 }
 
-function mergePartUpdate(current: Part | undefined, incoming: Part): Part {
+// Only an ahead-of-stream history part carries this cursor. Replacing/removing the
+// part drops it; it isn't part of the wire format or a second copy of the text.
+const nextDeltaOffset = Symbol('nextDeltaOffset');
+type StreamingTextPart = Extract<Part, { type: 'text' | 'reasoning' }> & {
+  [nextDeltaOffset]?: number;
+};
+
+function mergePartUpdate(
+  current: Part | undefined,
+  incoming: Part,
+  history?: StreamingTextSnapshot
+): Part {
   if (!current || current.type !== incoming.type) return incoming;
   if (isStreamingTextPart(current) && isStreamingTextPart(incoming)) {
-    if (current.text.length <= incoming.text.length) return incoming;
-    if (!current.text.startsWith(incoming.text)) return incoming;
-
-    return { ...incoming, text: current.text };
+    return mergeTextPartUpdate(current, incoming, history);
   }
   if (current.type === 'tool' && incoming.type === 'tool') {
     return mergeToolPartUpdate(current, incoming);
   }
 
+  return incoming;
+}
+
+function mergeTextPartUpdate(
+  current: StreamingTextPart,
+  incoming: StreamingTextPart,
+  history: StreamingTextSnapshot | undefined
+): StreamingTextPart {
+  const visible = materializeStreamingTextInPart(current, history ?? null).text;
+  if (visible.length > incoming.text.length && visible.startsWith(incoming.text)) {
+    const retained = { ...incoming, text: visible };
+    if (current[nextDeltaOffset] !== undefined)
+      retained[nextDeltaOffset] = current[nextDeltaOffset];
+    return retained;
+  }
+  // Only a history read can overtake the event stream. An ordered full-part
+  // event establishes a new baseline for subsequent deltas.
+  if (
+    history !== undefined &&
+    incoming.time?.end === undefined &&
+    incoming.text.startsWith(visible)
+  ) {
+    const offset = current[nextDeltaOffset] ?? visible.length;
+    if (offset < incoming.text.length) return { ...incoming, [nextDeltaOffset]: offset };
+  }
   return incoming;
 }
 
@@ -429,6 +525,11 @@ export function applyMessagePartDelta(
       location && message.parts[location.partIdx]?.id === partId
         ? message.parts[location.partIdx]
         : message.parts.find((item) => item.id === partId);
+    const remaining =
+      existingPart && isStreamingTextPart(existingPart)
+        ? consumeHistoryOverlap(existingPart, delta)
+        : delta;
+    if (!remaining) return;
     const existingText =
       existingPart && (existingPart.type === 'text' || existingPart.type === 'reasoning')
         ? existingPart.text
@@ -444,15 +545,41 @@ export function applyMessagePartDelta(
           : fallbackPartType,
       partStartedAt: Date.now(),
       sessionId,
-      text: currentStreamingText + delta,
+      text: currentStreamingText + remaining,
     });
     streamingDeltaQueue.scheduleFlush();
   });
 }
 
+function consumeHistoryOverlap(part: StreamingTextPart, delta: string): string {
+  const offset = part[nextDeltaOffset];
+  if (offset === undefined) return delta;
+  const overlap = Math.min(delta.length, part.text.length - offset);
+  if (!part.text.startsWith(delta.slice(0, overlap), offset)) {
+    // No positional match: keep the entire event, even if it repeats the visible suffix.
+    delete part[nextDeltaOffset];
+    return delta;
+  }
+  if (offset + overlap === part.text.length) delete part[nextDeltaOffset];
+  else part[nextDeltaOffset] = offset + overlap;
+  return delta.slice(overlap);
+}
+
 export function finishMessageStreaming(messageId: string) {
   flushPendingStreamingDeltas();
+  const streamEnds: string[] = [];
   setState((draft) => {
+    const interrupted = draft.interruptedStreamingPartId;
+    if (
+      interrupted &&
+      draft.messages[messageIndex.findPartLocation(draft.messages, interrupted)?.msgIdx ?? -1]?.info
+        .id === messageId
+    ) {
+      draft.interruptedStreamingPartId = null;
+      streamEnds.push(
+        describeStreamEnd(draft.messages, interrupted, 'message completion', 'interrupted')
+      );
+    }
     const partId = draft.streamingPartId;
     if (!partId) return;
 
@@ -470,7 +597,9 @@ export function finishMessageStreaming(messageId: string) {
     draft.streamingPartId = null;
     draft.streamingText = '';
     messageIndex.notifyPartContentChange();
+    streamEnds.push(describeStreamEnd(draft.messages, partId, 'message completion', 'live'));
   });
+  for (const streamEnd of streamEnds) logInfo(streamEnd);
 }
 
 export function removeMessagePart(sessionId: string, messageId: string, partId: string) {
@@ -525,9 +654,30 @@ export function clearStreamingState() {
   streamingDeltaQueue.reset();
   setState(storePath('streamingPartId', null));
   setState(storePath('streamingText', ''));
+  setState(storePath('interruptedStreamingPartId', null));
+}
+
+function describeClearedStream(
+  source: Pick<AppState, 'messages' | 'streamingPartId' | 'interruptedStreamingPartId'>,
+  path: string
+) {
+  const partId = source.streamingPartId ?? source.interruptedStreamingPartId;
+  if (!partId) return null;
+  return describeStreamEnd(
+    source.messages,
+    partId,
+    path,
+    source.streamingPartId ? 'live' : 'interrupted'
+  );
 }
 
 export function clearMessages() {
+  // Read through a draft: the committed store can lag writes staged earlier in this batch.
+  let streamEnd: string | null = null;
+  setState((draft) => {
+    streamEnd = describeClearedStream(draft, 'transcript clear (session switch or new chat)');
+  });
+  if (streamEnd) logInfo(streamEnd);
   streamingDeltaQueue.reset();
   pendingOptimisticUserMessageKeys.clear();
   setState(storePath('messages', []));
@@ -535,6 +685,7 @@ export function clearMessages() {
   setState(storePath('diffs', []));
   setState(storePath('streamingPartId', null));
   setState(storePath('streamingText', ''));
+  setState(storePath('interruptedStreamingPartId', null));
   messageIndex.invalidate();
 }
 
@@ -545,13 +696,17 @@ export function replaceMessages(incoming: MessageEntry[]) {
   flushPendingStreamingDeltas();
   const nextMessages = cloneMessageEntries(incoming);
   streamingDeltaQueue.reset();
+  let streamEnd: string | null = null;
   setState((draft) => {
+    streamEnd = describeClearedStream(draft, 'history replacement');
     materializeStreamingText(nextMessages, getStreamingTextSnapshot(draft));
     draft.messages = nextMessages;
     draft.streamingPartId = null;
     draft.streamingText = '';
+    draft.interruptedStreamingPartId = null;
     messageIndex.invalidate();
   });
+  if (streamEnd) logInfo(streamEnd);
   recordSettledAssistantMarkers(nextMessages);
 }
 
@@ -654,7 +809,7 @@ export function setMessagesIncremental(
 ) {
   flushPendingStreamingDeltas();
   for (const message of incoming) recordProviderAuthSuccess(message.info);
-  setState((draft) => {
+  const mergeIncoming = (draft: AppState) => {
     const msgs = draft.messages;
     incoming = preserveMissingOptimisticUserMessages(msgs, incoming);
     const streamingSnapshot = getStreamingTextSnapshot(draft);
@@ -716,8 +871,41 @@ export function setMessagesIncremental(
       changed = true;
     }
     if (changed) messageIndex.invalidate();
+  };
+  setState((draft) => {
+    const interrupted = draft.streamingPartId ?? draft.interruptedStreamingPartId;
+    mergeIncoming(draft);
+    noteInterruptedStreamingPart(draft, interrupted);
   });
   recordSettledAssistantMarkers(incoming);
+}
+
+/**
+ * A history merge ends the live stream even when its text is still arriving. Remember a text part
+ * of an unfinished reply, so the transcript does not treat it as settled until its stream resumes,
+ * the part is replaced in full, or its reply ends.
+ */
+function noteInterruptedStreamingPart(draft: AppState, partId: string | null) {
+  draft.interruptedStreamingPartId =
+    partId && !draft.streamingPartId && isUnfinishedReplyTextPart(draft.messages, partId)
+      ? partId
+      : null;
+}
+
+function isUnfinishedReplyTextPart(messages: readonly MessageEntry[], partId: string) {
+  for (let index = messages.length - 1; index >= 0; index -= 1) {
+    const { info, parts } = messages[index]!;
+    const part = parts.find((candidate) => candidate.id === partId);
+    if (!part) continue;
+    return (
+      part.type === 'text' &&
+      part.time?.end === undefined &&
+      info.role === 'assistant' &&
+      info.time.completed === undefined &&
+      !info.error
+    );
+  }
+  return false;
 }
 
 function reconcileMessagesByIdentity(
@@ -883,7 +1071,8 @@ function mergeMessageEntry(
   preserveLongerToolExecutionTimes(current, next);
   preserveCompletionState(current, next);
   preserveOptimisticImageFileParts(current, next, options?.preserveExtraParts);
-  if (!options?.preserveExtraParts || current.parts.length === 0) {
+  const openAssistant = next.info.role === 'assistant' && next.info.time.completed === undefined;
+  if ((!options?.preserveExtraParts && !openAssistant) || current.parts.length === 0) {
     materializeStreamingTextInEntry(next, streamingSnapshot ?? null);
     return next;
   }
@@ -891,9 +1080,19 @@ function mergeMessageEntry(
   const currentPartById = new Map(current.parts.map((part) => [part.id, part]));
   for (let index = 0; index < next.parts.length; index += 1) {
     const part = next.parts[index]!;
-    next.parts[index] = mergePartUpdate(currentPartById.get(part.id), part);
+    if (options?.preserveExtraParts || isStreamingTextPart(part)) {
+      next.parts[index] = mergePartUpdate(
+        currentPartById.get(part.id),
+        part,
+        openAssistant ? (streamingSnapshot ?? null) : undefined
+      );
+    }
   }
 
+  if (!options?.preserveExtraParts) {
+    materializeStreamingTextInEntry(next, streamingSnapshot ?? null);
+    return next;
+  }
   const incomingPartIds = new Set(next.parts.map((part) => part.id));
   const combinedTextIds = getCombinedOptimisticTextPartIds(current, next.parts);
   const matchedOptimisticPartIndexes = new Set<number>();
@@ -1105,10 +1304,10 @@ function materializeStreamingTextInEntry(
   }
 }
 
-function materializeStreamingTextInPart(
-  part: Part,
+function materializeStreamingTextInPart<T extends Part>(
+  part: T,
   streamingSnapshot: StreamingTextSnapshot
-): Part {
+): T {
   if (!streamingSnapshot || part.id !== streamingSnapshot.partId) return part;
   if (!isStreamingTextPart(part)) return part;
   if (!shouldUseStreamingText(part.text, streamingSnapshot.text)) return part;
@@ -1143,7 +1342,7 @@ function hasStreamingTextToMaterialize(
   );
 }
 
-function isStreamingTextPart(part: Part): part is Extract<Part, { type: 'text' | 'reasoning' }> {
+function isStreamingTextPart(part: Part): part is StreamingTextPart {
   return part.type === 'text' || part.type === 'reasoning';
 }
 
@@ -1168,11 +1367,16 @@ function cloneValue<T>(value: T): T {
     return value.map((item) => cloneValue(item)) as T;
   }
   if (value && isObject(value)) {
-    // SAFETY: The surrounding shape or discriminator check establishes the UnknownRecord contract used below.
-    return Object.fromEntries(
+    const copy = Object.fromEntries(
       // SAFETY: The surrounding shape or discriminator check establishes the UnknownRecord contract used below.
       Object.entries(value as UnknownRecord).map(([key, entry]) => [key, cloneValue(entry)])
-    ) as T;
+    );
+    // Clones of retained parts (for example, a stale page omitting a live part)
+    // keep the event cursor. JSON history has no such symbol.
+    if (nextDeltaOffset in value)
+      Object.assign(copy, { [nextDeltaOffset]: value[nextDeltaOffset] });
+    // SAFETY: Each property of the source record was copied recursively.
+    return copy as T;
   }
   return value;
 }

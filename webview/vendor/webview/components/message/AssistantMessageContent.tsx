@@ -18,12 +18,14 @@ import {
   getAssistantActivityStatus,
   isAssistantActivityPart,
   isAssistantActivityPartRunning,
+  isAssistantEditActivityPart,
+  isUnmatchedStepFilesPart,
   shouldCompactAssistantActivityPart,
   type AssistantActivityGroupInfo,
   type AssistantActivityKind,
   type AssistantActivityPart,
 } from '../../lib/assistant-activity';
-import { isLoading } from '../../lib/state';
+import { groupActiveEdits, isLoading } from '../../lib/state';
 import {
   editPencilIcon,
   emptyPageIcon,
@@ -52,7 +54,8 @@ import {
   shouldShowAssistantPartInline,
 } from '../../lib/part-utils';
 import { getFileEditRuns } from '../../lib/file-edit-totals';
-import { getToolKind } from '../../lib/tool-normalization';
+import { getToolFileChanges } from '../../lib/tool-file-change';
+import { getToolKind, isStepFilesTool } from '../../lib/tool-normalization';
 import type { ToolCallPermissionMatch } from '../../lib/tool-call-matching';
 import {
   getAssistantErrorDetailsExpansionKey,
@@ -198,12 +201,16 @@ function shouldShowReadModeToggle(text: string): boolean {
   return false;
 }
 
-export function deduplicateFileEdits(parts: Part[]): Part[] {
-  return getDeduplicatedPartEntries(parts).map((entry) => entry.part);
+/** Merges consecutive same-file edits into one card unless `chat.groupActiveEdits` is on. */
+export function deduplicateFileEdits(parts: Part[], merge = !groupActiveEdits()): Part[] {
+  return getDeduplicatedPartEntries(parts, merge).map((entry) => entry.part);
 }
 
-function getDeduplicatedPartEntries(parts: Part[]): Array<{ key: string; part: Part }> {
-  return getFileEditRuns(parts);
+function getDeduplicatedPartEntries(
+  parts: Part[],
+  merge = !groupActiveEdits()
+): Array<{ key: string; part: Part }> {
+  return getFileEditRuns(parts, merge);
 }
 
 function samePartList(previous: readonly Part[], next: readonly Part[]) {
@@ -489,8 +496,10 @@ export function AssistantMessageContent(props: {
   const isLocallyCompactActivityCandidate = (part: Part): part is AssistantActivityPart =>
     isAssistantActivityPart(part) &&
     shouldCompactAssistantActivityPart(part, {
-      keepEditInline: props.info.time.completed === undefined && !props.info.error,
+      keepEditInline:
+        props.info.time.completed === undefined && !props.info.error && !groupActiveEdits(),
       keepReasoningInline: !!props.keepReasoningInline,
+      groupActiveEdits: groupActiveEdits(),
     }) &&
     (part.type !== 'tool' ||
       (!props.questionRequestForTool?.(part) && !props.permissionMatchForTool?.(part)));
@@ -619,14 +628,17 @@ export function AssistantMessageContent(props: {
     const previousByKey = new Map((previousItems || []).map((item) => [item.key, item]));
     const items: AssistantRenderItem[] = [];
     const parts = orderedDisplayParts();
-    const singleActivitySlot =
-      props.visibleActiveActivityPartKeys !== undefined &&
-      new Set([
-        ...props.visibleActiveActivityPartKeys,
-        ...(props.retainedActivityPartKeys ?? []),
-        ...(props.exitingActivityPartKeys ?? []),
-      ]).size === 1;
     let activityBoundary = 'start';
+    // Each stretch of activity between content owns its own preview slot.
+    const activeCountByBoundary = new Map<string, number>();
+    if (props.visibleActiveActivityPartKeys) {
+      let boundary = activityBoundary;
+      for (const part of parts) {
+        if (!isLocallyCompactActivityCandidate(part)) boundary = part.id;
+        else if (isActiveActivityTrayPart(part))
+          activeCountByBoundary.set(boundary, (activeCountByBoundary.get(boundary) ?? 0) + 1);
+      }
+    }
 
     for (let index = 0; index < parts.length; index += 1) {
       const part = parts[index]!;
@@ -657,10 +669,10 @@ export function AssistantMessageContent(props: {
             item.parts.some((candidate) => candidate.id === activityParts[0]!.id) &&
             !items.some((current) => current.key === item.key)
         );
-        // The single preview slot survives replacement even when none of its parts survive.
+        // A segment's single preview slot survives replacement even when none of its parts survive.
         const key =
           previousTray?.key ??
-          (singleActivitySlot
+          (activeCountByBoundary.get(activityBoundary) === 1
             ? `active-activity-tray:slot:${activityBoundary}`
             : `active-activity-tray:${activityParts[0]!.id}`);
         const previous = previousByKey.get(key);
@@ -805,6 +817,8 @@ export function AssistantMessageContent(props: {
                   : undefined
               }
               renderPermissionPrompt={false}
+              // Edits preview as one-line tool rows, like the Explored details they settle into.
+              compactFileChanges
             />
           </div>
         </div>
@@ -837,6 +851,41 @@ export function AssistantMessageContent(props: {
         }
         return null;
       };
+      // Grouped edits spanning several files, from parallel calls or one multi-file patch, show as
+      // one standard tool row with the file count and line totals. The edit rows stay laid out
+      // underneath, hidden, so tray measurement and exit reserves keep working per member.
+      const editBlockSummary = createMemo(() => {
+        if (!groupActiveEdits() || !item().parts.every((part) => isAssistantEditActivityPart(part)))
+          return null;
+        const files = new Set<string>();
+        let truncated = false;
+        let additions = 0;
+        let deletions = 0;
+        let counted = false;
+        let running = false;
+        for (const part of item().parts) {
+          if (part.type !== 'tool') continue;
+          running ||= isAssistantActivityPartRunning(part);
+          for (const change of getToolFileChanges(part.tool, part.state)) {
+            if (change.isSummary) {
+              truncated = true;
+              continue;
+            }
+            files.add(change.dedupeKey);
+            if (part.state.status !== 'completed' || change.countsUnknown) continue;
+            if (change.additions === undefined && change.deletions === undefined) continue;
+            additions += change.additions ?? 0;
+            deletions += change.deletions ?? 0;
+            counted = true;
+          }
+        }
+        if (files.size < 2) return null;
+        return {
+          running,
+          files: `${files.size}${truncated ? '+' : ''} files`,
+          lines: counted ? { additions, deletions } : null,
+        };
+      });
       const hasExitingPart = () =>
         item().parts.some((part) =>
           props.exitingActivityPartKeys?.has(getAssistantActivityPartKey(part))
@@ -880,7 +929,7 @@ export function AssistantMessageContent(props: {
             {(active) => (
               <div class="assistant-active-activity-summary">
                 <Show
-                  when={active().summaryParts.length > 0}
+                  when={active().summaryParts.some((part) => !isUnmatchedStepFilesPart(part))}
                   fallback={
                     <div class="assistant-activity-summary assistant-activity-summary-placeholder">
                       <span class="assistant-activity-summary-text">
@@ -913,6 +962,35 @@ export function AssistantMessageContent(props: {
                     }}
                   />
                 </Show>
+              </div>
+            )}
+          </Show>
+          <Show when={editBlockSummary()}>
+            {(summary) => (
+              <div class="chat-tool-invocation-part file-change-card assistant-active-edit-summary">
+                <div class="file-change-card-header">
+                  <UiIcon
+                    source={editPencilIcon}
+                    class={`tool-call-icon tool-call-icon-edit file-edit-icon ${summary().running ? 'tool-status-running' : 'tool-status-completed'}`}
+                    width="12"
+                    height="12"
+                    aria-hidden="true"
+                  />
+                  <span
+                    class={`file-edit-action-label${summary().running ? ' shimmer-progress' : ''}`}
+                  >
+                    {summary().running ? 'Editing' : 'Edited'}
+                  </span>
+                  <span class="assistant-active-edit-summary-files">{summary().files}</span>
+                  <Show when={summary().lines}>
+                    {(lines) => (
+                      <span class="file-edit-diff-stats">
+                        <span class="diff-lines-added">+{lines().additions}</span>
+                        <span class="diff-lines-removed">-{lines().deletions}</span>
+                      </span>
+                    )}
+                  </Show>
+                </div>
               </div>
             )}
           </Show>
@@ -1394,7 +1472,13 @@ function AssistantActivityGroup(props: {
             {(part) => (
               <div
                 class="assistant-activity-detail"
-                data-tool-kind={part.type === 'tool' ? getToolKind(part.tool) : 'reasoning'}
+                data-tool-kind={
+                  part.type === 'tool'
+                    ? isStepFilesTool(part.tool) && isFileEditPart(part)
+                      ? 'edit'
+                      : getToolKind(part.tool)
+                    : 'reasoning'
+                }
               >
                 <MessagePart
                   part={part}
@@ -1640,6 +1724,8 @@ function AssistantActivityKindIcon(props: { kind: AssistantActivityKind; measure
       case 'actions':
       case 'tools':
         return wrenchIcon;
+      case 'changes':
+        return emptyPageIcon;
     }
   };
 

@@ -190,6 +190,11 @@ export interface AppState {
   diffs: FileDiff[];
   streamingPartId: string | null;
   streamingText: string;
+  /**
+   * A text part whose stream a history merge interrupted while its reply was unfinished.
+   * Its next delta, a full update of the part, or the end of its message clears it.
+   */
+  interruptedStreamingPartId: string | null;
   agents: Agent[];
   allAgents: Agent[];
   commands: Command[];
@@ -266,6 +271,10 @@ export interface AppStateInstance {
   onBeforeShowFileDiffsPreferenceChange(listener: () => void): () => void;
   expandThinking: Accessor<boolean>;
   setExpandThinking: Setter<boolean>;
+  groupActiveEdits: Accessor<boolean>;
+  setGroupActiveEdits: Setter<boolean>;
+  /** Runs before the edit grouping preference changes, with its next value. */
+  onBeforeGroupActiveEditsPreferenceChange(listener: (next: boolean) => void): () => void;
   showChangedFiles: Accessor<boolean>;
   setShowChangedFiles: Setter<boolean>;
   showTurnTimer: Accessor<boolean>;
@@ -507,6 +516,7 @@ export function createAppState(): AppStateInstance {
     diffs: [],
     streamingPartId: null,
     streamingText: '',
+    interruptedStreamingPartId: null,
     agents: [],
     allAgents: [],
     commands: [],
@@ -604,6 +614,25 @@ export function createAppState(): AppStateInstance {
   const [expandThinking, setExpandThinking] = createSignal(
     initialWebviewState.expandThinking ?? false
   );
+  const [groupActiveEdits, writeGroupActiveEdits] = createSignal(
+    initialWebviewState.groupActiveEdits ?? false
+  );
+  const beforeGroupActiveEditsPreferenceChangeListeners = new Set<(next: boolean) => void>();
+  const onBeforeGroupActiveEditsPreferenceChange = (listener: (next: boolean) => void) => {
+    beforeGroupActiveEditsPreferenceChangeListeners.add(listener);
+    return () => {
+      beforeGroupActiveEditsPreferenceChangeListeners.delete(listener);
+    };
+  };
+  const setGroupActiveEdits: Setter<boolean> = (value) =>
+    writeGroupActiveEdits((current) => {
+      const next = isFunction(value) ? value(current) : value;
+      if (next !== current) {
+        for (const listener of beforeGroupActiveEditsPreferenceChangeListeners)
+          untrack(() => listener(next));
+      }
+      return next;
+    });
   const [showChangedFiles, setShowChangedFiles] = createSignal(
     initialWebviewState.showChangedFiles ?? false
   );
@@ -827,6 +856,9 @@ export function createAppState(): AppStateInstance {
     onBeforeShowFileDiffsPreferenceChange,
     expandThinking,
     setExpandThinking,
+    groupActiveEdits,
+    setGroupActiveEdits,
+    onBeforeGroupActiveEditsPreferenceChange,
     showChangedFiles,
     setShowChangedFiles,
     showTurnTimer,
@@ -970,6 +1002,10 @@ export const onBeforeShowFileDiffsPreferenceChange =
   defaultAppState.onBeforeShowFileDiffsPreferenceChange;
 export const expandThinking = defaultAppState.expandThinking;
 export const setExpandThinking = defaultAppState.setExpandThinking;
+export const groupActiveEdits = defaultAppState.groupActiveEdits;
+export const setGroupActiveEdits = defaultAppState.setGroupActiveEdits;
+export const onBeforeGroupActiveEditsPreferenceChange =
+  defaultAppState.onBeforeGroupActiveEditsPreferenceChange;
 export const showChangedFiles = defaultAppState.showChangedFiles;
 export const setShowChangedFiles = defaultAppState.setShowChangedFiles;
 export const showTurnTimer = defaultAppState.showTurnTimer;
@@ -1059,6 +1095,7 @@ export function resetDefaultAppState() {
   setShowThinking(next.showThinking());
   setShowFileDiffs(next.showFileDiffs());
   setExpandThinking(next.expandThinking());
+  setGroupActiveEdits(next.groupActiveEdits());
   setShowChangedFiles(next.showChangedFiles());
   setShowTurnTimer(next.showTurnTimer());
   setGroupComposerBlocks(next.groupComposerBlocks());

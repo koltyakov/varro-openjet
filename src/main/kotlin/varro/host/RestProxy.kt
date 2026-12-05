@@ -170,7 +170,8 @@ class RestProxy internal constructor(
         { id, dir -> workspaceRoots().any { WorkspacePaths.isSame(it, dir) } || authorizedGrant(id, dir) || WorkspacePaths.isSame(catalogDirectory(id), dir) },
         { it in store.hiddenSessionIds || trash.isHidden(it) },
         { LocalUsageDatabase.defaultPath(com.intellij.util.EnvironmentUtil.getEnvironmentMap()) },
-        { LocalUsageDatabase.defaultPath(com.intellij.util.EnvironmentUtil.getEnvironmentMap() - "OPENCODE_DB").parent })
+        ::snapshotDirectory)
+    private fun snapshotDirectory() = LocalUsageDatabase.defaultPath(com.intellij.util.EnvironmentUtil.getEnvironmentMap() - "OPENCODE_DB").parent
     private val locations = SessionLocations(backend::request, { backend.apiVersion },
         { Triple(backend.requestGeneration(), backend.url(), store.sessionHistoryScope) }, ::workspaceRoots)
     private fun authorizedTransfer(id: String, directory: String): Boolean = transfers?.get(id)?.let {
@@ -212,7 +213,9 @@ class RestProxy internal constructor(
             if (settings.remoteImageMode() != "on" && remoteImagesDelegate.isInitialized()) remoteImages.cancel()
         })
     }
-    private val contentReader by lazy { MessageContentReader(service<ImageThumbnails>()) { path, options ->
+    private val contentReader by lazy { MessageContentReader(service<ImageThumbnails>(), {
+        if (backend.apiVersion == 2 && !backend.isAttachOnly()) snapshotDirectory() else null
+    }) { path, options ->
         backend.request("GET", path, options = options).data
     } }
 

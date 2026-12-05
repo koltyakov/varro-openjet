@@ -19,16 +19,17 @@
     "**/*.test.ts",
     "**/*.test.tsx",
     "**/test-fixtures.ts",
+    "**/*.test-utils.ts",
     "**/*.test-support.ts"
   ],
   "revision": {
-    "commit": "0acd8742655a875af00b614727d92a8ebc42aae6",
+    "commit": "41e3fb6d90e68defd4b1f0b7dbec9463e51672df",
     "localChanges": false,
-    "describedAt": "2026-12-04T16:34:53.426Z"
+    "describedAt": "2026-12-05T19:50:36.285Z"
   },
   "opencodeDependencies": {
     "sdk": "^1.19.6",
-    "client": "^2.4.4"
+    "client": "^2.4.5"
   },
-  "sourceHash": "3b5f34af9f9d779adb98a34d4095eda55828957db7e8e4f17ebcef1950015949"
+  "sourceHash": "755f653636431989321d50c25fe9e5ed5a90474ada52721076aaa0cfba0c6255"
 }

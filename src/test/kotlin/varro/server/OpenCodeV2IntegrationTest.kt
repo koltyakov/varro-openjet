@@ -973,7 +973,7 @@ class OpenCodeV2IntegrationTest {
             "model" to Json.obj("providerID" to "fixture", "modelID" to "fixture"))).data.asObjectOrNull().str("id")!!
         val questions = varro.host.SideQuestions(transport::request, { transport.apiVersion }, { true }, { 1 }, { listOf(directory) })
         fun ask(history: List<com.google.gson.JsonObject> = emptyList()) = questions.ask("/session/$id/side-question",
-            Json.obj("question" to "Why?", "history" to history), directory) { false }
+            Json.obj("question" to "Why?", "context" to "Captured fixture selection.", "history" to history), directory) { false }
         val gate = java.util.concurrent.CountDownLatch(1)
         try {
             transport.request("POST", "/session/$id/message", Json.obj("parts" to listOf(Json.obj("type" to "text", "text" to "Establish context."))))
@@ -984,7 +984,8 @@ class OpenCodeV2IntegrationTest {
             val inbox = transport.request("GET", "/api/session/$id/inbox").data
             val count = providerRequests.get()
             assertEquals("OpenJet stream verified.", ask().asObjectOrNull().str("text"))
-            assertEquals("OpenJet stream verified.", ask(listOf(Json.obj("question" to "Why?", "answer" to "Because."))).asObjectOrNull().str("text"))
+            assertEquals("OpenJet stream verified.", ask(listOf(Json.obj("question" to "Why?", "context" to "Earlier selection.",
+                "answer" to "Because."))).asObjectOrNull().str("text"))
             assertEquals(count + 2, providerRequests.get())
             assertEquals(history, transport.request("GET", "/session/$id/message").data)
             assertEquals(inbox, transport.request("GET", "/api/session/$id/inbox").data)

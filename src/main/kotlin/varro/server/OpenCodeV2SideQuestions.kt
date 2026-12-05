@@ -14,22 +14,30 @@ internal object OpenCodeV2SideQuestions {
 
     fun prompt(input: JsonObject): String {
         val question = input.text("question")
-        require(input.keySet().all { it in setOf("question", "history") } && question != null && question.length <= MAX_QUESTION_LENGTH) {
+        require(input.keySet().all { it in setOf("question", "context", "history") } && question != null && validContext(input)) {
             "Invalid side question"
+        }
+        require(question.length <= MAX_QUESTION_LENGTH) {
+            "The question is ${count(question.length)} characters; the limit is 8,000. Shorten it."
         }
         val history = if (input.has("history")) input.arr("history") else com.google.gson.JsonArray()
         require(history != null && history.size() < MAX_TURNS) { "Invalid side-question history" }
-        var contextLength = question.length
+        val prompt = formatted(question, input.str("context"))
+        var contextLength = prompt.length.toLong()
         val turns = history.map { value ->
             val turn = value.asObjectOrNull()
             val previousQuestion = turn.text("question")
             val answer = turn.text("answer")
-            require(turn?.size() == 2 && previousQuestion != null && previousQuestion.length <= MAX_QUESTION_LENGTH &&
+            require(turn != null && turn.keySet().all { it in setOf("question", "context", "answer") } &&
+                validContext(turn) && previousQuestion != null && previousQuestion.length <= MAX_QUESTION_LENGTH &&
                 answer != null && answer.length <= MAX_ANSWER_LENGTH) { "Invalid side-question history" }
-            contextLength += previousQuestion.length + answer.length
-            Json.obj("question" to previousQuestion, "answer" to answer)
+            contextLength += formatted(previousQuestion, turn.str("context")).length.toLong() + answer.length
+            turn
         }
-        require(contextLength <= MAX_CONTEXT_LENGTH) { "This side conversation is full. Close it and start another." }
+        require(contextLength <= MAX_CONTEXT_LENGTH) {
+            if (turns.isEmpty()) "The question and its context are ${count(contextLength)} characters; the limit is 128,000. Remove large attachments or turn off the current file in the composer."
+            else "This side conversation is full at 128,000 characters. Close it and start another."
+        }
         return buildList {
             add("The user is asking a quick side question about the conversation so far.")
             add("Answer directly and concisely in Markdown from what you already know.")
@@ -41,9 +49,13 @@ internal object OpenCodeV2SideQuestions {
                 add("Answer the following follow-up:")
             }
             add("")
-            add(question.trim())
+            add(prompt.trim())
         }.joinToString("\n")
     }
+
+    private fun validContext(input: JsonObject) = !input.has("context") || input.str("context") != null
+    private fun formatted(question: String, context: String?) = if (context.isNullOrEmpty()) question else "$question\n\n$context"
+    private fun count(value: Number) = java.text.NumberFormat.getIntegerInstance(java.util.Locale.US).format(value)
 
     fun answer(value: JsonElement): JsonObject {
         val text = value.asObjectOrNull().text("text")

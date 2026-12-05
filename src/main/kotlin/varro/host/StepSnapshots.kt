@@ -115,7 +115,35 @@ internal object StepSnapshots {
         return Result(changes, covered, gaps, omitted)
     }
 
-    private fun compare(store: Store, dataDirectory: Path, pairs: List<Comparison>, deadline: Long): List<JsonObject> {
+    private val detailSlots = java.util.concurrent.Semaphore(4, true)
+
+    /** Only the expanded card reads patches. Missing or remote snapshots still show their paths. */
+    fun details(original: JsonObject, dataDirectory: Path?): JsonObject {
+        val part = original.deepCopy()
+        val files = part.obj("state").obj("metadata").obj("stepFiles") ?: return part
+        val snapshot = files.remove("snapshot").asObjectOrNull() ?: return part
+        val checkout = snapshot.text("checkout") ?: return part
+        val project = snapshot.text("projectID") ?: return part
+        val first = Tree(snapshot.text("start") ?: return part, 0)
+        val last = Tree(snapshot.text("end") ?: return part, 0)
+        if (dataDirectory == null) return part
+        val pairs = listOf("matched", "others").flatMap { group -> files.arr(group)?.asList().orEmpty().mapNotNull {
+            val path = it.asObjectOrNull().text("path") ?: return@mapNotNull null
+            val relative = WorkspacePaths.relativeWithin(path, checkout) ?: return@mapNotNull null
+            if (relative == "." || ".." in relative.split('/')) null else Comparison(File(path), first, last, relative)
+        } }
+        detailSlots.acquire()
+        val changes = try {
+            compare(Store(project, checkout), dataDirectory, pairs, System.nanoTime() + 8_000_000_000L, patches = true)
+        } catch (_: Exception) {
+            return part
+        } finally { detailSlots.release() }
+        val byPath = changes.associateBy { it.str("path") }
+        for (group in listOf("matched", "others")) files.arr(group)?.asList()?.replaceAll { byPath[it.asObjectOrNull().str("path")] ?: it }
+        return part
+    }
+
+    private fun compare(store: Store, dataDirectory: Path, pairs: List<Comparison>, deadline: Long, patches: Boolean = false): List<JsonObject> {
         if (pairs.isEmpty()) return emptyList()
         require(store.project.matches(Regex("[A-Za-z0-9_-]+")))
         val checkout = FutureTask { Path.of(store.checkout).toRealPath().toString() }
@@ -124,6 +152,7 @@ internal object StepSnapshots {
         val hash = java.util.HexFormat.of().formatHex(MessageDigest.getInstance("SHA-1").digest(real.toByteArray()))
         val repo = dataDirectory.resolve("snapshot").resolve(store.project).resolve(hash)
         val result = mutableListOf<JsonObject>()
+        var patchBudget = 1024 * 1024
         for ((trees, entries) in pairs.groupBy { it.first.id to it.last.id }) {
             require(listOf(trees.first, trees.second).all { it.matches(Regex("[0-9a-f]{40,64}")) })
             val byPath = entries.associateBy { it.relative }
@@ -132,37 +161,55 @@ internal object StepSnapshots {
                 val chunk = mutableListOf<String>()
                 var size = 0
                 while (size < 12_000 && paths.hasNext()) paths.next().let { chunk.add(it); size += it.length + 3 }
-                val remaining = minOf(5_000_000_000L, deadline - System.nanoTime())
-                check(remaining > 0)
-                val builder = ProcessBuilder(listOf("git", "--git-dir=$repo", "--literal-pathspecs", "diff-tree", "-r", "-z", "--no-renames",
-                    "--no-ext-diff", "--no-textconv", "--raw", "--numstat", trees.first, trees.second, "--") + chunk)
-                builder.environment().keys.removeIf { it.startsWith("GIT_", true) }
-                builder.environment()["GIT_OPTIONAL_LOCKS"] = "0"
-                val process = builder.redirectError(ProcessBuilder.Redirect.DISCARD).start()
-                val output = FutureTask { process.inputStream.use { it.readNBytes(8 * 1024 * 1024 + 1) } }
-                Thread.ofVirtual().start(output)
-                try {
-                    val bytes = output.get(remaining, TimeUnit.NANOSECONDS)
-                    check(bytes.size <= 8 * 1024 * 1024 && process.waitFor(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) && process.exitValue() == 0)
-                    val requested = chunk.toSet()
-                    val tokens = bytes.toString(Charsets.UTF_8).split('\u0000').iterator()
-                    val changed = linkedMapOf<String, JsonObject>()
-                    while (tokens.hasNext()) {
-                        val token = tokens.next()
-                        if (token.startsWith(':')) {
-                            val path = tokens.next()
-                            if (path in requested) changed[path] = Json.obj("path" to byPath.getValue(path).file.path,
-                                "status" to when (token.last()) { 'A' -> "added"; 'D' -> "removed"; else -> "edited" })
-                        } else {
-                            val counts = token.split('\t', limit = 3)
-                            if (counts.size == 3) changed[counts[2]]?.let { file ->
-                                counts[0].toLongOrNull()?.let { file.addProperty("additions", it) }
-                                counts[1].toLongOrNull()?.let { file.addProperty("deletions", it) }
+                fun diff(vararg flags: String): String {
+                    val maxBytes = 8 * 1024 * 1024
+                    val remaining = minOf(5_000_000_000L, deadline - System.nanoTime())
+                    check(remaining > 0)
+                    val builder = ProcessBuilder(listOf("git", "--git-dir=$repo", "--literal-pathspecs", "diff-tree", "-r", "--no-renames",
+                        "--no-ext-diff", "--no-textconv", "--no-color") + flags + listOf(trees.first, trees.second, "--") + chunk)
+                    builder.environment().keys.removeIf { it.startsWith("GIT_", true) }
+                    builder.environment()["GIT_OPTIONAL_LOCKS"] = "0"
+                    val process = builder.redirectError(ProcessBuilder.Redirect.DISCARD).start()
+                    val output = FutureTask { process.inputStream.use { it.readNBytes(maxBytes + 1) } }
+                    Thread.ofVirtual().start(output)
+                    try {
+                        val bytes = output.get(remaining, TimeUnit.NANOSECONDS)
+                        check(bytes.size <= maxBytes && process.waitFor(deadline - System.nanoTime(), TimeUnit.NANOSECONDS) && process.exitValue() == 0)
+                        return bytes.toString(Charsets.UTF_8)
+                    } finally { process.destroyForcibly(); output.cancel(true) }
+                }
+                val requested = chunk.toSet()
+                val tokens = diff("-z", "--raw", "--numstat").split('\u0000').iterator()
+                val changed = linkedMapOf<String, JsonObject>()
+                while (tokens.hasNext()) {
+                    val token = tokens.next()
+                    if (token.startsWith(':')) {
+                        val path = tokens.next()
+                        if (path in requested) changed[path] = Json.obj("path" to byPath.getValue(path).file.path,
+                            "status" to when (token.last()) { 'A' -> "added"; 'D' -> "removed"; else -> "edited" })
+                    } else {
+                        val counts = token.split('\t', limit = 3)
+                        if (counts.size == 3) changed[counts[2]]?.let { file ->
+                            counts[0].toLongOrNull()?.let { file.addProperty("additions", it) }
+                            counts[1].toLongOrNull()?.let { file.addProperty("deletions", it) }
+                        }
+                    }
+                }
+                if (patches && changed.isNotEmpty() && patchBudget > 0) {
+                    val text = runCatching { diff("-p") }.getOrNull()
+                    if (text != null) {
+                        val offsets = Regex("(?m)^diff --git ").findAll(text).map { it.range.first }.toList() + text.length
+                        if (offsets.size == changed.size + 1) changed.values.forEachIndexed { index, file ->
+                            val patch = text.substring(offsets[index], offsets[index + 1])
+                            val bytes = patch.toByteArray().size
+                            if (bytes <= minOf(patchBudget, 256 * 1024) && "\n@@ " in patch) {
+                                file.addProperty("patch", patch)
+                                patchBudget -= bytes
                             }
                         }
                     }
-                    result.addAll(changed.values)
-                } finally { process.destroyForcibly(); output.cancel(true) }
+                }
+                result.addAll(changed.values)
             }
         }
         return result

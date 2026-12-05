@@ -6,7 +6,7 @@ import type { Part } from '../../types';
 
 const COLLECT_MS = 100;
 const ACTIVITY_ADMISSION_MS = 120;
-const MAX_VISIBLE_ACTIVITY = 1;
+const MAX_VISIBLE_ACTIVITY_PER_SEGMENT = 1;
 const SHORT_ACTIVITY_MS = 500;
 const LONG_TOOL_MS = 3_000;
 const TOOL_ROTATION_MS = 1_000;
@@ -31,6 +31,13 @@ export type PresentationItem = ItemIdentity &
         active: boolean;
         expanded: boolean;
         animateExit: boolean;
+        /** Finished before it became compactable, so it groups without a preview. */
+        settled?: boolean;
+        /**
+         * Activities with the same key share their segment's preview slot: they are admitted next
+         * to each other and leave it together, instead of replacing each other one at a time.
+         */
+        accumulateKey?: string;
         startedAt?: number;
         durationMs?: number;
       }
@@ -73,8 +80,19 @@ type ToolRotation = {
   until: number;
 };
 
+/** Activities between content boundaries. Each segment paints in its own place and owns one slot. */
+type ActivitySegment = {
+  key: string;
+  entries: Entry[];
+  slots: number;
+};
+
 export function getPresentationPartKey(part: Pick<Part, 'messageID' | 'id'>): string {
   return `${part.messageID}\u0000${part.id}`;
+}
+
+function isContentBoundary(item: PresentationItem): boolean {
+  return item.kind === 'instant' || (item.kind === 'text' && item.text.trim() !== '');
 }
 
 function activityPreviewDeadline(entry: Entry, now: number): number {
@@ -83,6 +101,54 @@ function activityPreviewDeadline(entry: Entry, now: number): number {
     (entry.burst?.visibleAt ?? now) + (entry.burst?.duration ?? PREVIEW_MS),
     (entry.visibleAt ?? now) + MIN_ACTIVITY_PREVIEW_MS
   );
+}
+
+function getAccumulateKey(entry: Entry): string | undefined {
+  return entry.item.kind === 'activity' ? entry.item.accumulateKey : undefined;
+}
+
+function occupiesSlot(entry: Entry): boolean {
+  return entry.phase === 'visible' || entry.phase === 'exiting';
+}
+
+/** Whether `entry` can take a preview slot in `segment` now. */
+function hasPreviewSlot(entry: Entry, segment: ActivitySegment): boolean {
+  if (segment.slots < MAX_VISIBLE_ACTIVITY_PER_SEGMENT) return true;
+  const key = getAccumulateKey(entry);
+  return (
+    key !== undefined &&
+    segment.entries.every((member) => !occupiesSlot(member) || getAccumulateKey(member) === key)
+  );
+}
+
+/** A queued activity that previews in a block with other members of its segment. */
+function joinsAccumulatedBlock(entry: Entry, segment: ActivitySegment): boolean {
+  const key = getAccumulateKey(entry);
+  return (
+    key !== undefined &&
+    segment.entries.some(
+      (member) => member !== entry && member.phase !== 'grouped' && getAccumulateKey(member) === key
+    )
+  );
+}
+
+/**
+ * Accumulated activities hold their shared slot until every member has been previewed and has
+ * finished, so the block collapses once rather than shrinking member by member.
+ */
+function slotPreviewDeadline(entry: Entry, segment: ActivitySegment | undefined, now: number) {
+  const deadline = activityPreviewDeadline(entry, now);
+  const key = getAccumulateKey(entry);
+  if (key === undefined || !segment) return deadline;
+  let blockDeadline = deadline;
+  for (const member of segment.entries) {
+    if (member === entry || member.phase === 'grouped' || getAccumulateKey(member) !== key)
+      continue;
+    if (member.item.kind === 'activity' && member.item.running) return Number.POSITIVE_INFINITY;
+    if (!occupiesSlot(member)) return Number.POSITIVE_INFINITY;
+    blockDeadline = Math.max(blockDeadline, activityPreviewDeadline(member, now));
+  }
+  return blockDeadline;
 }
 
 function sameSet(previous: ReadonlySet<string>, next: ReadonlySet<string>) {
@@ -145,7 +211,7 @@ export class StreamingPresentation {
   private disposed = false;
   private immediate = false;
   private keepRunningVisible = false;
-  private toolRotation: ToolRotation | null = null;
+  private toolRotations = new Map<string, ToolRotation>();
   private timer: ReturnType<typeof setTimeout> | undefined;
   private generation = 0;
   private lastTextReleaseAt = Number.NEGATIVE_INFINITY;
@@ -246,7 +312,7 @@ export class StreamingPresentation {
         this.scheduled = [];
         this.promotedActivities.clear();
         this.inspectedActivities.clear();
-        this.toolRotation = null;
+        this.toolRotations.clear();
         this.generation += 1;
       }
       this.scope = input.scope;
@@ -263,7 +329,8 @@ export class StreamingPresentation {
         let entry = this.entries.get(item.key);
         if (entry && entry.item.kind !== item.kind) entry = undefined;
         if (!entry) {
-          const paced = !initial && input.live && !input.immediate;
+          const settled = item.kind === 'activity' && !item.running && !!item.settled;
+          const paced = !initial && input.live && !input.immediate && !settled;
           const activity = item.kind === 'activity' && (paced || (item.running && item.active));
           const text = item.kind === 'text' && !paced ? item.text : '';
           const [displayed, setDisplayed, currentText] = createPresentationState(text);
@@ -396,7 +463,7 @@ export class StreamingPresentation {
     this.entries.clear();
     this.promotedActivities.clear();
     this.inspectedActivities.clear();
-    this.toolRotation = null;
+    this.toolRotations.clear();
     this.ordered = [];
     this.scheduled = [];
     this.membership[1]((value) => value + 1);
@@ -425,7 +492,7 @@ export class StreamingPresentation {
     this.entries.clear();
     this.promotedActivities.clear();
     this.inspectedActivities.clear();
-    this.toolRotation = null;
+    this.toolRotations.clear();
     this.ordered = [];
     this.scheduled = [];
   }
@@ -464,26 +531,45 @@ export class StreamingPresentation {
     return (
       item.kind === 'activity' &&
       !item.animateExit &&
+      item.accumulateKey === undefined &&
       item.active &&
       !item.expanded &&
       !this.inspectedActivities.has(item.key)
     );
   }
 
+  private getActivitySegments(): Map<Entry, ActivitySegment> {
+    const segments = new Map<Entry, ActivitySegment>();
+    let boundaryKey = '';
+    let segment: ActivitySegment | undefined;
+    for (const entry of this.scheduled) {
+      if (isContentBoundary(entry.item)) {
+        boundaryKey = entry.item.key;
+        segment = undefined;
+      } else if (entry.item.kind === 'activity') {
+        segment ??= { key: boundaryKey, entries: [], slots: 0 };
+        segment.entries.push(entry);
+        segments.set(entry, segment);
+      }
+    }
+    return segments;
+  }
+
   private advanceToolRotation(
+    segment: ActivitySegment,
     now: number,
     leavingTray: Set<string>,
     afterShow: Array<() => void>
   ): number {
     if (this.immediate) {
-      this.toolRotation = null;
+      this.toolRotations.delete(segment.key);
       return Number.POSITIVE_INFINITY;
     }
-    let rotation = this.toolRotation;
-    const current = rotation ? this.entries.get(rotation.currentKey) : undefined;
+    let rotation = this.toolRotations.get(segment.key);
+    const current = segment.entries.find((entry) => entry.item.key === rotation?.currentKey);
     if (current?.phase === 'visible' && this.inspectedActivities.has(current.item.key))
       return Number.POSITIVE_INFINITY;
-    const anchor = rotation ? this.entries.get(rotation.anchorKey) : undefined;
+    const anchor = segment.entries.find((entry) => entry.item.key === rotation?.anchorKey);
     if (
       rotation &&
       (!anchor ||
@@ -492,19 +578,19 @@ export class StreamingPresentation {
         anchor.item.kind !== 'activity' ||
         !anchor.item.running)
     ) {
-      this.toolRotation = null;
-      rotation = null;
+      this.toolRotations.delete(segment.key);
+      rotation = undefined;
     }
     if (rotation && current?.phase === 'visible' && now < rotation.until) return rotation.until;
 
-    const visible = this.scheduled.find(
+    const visible = segment.entries.find(
       (entry) => entry.phase === 'visible' && this.canRotateTool(entry)
     );
     const primary = rotation ? anchor : visible;
     if (!primary || primary.item.kind !== 'activity' || !primary.item.running)
       return Number.POSITIVE_INFINITY;
 
-    const candidates = this.scheduled.filter(
+    const candidates = segment.entries.filter(
       (entry) =>
         entry !== primary &&
         (entry.phase === 'delayed' || entry.phase === 'paused') &&
@@ -522,7 +608,7 @@ export class StreamingPresentation {
       }
     }
     if (!next) {
-      this.toolRotation = null;
+      this.toolRotations.delete(segment.key);
       return Number.POSITIVE_INFINITY;
     }
     const rotateAt = rotation
@@ -549,7 +635,7 @@ export class StreamingPresentation {
       lastQueuedKey: next === primary ? rotation!.lastQueuedKey : next.item.key,
       until: next.previewUntil,
     };
-    this.toolRotation = slice;
+    this.toolRotations.set(segment.key, slice);
     if (this.callbacks.afterShow) {
       const generation = this.generation;
       afterShow.push(() =>
@@ -557,7 +643,7 @@ export class StreamingPresentation {
           if (
             this.disposed ||
             this.generation !== generation ||
-            this.toolRotation !== slice ||
+            this.toolRotations.get(segment.key) !== slice ||
             this.entries.get(next.item.key) !== next ||
             next.phase !== 'visible'
           )
@@ -585,10 +671,10 @@ export class StreamingPresentation {
         const afterShow: Array<() => void> = [];
         const beginningExits = new Set<string>();
         const directlyGrouped = new Set<string>();
-        const lastContentIndex = this.scheduled.findLastIndex(
-          ({ item }) => item.kind === 'instant' || (item.kind === 'text' && item.text.trim() !== '')
+        const lastContentIndex = this.scheduled.findLastIndex(({ item }) =>
+          isContentBoundary(item)
         );
-        let activitySlots = 0;
+        const segments = this.getActivitySegments();
         // Settle the previous group before admitting content or another queued tool. Count exiting
         // cards too: their slot stays occupied until the animation actually removes them.
         for (const [index, entry] of this.scheduled.entries()) {
@@ -602,13 +688,15 @@ export class StreamingPresentation {
             entry.phase !== 'grouped' &&
             (item.expanded ||
               (!item.active && item.running) ||
-              (this.immediate && (!item.running || !this.keepRunningVisible)) ||
+              (this.immediate &&
+                (!this.keepRunningVisible ||
+                  (!item.running && !this.inspectedActivities.has(item.key)))) ||
               (entry.phase === 'paused' && !item.running) ||
               (!item.animateExit &&
                 entry.phase === 'visible' &&
                 !item.running &&
                 !this.inspectedActivities.has(item.key) &&
-                now >= activityPreviewDeadline(entry, now)) ||
+                now >= slotPreviewDeadline(entry, segments.get(entry), now)) ||
               (index < lastContentIndex &&
                 !item.running &&
                 !this.inspectedActivities.has(item.key)))
@@ -618,20 +706,24 @@ export class StreamingPresentation {
           }
           if (entry.phase === 'exiting' && now >= entry.exitDeadline) entry.phase = 'grouped';
         }
-        const hasLongerActivity = this.scheduled.some(
-          ({ item, phase }) =>
+        const segmentsWithLongerActivity = new Set<ActivitySegment>();
+        for (const [{ item, phase }, segment] of segments) {
+          if (
             phase !== 'grouped' &&
             item.kind === 'activity' &&
             (item.running ||
               (item.durationMs !== undefined && item.durationMs >= SHORT_ACTIVITY_MS))
-        );
-        for (const entry of this.scheduled) {
+          )
+            segmentsWithLongerActivity.add(segment);
+        }
+        for (const [entry, segment] of segments) {
           const { item } = entry;
           if (item.kind !== 'activity') continue;
           if (
-            hasLongerActivity &&
+            segmentsWithLongerActivity.has(segment) &&
             entry.phase === 'delayed' &&
             !item.running &&
+            !joinsAccumulatedBlock(entry, segment) &&
             item.durationMs !== undefined &&
             item.durationMs < SHORT_ACTIVITY_MS &&
             !this.inspectedActivities.has(item.key)
@@ -640,14 +732,23 @@ export class StreamingPresentation {
             entry.phase = 'grouped';
           }
         }
-        const rotationAt = this.advanceToolRotation(now, directlyGrouped, afterShow);
-        for (const entry of this.scheduled) {
-          if (entry.phase === 'visible' || entry.phase === 'exiting') activitySlots += 1;
+        let nextAt = Number.POSITIVE_INFINITY;
+        const liveSegments = [...new Set(segments.values())];
+        for (const key of this.toolRotations.keys()) {
+          if (!liveSegments.some((segment) => segment.key === key)) this.toolRotations.delete(key);
+        }
+        for (const segment of liveSegments) {
+          nextAt = Math.min(
+            nextAt,
+            this.advanceToolRotation(segment, now, directlyGrouped, afterShow)
+          );
+        }
+        for (const [entry, segment] of segments) {
+          if (entry.phase === 'visible' || entry.phase === 'exiting') segment.slots += 1;
         }
         let blocked = false;
         let blockingBurst: Burst | null = null;
         let pending = false;
-        let nextAt = rotationAt;
         for (const [index, entry] of this.scheduled.entries()) {
           const { item } = entry;
           const expired = now >= entry.arrivedAt + MAX_WAIT_MS;
@@ -657,7 +758,8 @@ export class StreamingPresentation {
           if (wait) nextAt = Math.min(nextAt, entry.arrivedAt + MAX_WAIT_MS);
           if (!wait) entry.admitted = true;
 
-          if (item.kind === 'activity') {
+          const segment = segments.get(entry);
+          if (item.kind === 'activity' && segment) {
             const inspected = this.inspectedActivities.has(item.key);
             if (
               this.immediate &&
@@ -665,10 +767,10 @@ export class StreamingPresentation {
               item.running &&
               item.active &&
               entry.phase === 'delayed' &&
-              activitySlots < MAX_VISIBLE_ACTIVITY
+              hasPreviewSlot(entry, segment)
             ) {
               entry.phase = 'visible';
-              activitySlots += 1;
+              segment.slots += 1;
               entry.visibleAt = now;
               if (entry.burst) entry.burst.visibleAt ??= now;
             }
@@ -682,23 +784,18 @@ export class StreamingPresentation {
                     )
                   : 0
               );
-              if (
-                !wait &&
-                activitySlots < MAX_VISIBLE_ACTIVITY &&
-                entry.burst &&
-                now >= admissionAt
-              ) {
+              if (!wait && hasPreviewSlot(entry, segment) && entry.burst && now >= admissionAt) {
                 const burst = entry.burst;
                 const firstInBurst = burst.visibleAt === null;
                 entry.phase = 'visible';
-                activitySlots += 1;
+                segment.slots += 1;
                 entry.previewUntil = null;
                 entry.visibleAt = now;
                 burst.visibleAt ??= now;
                 // Hydrated tools can already exceed the threshold before their first admission.
                 nextAt = Math.min(
                   nextAt,
-                  this.advanceToolRotation(now, directlyGrouped, afterShow)
+                  this.advanceToolRotation(segment, now, directlyGrouped, afterShow)
                 );
                 if (entry.queuedActivity) {
                   burst.nextAdmissionAt = now + ACTIVITY_ADMISSION_MS;
@@ -726,12 +823,12 @@ export class StreamingPresentation {
                 }
               } else {
                 hidden.add(item.key);
-                if (!wait && activitySlots < MAX_VISIBLE_ACTIVITY)
+                if (!wait && hasPreviewSlot(entry, segment))
                   nextAt = Math.min(nextAt, Math.max(now + 1, admissionAt));
               }
             }
             if (entry.phase === 'visible') {
-              const visibleUntil = activityPreviewDeadline(entry, now);
+              const visibleUntil = slotPreviewDeadline(entry, segment, now);
               if (item.running) visible.add(item.key);
               else if (inspected || now < visibleUntil) retained.add(item.key);
               else {
@@ -761,7 +858,7 @@ export class StreamingPresentation {
               !inspected &&
               (entry.phase === 'delayed' ||
                 entry.phase === 'exiting' ||
-                (entry.phase === 'visible' && now < activityPreviewDeadline(entry, now)));
+                (entry.phase === 'visible' && now < slotPreviewDeadline(entry, segment, now)));
             const blocksContent = needsMoment && index > lastContentIndex;
             if (blocksContent && !blocked) blockingBurst = entry.burst;
             blocked ||= blocksContent;

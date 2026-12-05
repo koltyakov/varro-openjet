@@ -183,7 +183,8 @@ internal object OpenCodeV2Projection {
                 } else {
                     val toolID = content.str("id")
                     val source = content.obj("state") ?: Json.obj()
-                    val state = source.deepCopy()
+                    val state = if (source.str("status") == "running") Json.obj("status" to "running", "input" to source.get("input"))
+                        else source.deepCopy()
                     // Native content is represented by output and attachments below. Keeping the
                     // alias would send full image bodies even after the host defers attachments.
                     state.remove("content")

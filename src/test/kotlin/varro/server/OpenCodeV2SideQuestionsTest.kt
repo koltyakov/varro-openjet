@@ -79,6 +79,16 @@ class OpenCodeV2SideQuestionsTest {
         }
     }
 
+    @Test fun `captured context is separate from the question but counts with earlier answers and separators`() {
+        val history = listOf(Json.obj("question" to "Q", "context" to "old", "answer" to "A"))
+        val context = "x".repeat(128_000 - 10)
+        fun prompt(value: Any?) = OpenCodeV2SideQuestions.prompt(Json.obj("question" to "Q", "context" to value, "history" to history))
+        assertTrue(prompt(context).endsWith("Q\n\n$context"))
+        assertTrue(prompt(context).contains(Json.stringify(history)))
+        assertThrows(IllegalArgumentException::class.java) { prompt(context + "x") }
+        assertThrows(IllegalArgumentException::class.java) { prompt(123) }
+    }
+
     @Test fun `empty oversized and unsupported answers never retry or create a helper`() {
         for (text in listOf(null, "", "  ", "x".repeat(64_001), "unsupported")) {
             var posts = 0

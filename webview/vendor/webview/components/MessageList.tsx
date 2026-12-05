@@ -39,7 +39,9 @@ import {
   onBeforeMessageListScrollToBottom,
   onBeforeShowThinkingPreferenceChange,
   onBeforeShowFileDiffsPreferenceChange,
+  onBeforeGroupActiveEditsPreferenceChange,
   expandThinking,
+  groupActiveEdits,
   showModelPicker,
   showThinking,
   showFileDiffs,
@@ -51,6 +53,7 @@ import {
   isAssistantActivityPart,
   isAssistantActivityPartRunning,
   isAssistantEditActivityPart,
+  isUnmatchedStepFilesPart,
   preserveAssistantActivityGroupKeys,
   shouldCompactAssistantActivityPart,
   type AssistantActivityGroupInfo,
@@ -359,6 +362,23 @@ const EDIT_REVEAL_BOTTOM_MARGIN_PX = 12;
 
 function waitForAnimationFrame() {
   return new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+}
+
+/** The message before trailing metadata-only user records, or null when none trail it. */
+function getMessageBeforeProvisionalUsers(messages: readonly MessageEntry[]): string | null {
+  let index = messages.length - 1;
+  while (index >= 0) {
+    const { info, parts } = messages[index]!;
+    if (
+      info.role !== 'user' ||
+      isSessionResumeMessage(parts) ||
+      hasUserMessageContent(parseUserMessageContent(parts))
+    ) {
+      break;
+    }
+    index -= 1;
+  }
+  return index >= 0 && index < messages.length - 1 ? messages[index]!.info.id : null;
 }
 
 export function getNewlyAppendedMessageIds(
@@ -1344,6 +1364,16 @@ export function MessageList() {
     hiddenParts: segment.restrictParts(() => presentation.hiddenParts()),
     streaming: segment.restrictStreaming(streamingLayoutProjection),
   }));
+  // Only while it is still the last visible part of the latest, unfinished reply.
+  const interruptedStreamingTextPart = createMemo(() => {
+    const partId = state.interruptedStreamingPartId;
+    if (!partId) return null;
+    const { info, parts } = messages().at(-1) ?? {};
+    if (!info || info.role !== 'assistant' || info.time.completed !== undefined || info.error)
+      return null;
+    const lastVisible = parts?.findLast((candidate) => shouldShowAssistantPartInline(candidate));
+    return lastVisible?.id === partId ? lastVisible : null;
+  });
   const visibleBlockingStreamingPart = createMemo(() => {
     const part = streamingPart();
     // Arriving text groups the preceding tool preview before its first paced chunk paints.
@@ -1351,7 +1381,9 @@ export function MessageList() {
     const streamingText =
       (part && (presentation.textForPart(part) || presentation.targetTextForPart(part))) ??
       state.streamingText;
-    return hasVisibleBlockingStreamingPart(streamingPart(), streamingText);
+    if (hasVisibleBlockingStreamingPart(streamingPart(), streamingText)) return true;
+    // A history merge ends the live stream, but the reply's text is still arriving.
+    return hasVisibleBlockingStreamingPart(interruptedStreamingTextPart(), '');
   });
   // History scans are tracked so they stay current whenever the untracked tail scan runs.
   const historyVisibleRunningToolPart = mapHistorySegments((segment) =>
@@ -1366,7 +1398,8 @@ export function MessageList() {
   // Thinking hands off only to an edit the transcript renders, so scan the same collapsed parts.
   const scanVisibleRunningInlineFileEdit = (
     entries: readonly MessageEntry[],
-    initialSignature: string | null
+    initialSignature: string | null,
+    keepEditInline: boolean
   ) => {
     const collapsed = collapseLeadingFileEventsInOrder(entries, initialSignature);
     return {
@@ -1379,8 +1412,9 @@ export function MessageList() {
             !isPendingEditAwaitingMerge(parts, index) &&
             isAssistantEditActivityPart(part) &&
             !shouldCompactAssistantActivityPart(part, {
-              keepEditInline: true,
+              keepEditInline,
               keepReasoningInline: false,
+              groupActiveEdits: !keepEditInline,
             })
         )
       ),
@@ -1391,17 +1425,26 @@ export function MessageList() {
     ReturnType<typeof scanVisibleRunningInlineFileEdit>
   >((segment, previous) =>
     createMemo(() =>
-      scanVisibleRunningInlineFileEdit(segment.entries(), previous?.().trailingSignature ?? null)
+      scanVisibleRunningInlineFileEdit(
+        segment.entries(),
+        previous?.().trailingSignature ?? null,
+        !groupActiveEdits()
+      )
     )
   );
   const visibleRunningInlineFileEdit = createMemo(() => {
     messageStructureVersion();
     const history = historyVisibleRunningInlineFileEdit.map((scan) => scan());
     const tail = liveTailMessages();
+    const keepEditInline = !groupActiveEdits();
     return untrack(
       () =>
         history.some((scan) => scan.running) ||
-        scanVisibleRunningInlineFileEdit(tail, history.at(-1)?.trailingSignature ?? null).running
+        scanVisibleRunningInlineFileEdit(
+          tail,
+          history.at(-1)?.trailingSignature ?? null,
+          keepEditInline
+        ).running
     );
   });
   const committedTextBlockKey = createMemo(() => {
@@ -3115,10 +3158,12 @@ export function MessageList() {
       const message = entries[index];
       if (!message || message.info.role !== 'assistant' || message.info.error) return false;
       // Match the rendered projection: a leading call may collapse into the previous message.
+      // Grouped edits never merge, so their calls are always shown.
+      const merge = !groupActiveEdits();
       const previous = entries[index - 1];
       const parts = collapseLeadingDuplicateFileEvents(
         message.parts,
-        previous && isAssistantMessage(previous.info)
+        merge && previous && isAssistantMessage(previous.info)
           ? getTrailingFileEventSignature(previous.parts)
           : null
       );
@@ -3127,7 +3172,7 @@ export function MessageList() {
           part.type === 'tool' &&
           (part.state.status === 'pending' || part.state.status === 'running') &&
           shouldShowAssistantPartInline(part) &&
-          !isPendingEditAwaitingMerge(parts, partIndex)
+          !(merge && isPendingEditAwaitingMerge(parts, partIndex))
       );
     });
   });
@@ -5761,6 +5806,10 @@ export function MessageList() {
     if (loadingHeight <= 0.5) return;
     setTransferredLoadingRowSessionId(sessionId);
     setAppendBottomReserve((current) => current + loadingHeight);
+    // Callers scroll next, and reserve reconciliation reads the committed reserve and layout.
+    // Publish the collapse and its replacement space together, or reconciliation drops the
+    // transferred height and the collapsed slot clamps the viewport backward.
+    flush();
   }
 
   function startActivityExitSummarySettle(anchor: ActivityExitSummaryAnchor) {
@@ -5897,6 +5946,48 @@ export function MessageList() {
     if (activityExitSummarySettleRafId) cancelAnimationFrame(activityExitSummarySettleRafId);
     activityExitSummarySettleRafId = 0;
     activityExitSummarySettleFrames = 0;
+  }
+
+  /** Height that leaves the flow when these assistant flow items unmount, including spacing. */
+  function measureFlowItemCollapse(disappearingElements: ReadonlySet<HTMLElement>) {
+    const elementsByFlow = new Map<HTMLElement, Set<HTMLElement>>();
+    for (const element of disappearingElements) {
+      const flow = element.parentElement;
+      if (!flow) continue;
+      const elements = elementsByFlow.get(flow);
+      if (elements) elements.add(element);
+      else elementsByFlow.set(flow, new Set([element]));
+    }
+    let collapseHeight = 0;
+    for (const [flow, elements] of elementsByFlow) {
+      const visibleChildren = [...flow.children].filter(
+        (element): element is HTMLElement =>
+          element instanceof HTMLElement && element.getClientRects().length > 0
+      );
+      const disappearingChildren = visibleChildren.filter((element) => elements.has(element));
+      collapseHeight += disappearingChildren.reduce(
+        (total, element) => total + element.getBoundingClientRect().height,
+        0
+      );
+      const survivingChildren = visibleChildren.filter((element) => !elements.has(element));
+      const gap = Number.parseFloat(getComputedStyle(flow).rowGap) || 0;
+      collapseHeight +=
+        getAssistantFlowSpacingForElements(visibleChildren, gap) -
+        getAssistantFlowSpacingForElements(survivingChildren, gap);
+      if (
+        survivingChildren.length === 0 &&
+        disappearingChildren.length === visibleChildren.length
+      ) {
+        const row = flow.closest<HTMLElement>('.interactive-item-container');
+        if (row) {
+          collapseHeight += Math.max(
+            0,
+            row.getBoundingClientRect().height - flow.getBoundingClientRect().height
+          );
+        }
+      }
+    }
+    return collapseHeight;
   }
 
   function reserveBottomCollapseSpace(
@@ -6356,7 +6447,7 @@ export function MessageList() {
     ) {
       reattachedBottom = null;
     }
-    const smooth =
+    const followsGrowth =
       !reattachedBottom &&
       !options?.immediate &&
       !document.hidden &&
@@ -6369,7 +6460,6 @@ export function MessageList() {
       ) &&
       currentBottom > lastAutoScrolledBottomScrollTop + 1 &&
       !userScrollRecentlyActive() &&
-      !reducedMotion() &&
       autoScroll() &&
       !editingMessage() &&
       !diffFocusPauseActive &&
@@ -6377,13 +6467,31 @@ export function MessageList() {
       initialPositioningSessionId() !== state.activeSessionId &&
       !pendingInitialScrollSessionId &&
       !pendingInitialHistoryFillSessionId;
-    if (smooth && options?.elapsedMs === undefined) {
+    // Reduced motion skips the easing, not the frame boundary. Scrolling here would measure a
+    // reserve spacer that this update has not committed yet, then clamp back or overshoot.
+    const smooth = followsGrowth && !reducedMotion();
+    if (followsGrowth && options?.elapsedMs === undefined) {
       const sessionId = state.activeSessionId;
       if (sessionId) startFollowLoop(sessionId);
       return;
     }
 
-    if (!releasedOnReveal && options?.reconcileReserve !== false) reconcileAppendBottomReserve();
+    if (!releasedOnReveal && options?.reconcileReserve !== false) {
+      reconcileAppendBottomReserve();
+      // The whole jump lands in this frame, so the spacer must match the reconciled reserve first.
+      if (followsGrowth && !smooth) flush();
+    }
+    // Reveal alone should not move painted text to close the follower's last pixel.
+    if (
+      options?.visibilityRestore &&
+      !releasedOnReveal &&
+      bottomBeforeHide &&
+      bottomBeforeHide.sessionId === state.activeSessionId &&
+      containerRef?.scrollHeight === bottomBeforeHide.scrollHeight &&
+      containerRef.clientHeight === bottomBeforeHide.clientHeight &&
+      distanceFromBottom() <= 1
+    )
+      return;
     const now = performance.now();
     const previousScrollTop = containerRef?.scrollTop ?? 0;
     suppressSyncScrollTop = true;
@@ -8531,46 +8639,11 @@ export function MessageList() {
       if (prompt?.getClientRects().length) disappearingElements.add(prompt);
     }
 
-    const elementsByFlow = new Map<HTMLElement, Set<HTMLElement>>();
-    for (const element of disappearingElements) {
-      const flow = element.parentElement;
-      if (!flow) continue;
-      const elements = elementsByFlow.get(flow);
-      if (elements) elements.add(element);
-      else elementsByFlow.set(flow, new Set([element]));
-    }
-    let collapseHeight = 0;
-    for (const [flow, elements] of elementsByFlow) {
-      const visibleChildren = [...flow.children].filter(
-        (element): element is HTMLElement =>
-          element instanceof HTMLElement && element.getClientRects().length > 0
-      );
-      const disappearingChildren = visibleChildren.filter((element) => elements.has(element));
-      collapseHeight += disappearingChildren.reduce(
-        (total, element) => total + element.getBoundingClientRect().height,
-        0
-      );
-      const survivingChildren = visibleChildren.filter((element) => !elements.has(element));
-      const gap = Number.parseFloat(getComputedStyle(flow).rowGap) || 0;
-      collapseHeight +=
-        getAssistantFlowSpacingForElements(visibleChildren, gap) -
-        getAssistantFlowSpacingForElements(survivingChildren, gap);
-      if (
-        survivingChildren.length === 0 &&
-        disappearingChildren.length === visibleChildren.length
-      ) {
-        const row = flow.closest<HTMLElement>('.interactive-item-container');
-        if (row) {
-          collapseHeight += Math.max(
-            0,
-            row.getBoundingClientRect().height - flow.getBoundingClientRect().height
-          );
-        }
-      }
-    }
-    reserveBottomCollapseSpace(collapseHeight, permissionRemovalBottomTarget.scrollTop, {
-      captureSummary: false,
-    });
+    reserveBottomCollapseSpace(
+      measureFlowItemCollapse(disappearingElements),
+      permissionRemovalBottomTarget.scrollTop,
+      { captureSummary: false }
+    );
 
     (() => {
       for (const part of removedParts) {
@@ -8578,8 +8651,9 @@ export function MessageList() {
           !isAssistantActivityPartRunning(part) ||
           !activeToolActivityMessageIds().has(part.messageID) ||
           !shouldCompactAssistantActivityPart(part, {
-            keepEditInline: keepInlineActivityMessageIds().has(part.messageID),
+            keepEditInline: inlineEditMessageIds().has(part.messageID),
             keepReasoningInline: inlineThinkingMessageIds().has(part.messageID),
+            groupActiveEdits: groupActiveEdits(),
           }) ||
           getQuestionRequestForTool(part)
         ) {
@@ -9851,8 +9925,10 @@ export function MessageList() {
     messageInfoVersion();
     const providerMap = new Map(state.providers.map((p) => [p.id, p]));
     const tail = tailMessages();
+    // Tracked: a new user record moves the boundary, and an untracked read in that flush
+    // returns history from before the move and never reruns when it settles.
+    const history = historyModelChanges();
     return untrack(() => {
-      const history = historyModelChanges();
       return mergeSegmentMaps(
         history.result,
         getModelChangeSegment(tail, providerMap, history.previous).result
@@ -9898,11 +9974,16 @@ export function MessageList() {
     ),
     trailingSignature: historyTrailingFileEventSignatureSegments.at(-1)!().trailingSignature,
   }));
+  const noTrailingFileEventSignatures = new Map<string, string | null>();
   const previousTrailingFileEventSignatureMap = createMemo(() => {
+    // Grouped edits behave like other tools: a leading same-file edit keeps its own activity row
+    // instead of collapsing into the previous step's edit.
+    if (groupActiveEdits()) return noTrailingFileEventSignatures;
     messageStructureVersion();
     const tail = tailMessages();
+    // Tracked for the same reason as modelChangeMap: a new user record moves the boundary.
+    const history = historyTrailingFileEventSignatures();
     return untrack(() => {
-      const history = historyTrailingFileEventSignatures();
       return mergeSegmentMaps(
         history.result,
         getTrailingFileEventSignatureSegment(tail, history.trailingSignature).result
@@ -9914,7 +9995,12 @@ export function MessageList() {
   const historyFileEditTotals = chainHistorySegments<ReturnType<typeof collectFileEditTotals>>(
     (segment, previous) =>
       createMemo((prior?: ReturnType<typeof collectFileEditTotals>) =>
-        collectFileEditTotals(segment.entries(), previous?.().chain ?? null, prior?.totals)
+        collectFileEditTotals(
+          segment.entries(),
+          previous?.().chain ?? null,
+          prior?.totals,
+          !groupActiveEdits()
+        )
       )
   );
   const fileEditTotals = createMemo(
@@ -9922,13 +10008,14 @@ export function MessageList() {
       messageStructureVersion();
       const history = historyFileEditTotals.map((segment) => segment());
       const tail = tailMessages();
+      const merge = !groupActiveEdits();
       return untrack(() =>
         mergeSegmentMaps(
           history.reduce<ReadonlyMap<string, FileEditTotals>>(
             (merged, segment) => mergeSegmentMaps(merged, segment.totals),
             new Map()
           ),
-          collectFileEditTotals(tail, history.at(-1)?.chain ?? null, previous).totals
+          collectFileEditTotals(tail, history.at(-1)?.chain ?? null, previous, merge).totals
         )
       );
     },
@@ -9984,9 +10071,91 @@ export function MessageList() {
       : retained;
   });
   const keepInlineActivityMessageIds = createMemo(() => inlineActivityRetention().messageIds);
+  const noInlineActivityMessageIds: ReadonlySet<string> = new Set();
+  // `chat.groupActiveEdits` sends finished edits straight to Explored instead of retaining them.
+  const inlineEditMessageIds = createMemo(() =>
+    groupActiveEdits() ? noInlineActivityMessageIds : keepInlineActivityMessageIds()
+  );
+  // Toggling `chat.groupActiveEdits` moves every retained edit between its own row and Explored.
+  // Capture geometry at the mutation boundary, as preview toggles do, so the reader stays put.
+  let groupActiveEditsLayoutAnchor: VisibleScrollAnchor | null = null;
+  onCleanup(
+    onBeforeGroupActiveEditsPreferenceChange((grouped) => {
+      groupActiveEditsLayoutAnchor = null;
+      if (!containerRef?.isConnected) return;
+      if (!autoScroll()) {
+        groupActiveEditsLayoutAnchor =
+          captureExactPaintedVisibleScrollAnchor(0, false, true) ??
+          captureDetachedVisibleScrollAnchor(containerRef.scrollTop);
+        return;
+      }
+      if (!grouped) return;
+      const viewportTop = containerRef.getBoundingClientRect().top;
+      const retained = keepInlineActivityMessageIds();
+      const disappearing = new Set<HTMLElement>();
+      for (const message of messages()) {
+        if (!retained.has(message.info.id)) continue;
+        const edits = message.parts.filter(
+          (part): part is AssistantActivityPart =>
+            isAssistantActivityPart(part) &&
+            isAssistantEditActivityPart(part) &&
+            shouldShowAssistantPartInline(part)
+        );
+        if (edits.length === 0) continue;
+        // Prompts keep their edit inline. Reserve nothing rather than a stack that survives.
+        if (
+          edits.some(
+            (part) =>
+              part.type === 'tool' &&
+              (getQuestionRequestForTool(part) || getPermissionMatchForTool(part))
+          )
+        )
+          continue;
+        const editKeys = new Set(edits.map((part) => `part:${part.id}`));
+        const row = containerRef.querySelector<HTMLElement>(
+          `[data-msg-id="${CSS.escape(message.info.id)}"]`
+        );
+        for (const element of row?.querySelectorAll<HTMLElement>('[data-assistant-render-key]') ??
+          []) {
+          const key = element.dataset.assistantRenderKey ?? '';
+          if (!key.startsWith('file-edit-stack:') && !editKeys.has(key)) continue;
+          // Removal above the viewport cannot clamp a bottom-pinned transcript backward.
+          if (element.getBoundingClientRect().bottom <= viewportTop) continue;
+          if (element.getClientRects().length) disappearing.add(element);
+        }
+        // A running edit was already painted, so it takes the tray now instead of after collection.
+        if (!activeToolActivityMessageIds().has(message.info.id)) continue;
+        for (const part of edits) {
+          if (!isAssistantActivityPartRunning(part)) continue;
+          claimAssistantItemReveal(part.messageID, `active-activity:${part.id}`);
+          presentation.showActivity(getAssistantActivityPartKey(part));
+        }
+      }
+      reserveBottomCollapseSpace(measureFlowItemCollapse(disappearing), containerRef.scrollTop, {
+        captureSummary: false,
+      });
+    })
+  );
+  // Offscreen retained rows change height too. Mounted rows report their own resize, so
+  // invalidate only placeholders, once per toggle.
+  createEffect(groupActiveEdits, (grouped, previous) => {
+    if (previous === undefined || previous === grouped) return;
+    const anchor = groupActiveEditsLayoutAnchor;
+    groupActiveEditsLayoutAnchor = null;
+    const offscreenMessageIds = [...untrack(keepInlineActivityMessageIds)].filter((messageId) => {
+      const row = mountedMessageRows.get(messageId);
+      return !row?.isConnected || row.classList.contains('interactive-item-virtual-placeholder');
+    });
+    if (offscreenMessageIds.length === 0) return;
+    scheduleChangedLayoutRowMeasurements(
+      new Map(offscreenMessageIds.map((messageId) => [messageId, String(previous)])),
+      new Map(offscreenMessageIds.map((messageId) => [messageId, String(grouped)])),
+      anchor
+    );
+  });
   // Thoughts follow the same rule as file edits: whatever ran while this chat was open stays in place
   // through later prompts, and folds into Explored when the chat is reopened.
-  const noThinkingMessageIds: ReadonlySet<string> = new Set();
+  const noThinkingMessageIds = noInlineActivityMessageIds;
   const inlineThinkingMessageIds = createMemo(() =>
     expandThinking() ? keepInlineActivityMessageIds() : noThinkingMessageIds
   );
@@ -10256,18 +10425,19 @@ export function MessageList() {
       shouldCompactAssistantActivityPart(part, {
         keepEditInline: keepEditInlineMessageIds().has(part.messageID),
         keepReasoningInline: keepReasoningInlineMessageIds().has(part.messageID),
+        groupActiveEdits: groupActiveEdits(),
       }) &&
       (part.type !== 'tool' ||
         (!getQuestionRequestForTool(part) && !getPermissionMatchForTool(part)));
   const canCompactActivityPart = createCanCompactActivityPart(
-    keepInlineActivityMessageIds,
+    inlineEditMessageIds,
     inlineThinkingMessageIds
   );
   const historySegmentActivity = mapHistorySegments((segment, index) => ({
     ...historySegmentPresentation[index]!,
     activeMessageIds: segment.restrictMessages(activeActivityMessageIds),
     canCompact: createCanCompactActivityPart(
-      segment.restrictMessages(keepInlineActivityMessageIds),
+      segment.restrictMessages(inlineEditMessageIds),
       segment.restrictMessages(inlineThinkingMessageIds)
     ),
   }));
@@ -10435,6 +10605,9 @@ export function MessageList() {
   const motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   const [reducedMotion, setReducedMotion] = createSignal(motionQuery?.matches ?? false);
   let lastVisibilityHidden = document.hidden;
+  let bottomBeforeHide:
+    | { sessionId: string | null; scrollHeight: number; clientHeight: number }
+    | undefined;
   const onVisibilityChange = () => {
     // Native events can arrive back-to-back before the presentation signal commits.
     const wasHidden = lastVisibilityHidden;
@@ -10446,6 +10619,13 @@ export function MessageList() {
       !diffFocusPauseActive &&
       !pointerScrollOwnershipActive &&
       !stickyNavigationOwnsScroll();
+    if (hidden && !wasHidden && canResumeFollow && containerRef) {
+      bottomBeforeHide = {
+        sessionId: state.activeSessionId,
+        scrollHeight: containerRef.scrollHeight,
+        clientHeight: containerRef.clientHeight,
+      };
+    }
     if (canResumeFollow && (hidden || wasHidden)) {
       // Set this before flushing presentation so its layout corrections cannot ease.
       bottomFollowResumePending = true;
@@ -10458,6 +10638,7 @@ export function MessageList() {
       performScroll({ immediate: true, visibilityRestore: true });
       startFollowLoop(sessionId);
     }
+    if (!hidden) bottomBeforeHide = undefined;
   };
   const onMotionChange = () => setReducedMotion(motionQuery?.matches ?? false);
   document.addEventListener('visibilitychange', onVisibilityChange);
@@ -10465,6 +10646,26 @@ export function MessageList() {
   onCleanup(() => {
     document.removeEventListener('visibilitychange', onVisibilityChange);
     motionQuery?.removeEventListener?.('change', onMotionChange);
+  });
+  // Edits that already finished inline when `chat.groupActiveEdits` turns on were seen in full, so
+  // they join Explored at once. Edits that finish later still preview like any other activity.
+  const noSettledEditPartKeys: ReadonlySet<string> = new Set();
+  const settledEditPartKeys = createMemo<ReadonlySet<string>>(() => {
+    if (!groupActiveEdits()) return noSettledEditPartKeys;
+    return untrack(() => {
+      const keys = new Set<string>();
+      for (const message of presentationMessages()) {
+        for (const part of message.parts) {
+          if (
+            isAssistantActivityPart(part) &&
+            isAssistantEditActivityPart(part) &&
+            !isAssistantActivityPartRunning(part)
+          )
+            keys.add(getPresentationPartKey(part));
+        }
+      }
+      return keys;
+    });
   });
   const presentationSource = createMemo(() => {
     if (state.messagesLoading) {
@@ -10475,6 +10676,8 @@ export function MessageList() {
     const entries = presentationMessages();
     const items: PresentationItem[] = [];
     const expandedActivityKeys = expandedPresentationActivityKeys();
+    const settledEditKeys = settledEditPartKeys();
+    const accumulateEdits = groupActiveEdits();
     for (const message of entries) {
       for (const part of message.parts) {
         const key = getPresentationPartKey(part);
@@ -10482,6 +10685,9 @@ export function MessageList() {
           const text =
             part.id === state.streamingPartId ? state.streamingText || part.text : part.text;
           items.push({ key, partId: part.id, kind: 'text', text });
+        } else if (isUnmatchedStepFilesPart(part)) {
+          // Unexplained step changes group quietly; they never take a preview slot.
+          continue;
         } else if (isAssistantActivityPart(part) && canCompactActivityPart(part)) {
           items.push({
             key,
@@ -10489,6 +10695,12 @@ export function MessageList() {
             kind: 'activity',
             running: isAssistantActivityPartRunning(part),
             animateExit: part.type === 'reasoning',
+            settled: settledEditKeys.has(key),
+            // Parallel edits in one step share a tray block instead of replacing each other.
+            accumulateKey:
+              accumulateEdits && isAssistantEditActivityPart(part)
+                ? `edits:${part.messageID}`
+                : undefined,
             startedAt:
               part.type === 'tool' && part.state.status === 'running'
                 ? part.state.time.start
@@ -10516,7 +10728,10 @@ export function MessageList() {
       turn: turn.userMessageId,
       items,
       live: turn.hasWorked || !!state.streamingPartId,
-      keepRunningVisible: hasActivePermission() || hasActiveQuestion(),
+      // Grouping is final, so a tool grouped while hidden would stay missing after the view returns.
+      // Reduced motion drops pacing and rotation, not the running tool itself.
+      keepRunningVisible:
+        presentationHidden() || reducedMotion() || hasActivePermission() || hasActiveQuestion(),
       immediate:
         presentationHidden() ||
         reducedMotion() ||
@@ -10878,12 +11093,68 @@ export function MessageList() {
   const assistantDialogSummaryMap = createMemo(() =>
     mergeSegmentMaps(historyDialogSummaries(), tailAssistantDialogSummaryMap())
   );
+  const getRenderEmptySegment = (
+    activityMessages: readonly MessageEntry[],
+    groups: ReadonlyMap<string, readonly AssistantActivityGroupInfo[]>,
+    segment: ActivitySegmentState
+  ) =>
+    getRenderEmptyMessageIds(
+      activityMessages,
+      groups,
+      (key) => getMessageBlockExpanded(key) ?? false,
+      {
+        delayed: segment.hiddenParts(),
+        visibleActive: segment.visibleActive(),
+        retained: segment.retained(),
+        exiting: segment.exiting(),
+      },
+      segment.streaming()
+    );
+  const historyRenderEmptyMessageIdSegments = mapHistorySegments((_segment, index) =>
+    createMemo(() => {
+      trackMessageBlockExpansionState();
+      return getRenderEmptySegment(
+        historyCompactActivityMessages[index]!(),
+        historyAssistantActivityGroupSegments[index]!(),
+        historySegmentActivity[index]!
+      );
+    })
+  );
+  const historyRenderEmptyMessageIds = () =>
+    historyRenderEmptyMessageIdSegments.flatMap((ids) => [...ids()]);
+  // Rows whose message content paints nothing, before row-local chrome is considered.
+  const contentEmptyMessageIds = createMemo(
+    () => {
+      messageStructureVersion();
+      trackMessageBlockExpansionState();
+      return new Set([
+        ...historyRenderEmptyMessageIds(),
+        ...getRenderEmptySegment(
+          tailCompactActivityMessages(),
+          tailAssistantActivityGroupMap(),
+          tailActivitySegmentState
+        ),
+      ]);
+    },
+    { equals: sameKeys }
+  );
+  // A model change on a row without visible content, such as a response interrupted before
+  // its first output, introduces the next response. It follows that row's summary instead.
+  const modelChangeAfterSummaryMessageIds = createMemo(
+    () => {
+      const contentEmpty = contentEmptyMessageIds();
+      return new Set([...modelChangeMap().keys()].filter((id) => contentEmpty.has(id)));
+    },
+    { equals: sameKeys }
+  );
   const trailingAssistantDialogSummary = createMemo<{
     message: MessageEntry;
     summary: AssistantDialogSummaryInfo;
   } | null>((previous) => {
     const messageId = trailingSummaryMessageId();
     if (!messageId) return null;
+    // The summary must paint above the row's model change, so keep it in that measured row.
+    if (modelChangeAfterSummaryMessageIds().has(messageId)) return null;
     const summary = assistantDialogSummaryMap().get(messageId);
     const visibleMessages = messages();
     const messageIndex = visibleMessages.findIndex((entry) => entry.info.id === messageId);
@@ -10936,56 +11207,55 @@ export function MessageList() {
       previousPauseLayoutSignatures = current;
     }
   );
-  const rowAssistantDialogSummaryMap = createMemo(() => {
-    const summaries = assistantDialogSummaryMap();
-    if (editingMessage()) return summaries;
-    const trailing = trailingAssistantDialogSummary();
-    if (!trailing || !summaries.has(trailing.message.info.id)) return summaries;
-    const rowSummaries = new Map(summaries);
-    rowSummaries.delete(trailing.message.info.id);
-    return rowSummaries;
-  });
-  const getRenderEmptySegment = (
-    activityMessages: readonly MessageEntry[],
-    groups: ReadonlyMap<string, readonly AssistantActivityGroupInfo[]>,
-    segment: ActivitySegmentState
-  ) =>
-    getRenderEmptyMessageIds(
-      activityMessages,
-      groups,
-      (key) => getMessageBlockExpanded(key) ?? false,
-      {
-        delayed: segment.hiddenParts(),
-        visibleActive: segment.visibleActive(),
-        retained: segment.retained(),
-        exiting: segment.exiting(),
-      },
-      segment.streaming()
-    );
-  const historyRenderEmptyMessageIdSegments = mapHistorySegments((_segment, index) =>
-    createMemo(() => {
-      trackMessageBlockExpansionState();
-      return getRenderEmptySegment(
-        historyCompactActivityMessages[index]!(),
-        historyAssistantActivityGroupSegments[index]!(),
-        historySegmentActivity[index]!
-      );
-    })
+  // A string memo, so streaming structure changes do not rebuild the row summary map.
+  const provisionalPromptAnchorId = createMemo(() => getMessageBeforeProvisionalUsers(messages()));
+  const rowAssistantDialogSummaryMap = createMemo<Map<string, AssistantDialogSummaryInfo>>(
+    (previous) => {
+      const summaries = assistantDialogSummaryMap();
+      if (editingMessage()) return summaries;
+      const trailing = trailingAssistantDialogSummary();
+      let rowSummaries = summaries;
+      if (trailing && summaries.has(trailing.message.info.id)) {
+        const withoutTrailing = new Map(summaries);
+        withoutTrailing.delete(trailing.message.info.id);
+        rowSummaries = withoutTrailing;
+      }
+      // A prompt first arrives as a metadata-only record, which marks the session busy and
+      // suppresses the trailing dialog summary until its text arrives. Keep a summary this
+      // row already painted for that window, so the row does not collapse and clamp scrolling.
+      const retainedId = provisionalPromptAnchorId();
+      const retained = retainedId ? previous?.get(retainedId) : undefined;
+      if (
+        !retainedId ||
+        !retained ||
+        rowSummaries.has(retainedId) ||
+        trailing?.message.info.id === retainedId
+      ) {
+        return rowSummaries;
+      }
+      const withRetained = new Map(rowSummaries);
+      withRetained.set(retainedId, retained);
+      return withRetained;
+    }
   );
-  const historyRenderEmptyMessageIds = () =>
-    historyRenderEmptyMessageIdSegments.flatMap((ids) => [...ids()]);
+  let previousModelChangeOrderLayoutSignatures = new Map<string, string>();
   createEffect(
     () => {
-      messageStructureVersion();
-      trackMessageBlockExpansionState();
-      const candidates = new Set([
-        ...historyRenderEmptyMessageIds(),
-        ...getRenderEmptySegment(
-          tailCompactActivityMessages(),
-          tailAssistantActivityGroupMap(),
-          tailActivitySegmentState
-        ),
-      ]);
+      const summaries = rowAssistantDialogSummaryMap();
+      return new Map(
+        [...modelChangeAfterSummaryMessageIds()]
+          .filter((messageId) => summaries.has(messageId))
+          .map((messageId) => [messageId, 'after-summary'])
+      );
+    },
+    (current) => {
+      scheduleChangedLayoutRowMeasurements(previousModelChangeOrderLayoutSignatures, current);
+      previousModelChangeOrderLayoutSignatures = current;
+    }
+  );
+  createEffect(
+    () => {
+      const candidates = contentEmptyMessageIds();
       const modelChanges = modelChangeMap();
       const dialogSummaries = rowAssistantDialogSummaryMap();
       const pauses = rowSessionPauseMap();
@@ -12056,6 +12326,7 @@ export function MessageList() {
               presentation={presentation}
               messages={messages()}
               modelChangeMap={modelChangeMap()}
+              modelChangeAfterSummaryMessageIds={modelChangeAfterSummaryMessageIds()}
               sessionPauseMap={rowSessionPauseMap()}
               promptNumberMap={promptNumberMap()}
               promptNumberLabels={promptNumberLabels()}

@@ -83,7 +83,7 @@ internal object OpenCodeV2Events {
             val kind = if (type.startsWith("session.text.")) "text" else "reasoning"
             return next(properties.apply { addProperty("textID", "$id:$kind:$ordinal"); addProperty("reasoningID", "$id:$kind:$ordinal") })
         }
-        if (type.startsWith("session.tool.")) return next(properties.apply {
+        if (type in toolEvents) return next(properties.apply {
             add("callID", data.get("id")); add("structured", data.get("metadata"))
             val native = data.get("native")?.takeUnless { it.isJsonNull }
             add("provider", if (type == "session.tool.called") native ?: data.get("state") else data.get("state"))
@@ -99,4 +99,7 @@ internal object OpenCodeV2Events {
         return if (sessionID.isNotEmpty() && event.obj("durable").long("seq") != null)
             listOf(emit("session.next.context.updated", Json.obj("sessionID" to sessionID)).apply { addProperty("sequenceOnly", true) }) else emptyList()
     }
+
+    private val toolEvents = setOf("session.tool.input.started", "session.tool.input.delta", "session.tool.input.ended",
+        "session.tool.called", "session.tool.progress", "session.tool.success", "session.tool.failed")
 }

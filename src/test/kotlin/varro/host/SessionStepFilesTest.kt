@@ -69,5 +69,20 @@ class SessionStepFilesTest {
         assertEquals("added", file.str("status"))
         assertEquals(1, file.int("additions"))
         assertEquals(checkout.toString(), result.obj("covered").arr("ranges")!!.single().asJsonObject.str("directory"))
+        val matched = listOf(Json.obj("path" to "$checkout/saved.txt"))
+        val others = listOf(Json.obj("path" to "$checkout/unchanged"))
+        val part = Json.obj("state" to Json.obj("metadata" to Json.obj("stepFiles" to Json.obj("matched" to matched,
+            "others" to others, "snapshot" to Json.obj("projectID" to "project", "checkout" to checkout.toString(),
+                "start" to first, "end" to last)))))
+        val details = StepSnapshots.details(part, data).obj("state").obj("metadata").obj("stepFiles")!!
+        assertFalse(details.has("snapshot"))
+        val saved = details.arr("matched")!!.single().asJsonObject
+        assertEquals(1, saved.int("additions"))
+        assertTrue(saved.str("patch")!!.contains("+recorded\n"))
+        assertFalse(saved.str("patch")!!.contains("+later"))
+        assertEquals(Json.array(others), details.arr("others"))
+        val remote = StepSnapshots.details(part, null).obj("state").obj("metadata").obj("stepFiles")!!
+        assertEquals(Json.array(matched), remote.arr("matched"))
+        assertFalse(remote.has("snapshot"))
     }
 }

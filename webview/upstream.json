@@ -10,6 +10,7 @@
     "**/*.test.ts",
     "**/*.test.tsx",
     "**/test-fixtures.ts",
+    "**/*.test-utils.ts",
     "**/*.test-support.ts"
   ]
 }

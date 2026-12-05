@@ -475,6 +475,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             addProperty("showFileDiffs", settings.chatShowFileDiffs)
             addChatContextConfig(settings)
             addProperty("expandThinking", settings.chatExpandThinking)
+            addProperty("groupActiveEdits", settings.chatGroupActiveEdits)
             addProperty("showChangedFiles", settings.chatShowChangedFiles)
             addProperty("showTurnTimer", settings.chatShowTurnTimer)
             addProperty("groupComposerBlocks", settings.chatGroupComposerBlocks)
@@ -519,6 +520,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             Json.obj(
                 "showFileDiffs" to settings.chatShowFileDiffs,
                 "expandThinking" to settings.chatExpandThinking,
+                "groupActiveEdits" to settings.chatGroupActiveEdits,
                 "showChangedFiles" to settings.chatShowChangedFiles,
                 "showTurnTimer" to settings.chatShowTurnTimer,
                 "groupComposerBlocks" to settings.chatGroupComposerBlocks,
@@ -1087,6 +1089,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         payload.str("defaultPermissionMode")?.let { settings.chatDefaultPermissionMode = it }
         payload.bool("showFileDiffs")?.let { settings.chatShowFileDiffs = it }
         payload.bool("expandThinking")?.let { settings.chatExpandThinking = it }
+        payload.bool("groupActiveEdits")?.let { settings.chatGroupActiveEdits = it }
         payload.bool("showChangedFiles")?.let { settings.chatShowChangedFiles = it }
         payload.bool("showTurnTimer")?.let { settings.chatShowTurnTimer = it }
         payload.bool("groupComposerBlocks")?.let { settings.chatGroupComposerBlocks = it }

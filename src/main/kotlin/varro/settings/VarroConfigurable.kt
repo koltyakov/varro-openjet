@@ -105,6 +105,10 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                     .bindSelected(settings::chatExpandThinking)
             }
             row {
+                checkBox("Group finished edits in Explored during the running turn")
+                    .bindSelected(settings::chatGroupActiveEdits)
+            }
+            row {
                 checkBox("Show the changed-files panel above the composer")
                     .bindSelected(settings::chatShowChangedFiles)
             }

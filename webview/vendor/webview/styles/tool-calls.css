@@ -484,6 +484,12 @@
   margin-bottom: 10px;
 }
 
+/* Adjacent dividers share one gap: the summary above already supplies its own margin. */
+.model-change-indicator.model-change-after-summary {
+  margin-top: 6px;
+  margin-bottom: 0;
+}
+
 .model-change-indicator::before,
 .model-change-indicator::after {
   content: '';
@@ -3683,4 +3689,22 @@ kbd {
   font-size: 13px;
   font-weight: 600;
   color: var(--color-vscode-fg);
+}
+
+/* Unexplained step changes are context, not the agent's edits: keep them quieter. */
+.chat-tool-invocation-part.step-other-files .tool-invocation-title,
+.chat-tool-invocation-part.step-other-files .ui-icon.tool-call-icon:not(.tool-status-error) {
+  color: var(--color-vscode-fg-muted);
+}
+
+.chat-tool-invocation-part.step-other-files .step-other-files-detail {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding: var(--space-4);
+}
+
+.step-other-files-unlisted {
+  color: var(--color-vscode-fg-muted);
+  font-size: 11px;
 }

@@ -20,6 +20,7 @@ internal class OpenCodeV2Adapter(
     private val forms = ConcurrentHashMap<String, JsonObject>()
     private val formResponses = ConcurrentHashMap.newKeySet<String>()
     private val childTasks = OpenCodeV2ChildTasks()
+    private val stepFiles = OpenCodeV2StepFiles()
     private val contexts = ConcurrentHashMap<String, JsonObject>()
     private val inputTypes = ConcurrentHashMap<String, String>()
     private val failures = ConcurrentHashMap<String, JsonObject>()
@@ -46,6 +47,7 @@ internal class OpenCodeV2Adapter(
     }
 
     fun reset() {
+        stepFiles.reset()
         synchronized(backgroundWork) { backgroundGeneration++; backgroundJobs.reset(); backgroundWork.reset() }
         nativeChatCatalog = false; nativeModelExclusions = false; apiCapabilities = null; childTasks.reset(); backgroundServices.reset(); permissions.clear(); forms.clear(); contexts.clear(); inputTypes.clear(); failures.clear(); parents.clear(); oauth.clear()
     }
@@ -55,6 +57,7 @@ internal class OpenCodeV2Adapter(
         if (type == "server.connected") { apiCapabilities = null; backgroundJobs.reconnect() }
         val data = event.obj("data") ?: return emptyList()
         childTasks.observe(type, data)
+        val stepPart = stepFiles.observe(type, data, event.long("created"))
         if (type in setOf("shell.exited", "shell.deleted")) data.str("id")?.let(backgroundServices::cancel)
         backgroundWork.observe(type, data, event.obj("location").str("directory"))
         val sessionID = data.str("sessionID")
@@ -79,7 +82,7 @@ internal class OpenCodeV2Adapter(
         if (type in setOf("form.replied", "form.cancelled")) data.str("id")?.let(forms::remove)
         for (map in listOf(contexts, failures)) while (map.size > 4096) map.keys.firstOrNull()?.let(map::remove)
         while (inputTypes.size > 4096) inputTypes.keys.firstOrNull()?.let(inputTypes::remove)
-        return OpenCodeV2Events.project(event, context.deepCopy().apply {
+        val projected = OpenCodeV2Events.project(event, context.deepCopy().apply {
             addProperty("backgroundPending", sessionID?.let(backgroundWork::isWaiting) == true)
             add("backgroundStartedAt", Json.toElement(sessionID?.let(backgroundWork::startedAt)))
             val work = sessionID?.let(backgroundWork::describe)
@@ -88,6 +91,10 @@ internal class OpenCodeV2Adapter(
             work?.childSessionID?.let { addProperty("backgroundSessionID", it) }
             addProperty("backgroundServices", sessionID?.let(backgroundWork::serviceCount) ?: 0)
         })
+        if (stepPart == null || projected.isEmpty()) return projected
+        return listOf(Json.obj("id" to "${event.str("id")}:step-files", "type" to "message.part.updated",
+            "workspaceDirectory" to projected.first().get("workspaceDirectory"),
+            "properties" to Json.obj("part" to stepPart, "timestamp" to event.get("created")))) + projected
     }
 
     fun backgroundServiceCount(sessionID: String) = backgroundWork.serviceCount(sessionID)
@@ -460,7 +467,14 @@ internal class OpenCodeV2Adapter(
             if (action.startsWith("message/")) {
                 if (method == "GET") {
                     val message = data("GET", "$endpoint/$action").asJsonObject
-                    return result(OpenCodeV2Projection.message(message, id, directory.orEmpty(), parents[message.str("id")].orEmpty(), contexts[id] ?: Json.obj()))
+                    val projected = OpenCodeV2Projection.message(message, id, directory.orEmpty(), parents[message.str("id")].orEmpty(), contexts[id] ?: Json.obj())
+                    if (OpenCodeV2StepFiles.eligible(message)) {
+                        val placement = stepFiles.message(message.str("id")) ?: stepFiles.session(id) ?: try {
+                            SessionPlacement.parse(data("GET", endpoint).asObjectOrNull())
+                        } catch (failure: Exception) { options.checkCancelled(); null }
+                        stepFiles.add(projected, message, id, placement)
+                    }
+                    return result(projected)
                 }
                 if (method == "DELETE") {
                     val messageID = decode(action.removePrefix("message/"))
@@ -555,6 +569,7 @@ internal class OpenCodeV2Adapter(
     }
 
     private fun session(value: JsonObject, options: RequestOptions): JsonObject {
+        value.text("id")?.let { id -> SessionPlacement.parse(value)?.let { stepFiles.remember(id, it) } }
         val result = OpenCodeV2Projection.session(value)
         val state = annotations.read(value.str("id") ?: error("Invalid OpenCode session"))
         val time = (result.obj("time") ?: Json.obj()).deepCopy()
@@ -622,7 +637,9 @@ internal class OpenCodeV2Adapter(
             }
         }
         val context = contexts[id]?.deepCopy() ?: Json.obj()
-        var latest = directory?.let { SessionPlacement(it, null, null) }
+        val needsStepFiles = records.any(OpenCodeV2StepFiles::eligible)
+        val knownPlacement = if (needsStepFiles) stepFiles.session(id) else null
+        var latest = knownPlacement ?: directory?.let { SessionPlacement(it, null, null) }
         var source: SessionPlacement? = null
         fun beforeMove(owner: String, message: JsonObject): SessionPlacement? {
             val at = message.obj("time").long("created") ?: return null
@@ -631,10 +648,10 @@ internal class OpenCodeV2Adapter(
         }
         try {
             val copied = records.firstOrNull { it.str("type") == "assistant" && SessionPlacement.copied.matches(it.str("id").orEmpty()) }
-            if (copied != null) {
+            if (copied != null || needsStepFiles && knownPlacement == null) {
                 val info = raw(endpoint).asObjectOrNull().obj("data")
-                latest = SessionPlacement.parse(info) ?: latest
-                source = info.obj("fork").text("sessionID")?.let { beforeMove(it, copied) }
+                latest = SessionPlacement.parse(info)?.also { stepFiles.remember(id, it) } ?: latest
+                if (copied != null) source = info.obj("fork").text("sessionID")?.let { beforeMove(it, copied) }
             }
             if (query.containsKey("before")) records.firstOrNull { it.str("type") == "assistant" }?.let {
                 latest = beforeMove(id, it) ?: latest
@@ -652,6 +669,7 @@ internal class OpenCodeV2Adapter(
             if (!OpenCodeV2Projection.transcript(message) || (message.str("type") == "idle" && message.str("outcome") == "failed" && assistantFailed)) return@forEach
             val details = context.deepCopy().apply { failures[message.str("id")]?.entrySet()?.forEach { add(it.key, it.value) } }
             val projected = OpenCodeV2Projection.message(message, id, placements[message.str("id")]?.directory.orEmpty(), parent, details)
+            if (needsStepFiles && stepFiles.session(id) != null) stepFiles.add(projected, message, id, placements[message.str("id")])
             if (OpenCodeV2Projection.userPrompt(message)) { parent = message.str("id").orEmpty(); assistantFailed = false }
             if (message.str("type") == "assistant" && message.hasNonNull("error")) assistantFailed = true
             if (projected.obj("info").str("role") == "assistant" && parent.isNotEmpty()) parents[message.str("id")!!] = parent
