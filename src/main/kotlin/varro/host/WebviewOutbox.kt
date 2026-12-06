@@ -29,6 +29,8 @@ internal class WebviewOutbox(
     private val queue = ArrayDeque<WebviewMessage>()
     private var characters = 0
     private var ready = false
+    private var commandsReady = false
+    private var pendingNavigation: WebviewMessage? = null
     private var closed = false
     private var overflow = false
     private var scheduled = false
@@ -66,12 +68,34 @@ internal class WebviewOutbox(
         if (overflow) {
             ready = false
             resynchronize()
-        } else scheduleDrain()
+        } else {
+            flushNavigation()
+            scheduleDrain()
+        }
+    }
+
+    /** The first chat command state means the UI has mounted its navigation handler. */
+    @Synchronized fun markCommandsReady() {
+        commandsReady = true
+        flushNavigation()
+    }
+
+    @Synchronized fun navigate(message: WebviewMessage) {
+        if (closed) return
+        pendingNavigation = message
+        flushNavigation()
+    }
+
+    private fun flushNavigation() {
+        if (!ready || !commandsReady) return
+        pendingNavigation?.let(::post)
+        pendingNavigation = null
     }
 
     @Synchronized fun reset() {
         generation++
         ready = false
+        commandsReady = false
         scheduled = false
         overflow = false
         queue.clear()
@@ -79,6 +103,7 @@ internal class WebviewOutbox(
     }
 
     @Synchronized fun documentLoading() {
+        commandsReady = false
         if (ready) reset() else {
             generation++
             scheduled = false
@@ -113,5 +138,5 @@ internal class WebviewOutbox(
         if (batch.isNotEmpty()) send(batch.joinToString(",", "[", "]"))
     }
 
-    @Synchronized override fun close() { reset(); closed = true }
+    @Synchronized override fun close() { reset(); pendingNavigation = null; closed = true }
 }

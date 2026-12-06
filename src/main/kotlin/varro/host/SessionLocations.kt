@@ -45,18 +45,42 @@ class SessionLocations(
     /** Reference lookup does not grant access to the destination's catalog, events or writes. */
     fun reference(id: String, hidden: () -> Boolean, authorized: (String) -> Boolean = { false },
         cancelled: () -> Boolean = { false }): JsonObject {
-        require(!hidden() && id.matches(Regex("[A-Za-z0-9_-]{1,512}"))) { "404 Session not found" }
         val root = roots().firstOrNull() ?: error("Workspace folder is not open")
         val options = options(root, cancelled)
-        val session = read("/session/${encode(id)}", options).asObjectOrNull()
-        val directory = session.text("directory")
-        require(session.str("id") == id && session?.get("title")?.let { it.isJsonPrimitive && it.asJsonPrimitive.isString } == true &&
-            directory != null && directory.length <= 4096 && directory.none(Character::isISOControl) &&
-            WorkspacePaths.isAbsolute(directory)) { "404 Session not found" }
+        val session = sessionRecord(id, options, hidden)
+        require(session.str("title") != null) { "404 Session not found" }
+        val directory = session.text("directory")!!
         val external = roots().none { WorkspacePaths.isSame(it, directory) } && !authorized(directory)
         options.checkCancelled()
         require(!hidden()) { "404 Session not found" }
         return Json.obj("id" to id, "title" to session.str("title"), "directory" to directory, "external" to external)
+    }
+
+    /** Resolve an external open-chat request against this project's open roots. */
+    internal fun chatSession(id: String, requested: String?, hidden: () -> Boolean, cancelled: () -> Boolean,
+        authorized: (String) -> Boolean = { false }): JsonObject {
+        require(requested == null || requested.length <= 4096 && requested.none(Character::isISOControl) &&
+            WorkspacePaths.isAbsolute(requested)) { "Expected an absolute chat directory" }
+        val root = if (requested == null) roots().firstOrNull() else roots().firstOrNull { WorkspacePaths.isSame(it, requested) }
+        require(root != null) { "The chat workspace folder is not open in this project" }
+        val options = options(root, cancelled)
+        val session = sessionRecord(id, options, hidden)
+        val directory = session.text("directory")!!
+        require(requested == null || WorkspacePaths.isSame(requested, directory)) { "The chat does not belong to the requested directory" }
+        require(roots().any { WorkspacePaths.isSame(it, directory) } || authorized(directory)) { "The chat workspace folder is not open in this project" }
+        options.checkCancelled()
+        require(!hidden()) { "404 Session not found" }
+        return session
+    }
+
+    private fun sessionRecord(id: String, options: RequestOptions, hidden: () -> Boolean): JsonObject {
+        require(!hidden() && id.matches(Regex("[A-Za-z0-9_-]{1,512}"))) { "404 Session not found" }
+        val session = read("/session/${encode(id)}", options).asObjectOrNull()
+        val directory = session.text("directory")
+        require(session != null && session.str("id") == id &&
+            directory != null && directory.length <= 4096 && directory.none(Character::isISOControl) &&
+            WorkspacePaths.isAbsolute(directory)) { "404 Session not found" }
+        return session
     }
 
     /** This capability belongs only to a retained session, not every session in the destination. */

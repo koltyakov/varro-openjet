@@ -42,6 +42,21 @@ class WebviewOutboxTest {
         assertEquals(listOf(2, 3, 4), f.delivered)
     }
 
+    @Test fun `cold navigation waits for both document and command readiness in either order`() {
+        for (documentFirst in listOf(false, true)) {
+            val f = Fixture()
+            f.outbox.navigate(WebviewMessage("1"))
+            f.outbox.documentLoading()
+            if (documentFirst) f.outbox.markReady() else f.outbox.markCommandsReady()
+            f.drain()
+            assertTrue(f.delivered.isEmpty())
+            f.outbox.navigate(WebviewMessage("2"))
+            if (documentFirst) f.outbox.markCommandsReady() else f.outbox.markReady()
+            f.drain()
+            assertEquals(listOf(2), f.delivered)
+        }
+    }
+
     @Test fun `startup overflow requests resynchronization instead of replaying partial history`() {
         val f = Fixture(maxMessages = 2)
         repeat(4) { f.outbox.post(WebviewMessage("$it")) }

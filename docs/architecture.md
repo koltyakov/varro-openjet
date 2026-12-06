@@ -225,13 +225,15 @@ before idle, so both unread markers and notifications distinguish cancellation f
 A fixed 300 ms batch window and five-second cooldown group delivery. Focus, scope and settings
 are checked again before delivery. macOS also checks Cocoa window occlusion, including detached
 windows. Desktop alerts use JetBrains `SystemNotifications`; a log-only notification group holds
-an **Open chat** action. JVM audio plays the bundled CC0 recording independently of banners.
+an **Open chat** action. It opens the session in the project that sent the notification, using its existing conversation tab or the Varro tool window. JVM audio plays the bundled CC0 recording independently of banners.
 Notification preferences use the IDE-local settings component and are excluded from shared settings.
 
 Focus return expires only that project's IDE notification, once per transition,
 without answering pending permissions or questions. Inter-project focus changes
 are observed even when the application stays active. OS banners cannot be retracted
 through `SystemNotifications`; retaining this transport is an accepted platform difference.
+
+Other JetBrains plugins can call `VarroProjectService.getInstance(project).openSession(sessionId, directory)` and await the returned `CompletableFuture<Void>`. The directory is optional. OpenJet looks up the session and rejects a different directory or a chat outside this project's open roots. Only notification actions may also use the project's existing catalog or transfer grants for a worktree chat.
 
 ## Local dictation and server diagnostics
 
@@ -329,7 +331,7 @@ Before automatic expiry, OpenJet checks tree membership and each session's archi
 
 `VarroModelStore` merges `providerLimitPins` per provider so stale views cannot undo another view's rename, pin or removal. `PinnedProviderLimits` polls the current workspace's provider catalog and provider-wide quotas every 120 seconds through the existing `ProviderQuotaBackend`, including with no open chat. Native status widgets read snapshots without waiting on HTTP, rotate every 15 seconds or show all, and exclude providers selected in ready, visible chat views through `commands/state.modelVisible`. Provider order and hidden-model policies match the browser list. Connection generations and disposal reject late polls; model-specific or foreign-workspace quota updates cannot replace provider-wide summaries. This reuses the existing project-local quota coordination, not upstream's separate cross-host coordinator.
 
-`ModelRoutingService` writes small-model and agent-model assignments through OpenCode's global configuration API. Commit-message, review, auto-approve and prompt-completion model assignments update `VarroSettings`. Routes ignore a `#variant` suffix when matching Models chips.
+OpenJet stores model assignments in global OpenCode configuration. The Models menu writes `small_model` on V1. On V2, **Use for session titles** writes `agents.title.model` for a new configuration and edits an existing native or legacy assignment in place. Clearing the native assignment keeps an empty `agents.title` when needed to mask a legacy value in the same file. Commit-message, review, auto-approve and prompt-completion model assignments update `VarroSettings`. Routes ignore a `#variant` suffix when matching Models chips.
 
 `Walkthrough` and `WalkThroughChangesAction` port upstream's changes walkthrough. Git capture shells out like commit-message generation and includes bounded untracked-file patches. Staged and unstaged changes are captured separately, each at most 4 MB of diff, and unstaged capture refuses more than 4,096 untracked files. A scope over a limit is never truncated or offered in the scope popup. If only the other scope has changes, OpenJet names the limit and asks before walking through that scope alone. The review model, or the sidebar chat's exact `commands/state` model selection, sizes the digest from `/config/providers`; tests and docs are omitted first and an oversized diff is refused before any request. Generation uses V2 one-shot generation with purpose `walkthrough` and opens a Markdown preview. The report has no file links, because JetBrains Markdown previews cannot open upstream's `vscode://` links.
 

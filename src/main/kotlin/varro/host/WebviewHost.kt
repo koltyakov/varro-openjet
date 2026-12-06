@@ -180,6 +180,11 @@ class WebviewHost(
 
     fun post(type: String, payload: Any? = Unit) = post(Json.message(type, payload))
 
+    internal fun openSession(payload: JsonObject) =
+        outbound.navigate(WebviewMessage.encode(Json.message("command/open-session", payload)))
+
+    internal fun markCommandsReady() = outbound.markCommandsReady()
+
     private fun sendNow(json: String) {
         if (disposed.get()) return
         val cefBrowser = browser.cefBrowser

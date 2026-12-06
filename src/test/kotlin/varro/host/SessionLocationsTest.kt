@@ -9,6 +9,30 @@ import varro.server.OpenCodeResponse
 import varro.server.RequestOptions
 
 class SessionLocationsTest {
+    @Test fun `open chat checks the requested directory and limits notification grants to their session folder`() {
+        val f = Fixture()
+        fun open(directory: String?) = f.locations.chatSession("ses_one", directory, { false }, { false })
+        assertThrows(IllegalArgumentException::class.java) { open("/destination") }
+        assertTrue(f.calls.isEmpty())
+        assertThrows(IllegalArgumentException::class.java) { open(null) }
+        assertThrows(IllegalArgumentException::class.java) { open("/origin") }
+        assertEquals(f.session, f.locations.chatSession("ses_one", null, { false }, { false }) { it == "/destination" })
+        f.roots += "/destination"
+        f.session.remove("title")
+        assertEquals(f.session, open("/destination/"))
+        assertEquals(f.session, open(null))
+    }
+
+    @Test fun `editor reveal prefers exact child then conversation tab in its directory`() {
+        val line = listOf("ses_child", "ses_root")
+        val sibling = Json.obj("sessionId" to "ses_sibling", "rootSessionId" to "ses_root", "directory" to "/repo")
+        val child = Json.obj("sessionId" to "ses_child", "directory" to "/repo")
+        val other = child.deepCopy().apply { addProperty("directory", "/other") }
+        assertEquals(child, sessionEditor(listOf(other, sibling, child), line, "/repo") { it })
+        assertEquals(sibling, sessionEditor(listOf(other, sibling), line, "/repo") { it })
+        assertNull(sessionEditor(listOf(other), line, "/repo") { it })
+    }
+
     @Test fun `references read a bounded summary through an open root without granting destination access`() {
         val f = Fixture()
         assertEquals(Json.obj("id" to "ses_one", "title" to "Fixture", "directory" to "/destination", "external" to true),

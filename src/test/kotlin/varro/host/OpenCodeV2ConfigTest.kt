@@ -52,6 +52,25 @@ class OpenCodeV2ConfigTest {
         assertEquals("keep/model", saved.obj("agents").obj("other").str("model"))
     }
 
+    @Test fun `v2 title assignment edits the effective key and preserves masked legacy settings`() {
+        val path = temporary.root.toPath().resolve("opencode.json")
+        val config = OpenCodeGlobalConfig(path.parent)
+        for ((before, assigned, cleared) in listOf(
+            Triple("{}", """{"agents":{"title":{"model":"p/new"}}}""", "{}"),
+            Triple("""{"small_model":"p/old","agents":{}}""", """{"small_model":"p/new","agents":{}}""", """{"agents":{}}"""),
+            Triple("""{"agent":{"title":{"model":"p/old","prompt":"keep"}}}""",
+                """{"agent":{"title":{"model":"p/new","prompt":"keep"}}}""", """{"agent":{"title":{"prompt":"keep"}}}"""),
+            Triple("""{"agents":{"title":{}},"small_model":"p/old"}""",
+                """{"agents":{"title":{"model":"p/new"}},"small_model":"p/old"}""", """{"agents":{"title":{}},"small_model":"p/old"}"""),
+        )) {
+            Files.writeString(path, before)
+            config.patch(Json.obj("small_model" to "p/new"))
+            assertEquals(before, Json.parse(assigned), Json.parse(Files.readString(path)))
+            config.patch(Json.obj("small_model" to ""))
+            assertEquals(before, Json.parse(cleared), Json.parse(Files.readString(path)))
+        }
+    }
+
     @Test fun `new vision assignments create native v2 subagents with read-only permissions`() {
         val root = temporary.newFolder().toPath()
         val path = root.resolve("opencode.json")

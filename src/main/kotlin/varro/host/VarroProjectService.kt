@@ -28,10 +28,12 @@ import varro.protocol.text
 import varro.server.OpenCodeServer
 import varro.server.ServerEvents
 import varro.server.ServerStatus
+import varro.server.WorkspacePaths
 import varro.settings.VarroSettings
 import varro.store.VarroStore
 import varro.store.VarroModelStore
 import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CompletableFuture
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -174,7 +176,13 @@ class VarroProjectService(private val project: Project) : Disposable {
     private val notifications = ProjectNotifications(project, server, settings, store, isGranted = { id ->
         (sessionGrants.grant(id) != null || sessionCatalog.ownsSession(id)) && !sessionGrants.isHiddenLineage(listOf(id), ::isHiddenOrRecycled)
     }) { sessionId ->
-        sidebarCommand("command/open-session", Json.obj("sessionId" to sessionId))
+        revealSession(sessionId, null) { directory ->
+            sessionGrants.isGranted(sessionId, directory) ||
+                WorkspacePaths.isSame(sessionCatalog.ownedDirectory(sessionId), directory)
+        }.exceptionally { failure ->
+            if (!project.isDisposed) notify("Could not open notification chat: ${failure.cause?.message ?: failure.message}", NotificationType.WARNING)
+            null
+        }
     }
 
     private val selections = SessionSelections(store,
@@ -1008,6 +1016,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                     if (payload.bool("canAbort") == null || payload.bool("canSwitchSessions") == null || history == null ||
                         (payload?.has("modelVisible") == true && payload.bool("modelVisible") == null)) return
                     commandHistory[it] = history
+                    it.markCommandsReady()
                     val provider = payload.obj("model").text("providerID")?.takeIf { payload.bool("modelVisible") != false }
                     if (provider == null) chatProviders.remove(it) else chatProviders[it] = provider
                     // Walkthroughs without a review model use exactly the sidebar chat's selection.
@@ -1495,6 +1504,50 @@ class VarroProjectService(private val project: Project) : Disposable {
 
     fun showToolWindow() = ApplicationManager.getApplication().invokeLater {
         ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID)?.show(null)
+    }
+
+    /** Open a known chat from another plugin in this project. Errors are reported through the future. */
+    @JvmOverloads
+    fun openSession(sessionId: String, directory: String? = null): CompletableFuture<Void> =
+        revealSession(sessionId, directory) { false }
+
+    private fun revealSession(sessionId: String, directory: String?, authorized: (String) -> Boolean): CompletableFuture<Void> {
+        val app = ApplicationManager.getApplication()
+        return CompletableFuture.supplyAsync({
+            check(!project.isDisposed) { "Project is closed" }
+            ensureServerStarted()
+            server.awaitStartup { check(!project.isDisposed) { "Project is closed" } }
+            val session = sessionLocations.chatSession(sessionId, directory, { isHiddenOrRecycled(sessionId) }, project::isDisposed, authorized)
+            sessionGrants.observe(session)
+            session.text("directory")!!
+        }, com.intellij.util.concurrency.AppExecutorUtil.getAppExecutorService()).thenCompose { resolved ->
+            val opened = CompletableFuture<Void>()
+            app.invokeLater {
+                runCatching {
+                    check(!project.isDisposed) { "Project is closed" }
+                    val manager = com.intellij.openapi.fileEditor.FileEditorManager.getInstance(project)
+                    val editors = manager.openFiles.filterIsInstance<VarroChatFile>()
+                    val file = sessionEditor(editors, sessionGrants.lineage(sessionId), resolved) { routes[it.viewId] ?: it.route }
+                    val payload = Json.obj("sessionId" to sessionId, "directory" to resolved)
+                    if (file != null) {
+                        manager.openFile(file, true, true)
+                        panels.first { it.viewId == file.viewId }.openSession(payload)
+                        opened.complete(null)
+                    } else {
+                        val window = ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID) ?: error("Varro tool window is unavailable")
+                        window.activate {
+                            val host = panels.firstOrNull { it.surface == WebviewHost.Surface.SIDEBAR }
+                            if (host == null) opened.completeExceptionally(IllegalStateException("Varro chat is unavailable"))
+                            else {
+                                host.openSession(payload)
+                                opened.complete(null)
+                            }
+                        }
+                    }
+                }.onFailure(opened::completeExceptionally)
+            }
+            opened
+        }
     }
 
     private fun sidebarCommand(type: String, payload: Any? = Unit) = ApplicationManager.getApplication().invokeLater {

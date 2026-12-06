@@ -12,8 +12,17 @@ import com.intellij.openapi.util.IconLoader
 import com.intellij.openapi.util.UserDataHolderBase
 import com.intellij.openapi.vfs.VirtualFile
 import com.google.gson.JsonObject
+import varro.protocol.str
+import varro.server.WorkspacePaths
 import java.beans.PropertyChangeListener
 import javax.swing.JComponent
+
+/** Prefer an exact tab, then one showing another session in the same conversation. */
+internal fun <T> sessionEditor(editors: List<T>, lineage: List<String>, directory: String, route: (T) -> JsonObject): T? {
+    val candidates = editors.filter { route(it).str("directory")?.let { path -> WorkspacePaths.isSame(path, directory) } != false }
+    return candidates.firstOrNull { route(it).str("sessionId") == lineage.first() }
+        ?: candidates.firstOrNull { route(it).str("rootSessionId") in lineage || route(it).str("sessionId") in lineage }
+}
 
 /** Stable VFS URLs let IntelliJ save and restore chat tabs with the editor layout. */
 class VarroChatFile(
