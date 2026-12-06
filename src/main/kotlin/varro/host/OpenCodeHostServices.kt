@@ -188,9 +188,7 @@ class OpenCodeHostServices(
                 ?: error("OpenCode returned an invalid server configuration")
         }
         if (method == "PATCH" && server.transport.apiVersion == 2) {
-            val environment = server.cli.serverEnvironment()
-            val root = Path.of(environment["XDG_CONFIG_HOME"] ?: Path.of(System.getProperty("user.home"), ".config").toString(), "opencode")
-            OpenCodeGlobalConfig(root).patch(body ?: error("Missing configuration patch"))
+            OpenCodeGlobalConfig(globalConfigDirectory()).patch(body ?: error("Missing configuration patch"))
             server.transport.request("POST", "/global/dispose")
             return requestGlobalConfig("GET")
         }
@@ -243,11 +241,15 @@ class OpenCodeHostServices(
         return true
     }
 
+    override fun globalConfigDirectory(): Path {
+        val base = server.cli.serverEnvironment()["XDG_CONFIG_HOME"]?.trim()?.takeIf { it.isNotEmpty() }?.let(Path::of)
+            ?: Path.of(System.getProperty("user.home"), ".config")
+        return base.resolve("opencode")
+    }
+
     private fun mcpDefaultsService(): McpDefaults {
-        val environment = server.cli.serverEnvironment()
-        val global = Path.of(environment["XDG_CONFIG_HOME"] ?: Path.of(System.getProperty("user.home"), ".config").toString(), "opencode")
         return McpDefaults(Path.of(server.workspaceDirectory() ?: project.basePath ?: error("Project has no workspace directory")),
-            global, server.transport.apiVersion == 2, beforeWrite = { path ->
+            globalConfigDirectory(), server.transport.apiVersion == 2, beforeWrite = { path ->
                 val documents = com.intellij.openapi.fileEditor.FileDocumentManager.getInstance()
                 require(documents.unsavedDocuments.none { document -> documents.getFile(document)?.path?.let {
                     varro.server.WorkspacePaths.isSame(it, path.toString()) || runCatching { Path.of(it).toRealPath() == path }.getOrDefault(false)
@@ -334,9 +336,7 @@ class OpenCodeHostServices(
     private fun globalPermissionConfig(): GlobalPermissionConfig {
         requireLocalConfig()
         require(server.transport.apiVersion == 2) { "Global permission management requires OpenCode V2" }
-        val environment = server.cli.serverEnvironment()
-        val root = Path.of(environment["XDG_CONFIG_HOME"] ?: Path.of(System.getProperty("user.home"), ".config").toString(), "opencode")
-        return GlobalPermissionConfig(root, ::checkPermissionDocument)
+        return GlobalPermissionConfig(globalConfigDirectory(), ::checkPermissionDocument)
     }
 
     private fun checkPermissionDocument(path: Path) {

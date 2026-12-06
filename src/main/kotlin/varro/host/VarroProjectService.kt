@@ -113,6 +113,7 @@ class VarroProjectService(private val project: Project) : Disposable {
 
     private val sessionLocations = SessionLocations(server.transport::request, { server.transport.apiVersion },
         { Triple(server.requestGeneration(), server.url(), store.sessionHistoryScope) }, ::transferRoots)
+    private val setupGuides = SessionSetupGuides()
 
     private fun authorizedTransferDirectory(id: String, directory: String): Boolean = transfers.get(id)?.let {
         varro.server.WorkspacePaths.isSame(it.str("directory"), directory) && it.obj("transfer").bool("available") == true
@@ -255,6 +256,7 @@ class VarroProjectService(private val project: Project) : Disposable {
 
     init {
         server.transport.onSessionObserved = { session ->
+            setupGuides.observe(server.url(), session)
             sessionGrants.observe(session)
             sessionCatalog.observe(session)
             if (InternalHelperSessions.isHidden(session)) {
@@ -369,7 +371,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             onMessage = { message -> handleMessage(host, message) },
             onReadinessChanged = ::reconcilePermissionOwner,
         )
-        proxies[host] = RestProxy(project, server, store, context, hostServices, host::post, titleFallback = titleFallback,
+        proxies[host] = RestProxy(project, server, store, context, hostServices, host::post, titleFallback = titleFallback, setupGuides = setupGuides,
             admitQueuedDispatch = { request -> queue.admit(viewId, request) },
             completeQueuedDispatch = { request, success, rejected ->
                 queue.complete(request, success, rejected)

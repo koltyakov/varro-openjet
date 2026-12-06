@@ -68,6 +68,7 @@ class RestProxy internal constructor(
     },
     private val titleFallback: SessionTitleFallback = SessionTitleFallback(backend::request, { backend.apiVersion },
         { varro.settings.VarroSettings.getInstance().chatAutoRenameUntitledSessions }, store::hideSession),
+    private val setupGuides: SessionSetupGuides = SessionSetupGuides(),
 ) {
     internal constructor(
         project: Project,
@@ -86,8 +87,10 @@ class RestProxy internal constructor(
         grants: SessionGrants? = null,
         catalog: SessionCatalog? = null,
         titleFallback: SessionTitleFallback,
+        setupGuides: SessionSetupGuides,
     ) : this(ServerBackend(server), ProjectWorkspace(project, context), store, services, postResponse, admitQueuedDispatch,
-        completeQueuedDispatch, selections, isPermissionAutomationLeaseCurrent, transfers, grants, catalog, titleFallback = titleFallback)
+        completeQueuedDispatch, selections, isPermissionAutomationLeaseCurrent, transfers, grants, catalog,
+        titleFallback = titleFallback, setupGuides = setupGuides)
 
     /** The OpenCode server as the proxy uses it. Tests supply a recording fake. */
     interface Backend {
@@ -242,6 +245,7 @@ class RestProxy internal constructor(
         fun readWorkspaceFile(path: String): JsonObject?
         fun resolveWorkspacePath(path: String): JsonObject?
         fun readOpenCodeConfig(): JsonObject
+        fun globalConfigDirectory(): java.nio.file.Path
         fun updateModelRouting(body: JsonElement?): JsonObject
         fun mcpDefaults(method: String, body: JsonElement?): JsonObject
         fun mcpConfig(body: JsonElement?, open: Boolean): JsonElement
@@ -469,12 +473,14 @@ class RestProxy internal constructor(
             return transferredStatuses(isCancelled)
         }
 
+        val sessionDirectory = sessionId?.takeIf { it != "status" }?.let(::sessionScope)
         val outgoing = if (method == "POST" && sessionId != null && request.segments.size == 3 && request.segments[2] in setOf("prompt_async", "message", "command")) {
-            CitationPaths.withGuidance(body, transferDirectory ?: request.query["directory"]?.firstOrNull()
-                ?: backend.workspaceDirectory(), rejectionGuidance())
+            val directory = transferDirectory ?: request.query["directory"]?.firstOrNull() ?: sessionDirectory ?: backend.workspaceDirectory()
+            CitationPaths.withGuidance(body, directory, rejectionGuidance(),
+                setupGuides.prompt(backend.url(), sessionId, directory, services::globalConfigDirectory))
         } else body
         val result = backend.request(method = method, path = path, body = outgoing, options = RequestOptions(isCancelled = isCancelled,
-            directory = sessionId?.takeIf { it != "status" }?.let(::sessionScope))).data
+            directory = sessionDirectory)).data
         if (method == "POST" && sessionId != null && request.segments.size == 3 && request.segments[2] in setOf("prompt_async", "message", "command")) {
             runCatching { services.clearFollowups(sessionId, transferDirectory ?: request.query["directory"]?.firstOrNull()
                 ?: backend.workspaceDirectory(), body.asObjectOrNull().str("messageID")) }
@@ -582,6 +588,7 @@ class RestProxy internal constructor(
                 val directory = session.text("directory") ?: return@forEach
                 if (roots.any { WorkspacePaths.isSame(it, directory) } || catalog.admitsListed(session)) {
                     admitted.add(session)
+                    setupGuides.observe(backend.url(), session)
                     if (isVisible(session)) visible++
                 }
             }

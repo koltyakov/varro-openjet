@@ -30,6 +30,7 @@ class RestProxyRoutingTest {
         var nextCursor: (String) -> String? = { null }
         val responses = mutableListOf<JsonObject>()
         val store = varro.store.VarroStore().apply { sessionHistoryScope = scope }
+        val setupGuides = SessionSetupGuides()
 
         private val backend = object : RestProxy.Backend {
             override val apiVersion = 2
@@ -72,11 +73,15 @@ class RestProxyRoutingTest {
 
         private val services = java.lang.reflect.Proxy.newProxyInstance(RestProxy.HostServices::class.java.classLoader,
             arrayOf(RestProxy.HostServices::class.java)) { _, method, _ ->
-            if (method.name == "clearFollowups") null else error("Unexpected host service ${method.name}")
+            when (method.name) {
+                "clearFollowups" -> null
+                "globalConfigDirectory" -> temporary.root.toPath().resolve("config/opencode")
+                else -> error("Unexpected host service ${method.name}")
+            }
         } as RestProxy.HostServices
 
         val proxy = RestProxy(backend, workspace, store, services, { responses += it },
-            transfers = transfers, grants = grants, catalog = catalog, rejectionGuidance = { rejectionGuidance })
+            transfers = transfers, grants = grants, catalog = catalog, rejectionGuidance = { rejectionGuidance }, setupGuides = setupGuides)
 
         private var nextId = 1
 
@@ -127,6 +132,35 @@ class RestProxyRoutingTest {
         assertTrue(disabled.startsWith("Existing system text."))
         assertTrue(disabled.contains("File citations"))
         assertEquals("Existing system text.", body.str("system"))
+    }
+
+    @Test fun `setup chats retain the selected install target across turns and moves`() {
+        val fixture = Fixture()
+        fixture.moved()
+        fun observe(kind: String, scope: String) {
+            fixture.setupGuides.observe("http://fixture.local:4096", Json.obj("id" to "ses_conv",
+                "metadata" to Json.obj("varro" to Json.obj("setup" to Json.obj("kind" to kind, "scope" to scope)))))
+        }
+        fun send(id: String): String {
+            fixture.send("POST", "/session/$id/prompt_async", Json.obj("system" to "Existing."))
+            return fixture.lastBody.asObjectOrNull().str("system")!!
+        }
+        observe("skill", "project")
+        repeat(2) {
+            val prompt = send("ses_conv")
+            assertTrue(prompt.startsWith("Existing."))
+            assertTrue(prompt.contains("Install target: ${Json.stringify(java.nio.file.Path.of("/dest", ".opencode", "skills").toString())}"))
+            assertTrue(prompt.contains("ask concise questions before changing anything"))
+        }
+        assertFalse(send("ses_child").contains("Session goal"))
+        observe("mcp", "global")
+        val global = send("ses_conv").substringAfter("Session goal:")
+        assertTrue(global.contains("the global OpenCode config in ${Json.stringify(temporary.root.toPath().resolve("config/opencode").toString())}"))
+        assertFalse(global.contains("/dest"))
+        observe("agent", "global")
+        assertFalse(send("ses_conv").contains("Session goal"))
+        observe("skill", "folder")
+        assertFalse(send("ses_conv").contains("Session goal"))
     }
 
     @Test fun `a moved conversation and its subagents are read in their destination`() {

@@ -61,7 +61,9 @@ With Database Tools installed, Varro can attach loaded table metadata, SQL and s
 
 ### MCP servers
 
-Use `/mcp` or `/mcps` to select MCP servers for a chat, or **Manage Varro MCPs** in the tool-window menu. The management screen can add servers from JSON or JSONC snippets to global or project configuration and open the config file for editing. Existing servers, comments and unrelated settings are preserved. For OAuth-enabled remote servers, separate controls handle sign-in, sign-out and switching accounts. Attached servers cannot open or edit local configuration.
+Use `/mcp` or `/mcps` to select MCP servers for a chat, or **Manage Varro MCPs** in the tool-window menu. To add a server, choose global or project scope, then describe the server in a guided setup chat or paste a JSON or JSONC snippet. Importing a snippet preserves existing servers, comments and unrelated settings. For OAuth-enabled remote servers, separate controls handle sign-in, sign-out and switching accounts. Attached servers cannot open or edit local configuration.
+
+Skill settings can also start a setup chat. Choose project scope to install under `.opencode/skills`, or global scope to install under `skills` in your OpenCode config directory. The chat remembers the target on subsequent turns.
 
 Use **Manage Varro Skills** in the tool-window menu to see the skills OpenCode discovered and turn them on or off for **Global** or **This project**. Turning a skill off adds a `skill` deny rule to OpenCode permission configuration; **Use global** removes the project rule.
 

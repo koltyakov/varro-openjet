@@ -84,9 +84,11 @@ class OpenCodeV1IntegrationTest {
             assertEquals(true, transport.request("GET", "/config").data.asObjectOrNull().obj("mcp").obj("fixture-docs").bool("enabled"))
             defaults.update(Json.obj("name" to "fixture-docs", "scope" to "global", "enabled" to false))
             assertEquals(false, transport.request("GET", "/config").data.asObjectOrNull().obj("mcp").obj("fixture-docs").bool("enabled"))
-            val session = transport.request("POST", "/session", Json.obj("title" to "Isolated V1 compatibility")).data.asObjectOrNull()!!
+            val metadata = Json.obj("varro" to Json.obj("setup" to Json.obj("kind" to "mcp", "scope" to "project")))
+            val session = transport.request("POST", "/session", Json.obj("title" to "Isolated V1 compatibility", "metadata" to metadata)).data.asObjectOrNull()!!
             val id = session.str("id")!!
             try {
+                assertEquals(metadata, transport.request("GET", "/session/$id").data.asObjectOrNull().obj("metadata"))
                 try { transport.request("POST", "/session/$id/share", Json.obj()); fail("New shares must be rejected") }
                 catch (expected: OpenCodeRequestException) { assertTrue(expected.message!!.startsWith("500 ")) }
                 val cleaned = transport.request("DELETE", "/session/$id/share").data.asObjectOrNull()
