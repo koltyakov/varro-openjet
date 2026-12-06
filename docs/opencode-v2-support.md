@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `389f83fae095`, version 0.39.3. Tested baselines are V1 1.19.6 and V2 2.4.5. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `5e9d9fbb1440`, version 0.39.4. Tested baselines are V1 1.19.6 and V2 2.4.5. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4420,6 +4420,14 @@ Reviewed `b704def1df59..389f83fae095`. The SDK, client, and configuration settin
 Upstream `src/extension/rest-proxy.ts` reads `metadata.varro.setup` from session records. In OpenJet, `VarroProjectService` observes the same records across views, and `RestProxy` adds the `SessionSetupGuide` instructions to prompts in those chats. Project installs use the session's current directory. Global installs use the OpenCode configuration directory used by MCP settings. The VS Code demo recorder, its sample workspaces, and its test harness are specific to VS Code.
 
 The released fixtures passed on V1 1.19.6 and V2 2.4.5. An IntelliJ 2026.2.2 sandbox started a project skill setup chat from the settings dialog and verified its saved scope and project skill path in V2's session instructions. Routing tests cover subsequent turns, moved sessions, unrelated chats, global MCP targets, and malformed metadata. No Kotlin host gaps were found in the reviewed changes. The sandbox did not install a third-party integration or check every picker and theme.
+
+## Varro 0.39.4 sync
+
+Reviewed `389f83fae095..5e9d9fbb1440`. Varro moves to Solid 2.0.5, fixes cleanup writes when chat components unmount, and shortens or hides subagent badges when a tool-call title runs out of room. The webview now snapshots nested Solid store values before sending a message. The JetBrains bridge receives the same message fields and sends the same JSON to Kotlin. A host contract test covers store-backed parts inside a prompt request.
+
+There were no changes to upstream `src/extension`, `src/shared`, configuration settings, or OpenCode SDK and client baselines. No Kotlin changes were required.
+
+All seven released V2 2.4.5 fixture tests passed, covering the adapter, managed service, and moved-session routing. In an IntelliJ 2026.2.2 sandbox, a tool-title fixture showed the full badge at wide widths, truncated its name at intermediate widths, and hid the badge at narrow widths. The same sandbox created a project skill setup chat through the native bridge. This sync did not rerun the released V1 fixture or exercise a live subagent.
 
 ## Verification
 

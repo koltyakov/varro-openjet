@@ -1,5 +1,24 @@
-import { expect, it } from 'vitest';
+import { createStore } from 'solid-js';
+import { expect, it, vi } from 'vitest';
 import { parseExtensionMessage } from '../vendor/shared/extension-message';
+import type { WebviewMessage } from '../vendor/shared/protocol';
+
+it('sends a plain snapshot of store-backed parts nested in a prompt request', async () => {
+  const send = vi.fn((message: WebviewMessage) => structuredClone(message));
+  vi.stubGlobal('window', Object.assign(new EventTarget(), { __sendToExtension: send }));
+  try {
+    const { postMessage } = await import('../vendor/webview/lib/bridge');
+    const [part] = createStore({ type: 'text', text: 'Hello' });
+    const payload = { id: 1, method: 'POST', path: '/session/one/prompt_async', body: { parts: [part] } };
+    expect(postMessage({ type: 'api/request', payload })).toBe(true);
+    expect(send.mock.results[0]?.value).toEqual({
+      type: 'api/request',
+      payload: { ...payload, body: { parts: [{ type: 'text', text: 'Hello' }] } },
+    });
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});
 
 it.each([null, [], [{ info: { id: 'message-1' }, parts: [{ type: 'text', text: 'é ✓' }] }]])(
   'accepts JSON API response data from the Kotlin host: %j',
