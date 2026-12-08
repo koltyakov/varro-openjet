@@ -18,13 +18,14 @@ internal class OpenCodeV2SessionState(val directory: Path = Path.of(
     }
     private fun lock(id: String) = locks.computeIfAbsent(directory.resolve(id).toString()) { Any() }
     fun read(id: String): JsonObject = synchronized(lock(id)) { JsonJournal(path(id)).read(Json.obj()) }
-    fun update(id: String, patch: JsonObject, onlyIfMissing: String? = null, checkCancelled: () -> Unit = {}) = synchronized(lock(id)) {
+    fun update(id: String, patch: JsonObject, condition: (JsonObject) -> Boolean = { true },
+        checkCancelled: () -> Unit = {}) = synchronized(lock(id)) {
         checkCancelled()
         val release = NativeFileLock.acquire(path(id).resolveSibling("$id.json.lock"), checkCancelled,
             "Timed out waiting to update Varro session annotations")
         try {
             val value = read(id)
-            if (onlyIfMissing == null || !value.has(onlyIfMissing)) {
+            if (condition(value)) {
                 val time = (value.obj("time") ?: Json.obj()).deepCopy()
                 patch.obj("time")?.entrySet()?.forEach { time.add(it.key, it.value) }
                 patch.entrySet().forEach { value.add(it.key, it.value) }

@@ -90,6 +90,24 @@ class AttentionNotificationsTest {
         assertFalse(settings.notificationsSoundQuestion)
         assertFalse(settings.notificationsSoundCompleted)
         assertFalse(settings.notificationsSoundPlanReady)
+        assertFalse(settings.notificationsSoundBackgroundStuck)
+    }
+
+    @Test fun `stuck notifications fire once per episode and cancel before delivery on recovery`() {
+        val f = Fixture()
+        fun stuck() = f.event("session.status", Json.obj("sessionID" to "root", "status" to
+            Json.obj("type" to "busy", "background" to true, "backgroundStuck" to "Waiting for stdin")))
+        f.settings = AttentionNotifications.Settings(sounds = setOf(Kind.BACKGROUND_STUCK))
+        stuck()
+        f.status("busy")
+        assertNull(f.deliver())
+        stuck()
+        assertEquals("Background process may be stuck", f.deliver()?.message)
+        stuck()
+        assertNull(f.deliver(5000))
+        f.status("idle")
+        stuck()
+        assertTrue(f.deliver()?.sound == true)
     }
 
     @Test fun `batches mixed requests and completions with one sound and prioritizes the first chat`() {
@@ -128,7 +146,9 @@ class AttentionNotificationsTest {
             when (kind) {
                 Kind.PERMISSION -> { f.ask(kind); f.state.revealPermission("q") }
                 Kind.QUESTION -> f.ask(kind)
-                else -> f.finish()
+                Kind.BACKGROUND_STUCK -> f.event("session.status", Json.obj("sessionID" to "root",
+                    "status" to Json.obj("type" to "busy", "background" to true, "backgroundStuck" to "Waiting for stdin")))
+                Kind.COMPLETED, Kind.PLAN_READY -> f.finish()
             }
             val delivery = f.deliver()
             if (!native && !sound) assertNull(delivery)

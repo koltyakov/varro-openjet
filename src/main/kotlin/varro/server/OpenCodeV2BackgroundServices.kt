@@ -12,14 +12,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 internal class OpenCodeV2BackgroundServices(
     annotations: OpenCodeV2SessionState,
     private val work: OpenCodeV2BackgroundWork,
-    private val classify: ((JsonObject, String?, () -> Boolean) -> Boolean?)?,
+    private val classify: BackgroundClassifier?,
     private val changed: ((String, String?) -> Unit)?,
+    private val probe: ((JsonObject, String?, JsonObject?, () -> Boolean) -> BackgroundProbe)?,
 ) {
     private val log = logger<OpenCodeV2BackgroundServices>()
     private val state = OpenCodeV2SessionState(annotations.directory.resolve("background-services"))
     private val judgments = mutableMapOf<String, AtomicBoolean>()
     private val timers = mutableMapOf<String, ScheduledFuture<*>>()
-    private val manual = mutableSetOf<String>()
+    private val seen = mutableSetOf<String>()
+    private val reasons = mutableMapOf<String, String>()
     private var worker: ScheduledThreadPoolExecutor? = null
 
     private fun executor(): ScheduledThreadPoolExecutor = worker ?: ScheduledThreadPoolExecutor(4) { runnable ->
@@ -28,50 +30,77 @@ internal class OpenCodeV2BackgroundServices(
 
     fun read(sessionID: String) = state.read(sessionID)
 
-    fun review(shell: JsonObject, directory: String?, saved: JsonObject) {
+    @Synchronized fun stuckReason(sessionID: String) = work.shellIDs(sessionID).firstNotNullOfOrNull(reasons::get)
+
+    @Synchronized fun review(shell: JsonObject, directory: String?, saved: JsonObject) {
         val id = shell.str("id") ?: return
         val sessionID = shell.obj("metadata").str("sessionID") ?: return
         if (shell.str("status") != "running") return
-        if (saved.bool("manual:$id") == true || (saved.bool(id) != null && saved.obj("review:$id") == null)) {
+        val manual = saved.bool("manual:$id") == true
+        val service = saved.bool(id) == true
+        val reason = saved.obj("stuck:$id").text("reason")
+        if (service || reason == null) reasons.remove(id) else reasons[id] = reason
+        if (manual && service || !manual && saved.bool(id) != null && saved.obj("review:$id") == null) {
             cancel(id)
             return
         }
-        schedule(shell, sessionID, directory, saved.obj("review:$id").long("next"))
-    }
-
-    @Synchronized private fun schedule(shell: JsonObject, sessionID: String, directory: String?, next: Long?) {
         val classifier = classify ?: return
-        val id = shell.str("id") ?: return
-        if (id in judgments || id in manual) return
+        if (id in judgments) return
         val now = System.currentTimeMillis()
-        if (next != null && next > now) { queue(id, sessionID, directory, next); return }
+        val started = shell.obj("time").long("started") ?: now
+        val longJob = now - started >= 30 * 60_000
+        val reviewNow = id !in seen && probe != null && !service && longJob
+        val next = saved.obj("review:$id").long("next")
+        if (!reviewNow && next != null && next > now) {
+            seen.add(id)
+            queue(id, sessionID, directory, next)
+            return
+        }
         if (judgments.size >= 4) { queue(id, sessionID, directory, now + 20_000); return }
+        seen.add(id)
         timers.remove(id)?.cancel(false)
         val cancelled = AtomicBoolean(false)
         judgments[id] = cancelled
         executor().execute {
             try {
-                val service = try { classifier(shell, directory, cancelled::get) } catch (failure: Exception) {
+                val sample = probe?.takeUnless { service }?.let { inspect ->
+                    runCatching { inspect(shell, directory, saved.obj("probe:$id"), cancelled::get) }.getOrDefault(BackgroundProbe(null))
+                }
+                val verdict = try {
+                    if ((!manual || sample?.evidence != null) && !cancelled.get())
+                        classifier(shell, directory, sample?.evidence, cancelled::get) else null
+                } catch (failure: Exception) {
                     if (!cancelled.get()) log.warn("Background process classification failed; preserving its wait setting", failure)
                     null
                 }
-                val reviewAt = nextReviewAt(shell.obj("time").long("started") ?: now, System.currentTimeMillis())
-                var notify = false
-                synchronized(this) {
-                    if (!cancelled.get() && id !in manual && work.hasShell(id)) {
-                        val patch = Json.obj("review:$id" to Json.obj("next" to reviewAt))
-                        if (service != null) patch.addProperty(id, service)
-                        state.update(sessionID, patch, onlyIfMissing = "manual:$id") {
-                            if (cancelled.get()) throw java.util.concurrent.CancellationException()
-                        }
-                        val saved = state.read(sessionID)
-                        if (!cancelled.get() && saved.bool("manual:$id") != true) {
-                            val previous = work.serviceCount(sessionID)
-                            saved.bool(id)?.let { work.setService(id, it) }
-                            queue(id, sessionID, directory, reviewAt)
-                            notify = previous != work.serviceCount(sessionID)
-                        }
+                val reviewed = System.currentTimeMillis()
+                val scheduled = nextReviewAt(started, reviewed)
+                val reviewAt = if (longJob && sample?.baseline == true)
+                    minOf(scheduled, reviewed + BackgroundProbe.MIN_QUIET_MS) else scheduled
+                val patch = Json.obj("review:$id" to Json.obj("next" to reviewAt))
+                if (!manual && verdict != null) patch.addProperty(id, verdict.service)
+                if (sample != null) patch.add("probe:$id", sample.sample)
+                if ((!manual && (verdict?.service ?: service)) || sample?.active == true)
+                    patch.add("stuck:$id", null)
+                else if (sample?.evidence != null && verdict != null)
+                    patch.add("stuck:$id", verdict.stuck?.let { Json.obj("reason" to it) })
+                val notify = synchronized(this) {
+                    if (cancelled.get() || !work.hasShell(id)) return@execute
+                    // Recheck the choice under the shared file lock: another window may have detached this shell.
+                    state.update(sessionID, patch, condition = { current ->
+                        (current.bool("manual:$id") == true) == manual && (!manual || current.bool(id) == false)
+                    }) {
+                        if (cancelled.get()) throw java.util.concurrent.CancellationException()
                     }
+                    val current = state.read(sessionID)
+                    val previous = work.serviceCount(sessionID)
+                    val previousReason = stuckReason(sessionID)
+                    current.bool(id)?.let { work.setService(id, it) }
+                    val updated = current.obj("stuck:$id").text("reason")
+                    if (updated == null) reasons.remove(id) else reasons[id] = updated
+                    if (!(current.bool("manual:$id") == true && current.bool(id) == true))
+                        queue(id, sessionID, directory, reviewAt)
+                    previous != work.serviceCount(sessionID) || previousReason != stuckReason(sessionID)
                 }
                 if (notify) changed?.invoke(sessionID, directory)
             } catch (failure: Exception) {
@@ -87,21 +116,26 @@ internal class OpenCodeV2BackgroundServices(
 
     @Synchronized fun setService(shell: JsonObject, sessionID: String, directory: String?, service: Boolean, checkCancelled: () -> Unit) {
         val id = shell.str("id") ?: error("Invalid background process ID")
-        manual.add(id)
         cancel(id)
         work.observe("shell.created", Json.obj("info" to shell), directory)
         try {
-            state.update(sessionID, Json.obj(id to service, "manual:$id" to true), checkCancelled = checkCancelled)
+            val patch = Json.obj(id to service, "manual:$id" to true)
+            if (service) { patch.add("stuck:$id", null); patch.add("probe:$id", null) }
+            state.update(sessionID, patch, checkCancelled = checkCancelled)
         } catch (failure: Exception) {
-            manual.remove(id)
             queue(id, sessionID, directory, System.currentTimeMillis() + 60_000)
             throw failure
         }
         work.setService(id, service)
+        if (service) reasons.remove(id) else {
+            val now = System.currentTimeMillis()
+            val next = nextReviewAt(shell.obj("time").long("started") ?: now, now)
+            queue(id, sessionID, directory, next)
+        }
     }
 
     @Synchronized private fun queue(id: String, sessionID: String, directory: String?, next: Long) {
-        if (classify == null || id in timers || id in manual) return
+        if (classify == null || id in timers) return
         timers[id] = executor().schedule({
             synchronized(this) { timers.remove(id) }
             try { changed?.invoke(sessionID, directory) } catch (failure: Exception) {
@@ -111,14 +145,20 @@ internal class OpenCodeV2BackgroundServices(
         }, maxOf(0L, next - System.currentTimeMillis()), TimeUnit.MILLISECONDS)
     }
 
-    @Synchronized fun cancel(id: String) {
+    @Synchronized fun forget(id: String) {
+        cancel(id)
+        reasons.remove(id)
+        seen.remove(id)
+    }
+
+    private fun cancel(id: String) {
         judgments.remove(id)?.set(true)
         timers.remove(id)?.cancel(false)
     }
 
     @Synchronized fun reset() {
         judgments.values.forEach { it.set(true) }; judgments.clear()
-        timers.values.forEach { it.cancel(false) }; timers.clear(); manual.clear()
+        timers.values.forEach { it.cancel(false) }; timers.clear(); seen.clear(); reasons.clear()
         worker?.shutdownNow(); worker = null
     }
 

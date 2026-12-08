@@ -131,6 +131,7 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
     var notificationsSoundQuestion: Boolean = false
     var notificationsSoundCompleted: Boolean = false
     var notificationsSoundPlanReady: Boolean = false
+    var notificationsSoundBackgroundStuck: Boolean = false
 
     // --- commit message -------------------------------------------------------
 

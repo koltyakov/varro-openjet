@@ -1,6 +1,7 @@
 package varro.server
 
 import com.google.gson.JsonElement
+import com.google.gson.JsonObject
 import com.intellij.openapi.diagnostic.logger
 import varro.protocol.Json
 import varro.protocol.asObjectOrNull
@@ -97,9 +98,22 @@ class OpenCodeTransport(
         private set
     @Volatile var healthFailure: String? = null
         private set
+    @Volatile internal var backgroundJudgeModel: (JsonObject?, RequestOptions) -> JsonObject? = { model, _ -> model }
+    @Volatile private var localServerCandidate: Pair<String, Long>? = null
     private val v2 = OpenCodeV2Adapter(::performRequest,
         sessionStateDirectory?.let(::OpenCodeV2SessionState) ?: OpenCodeV2SessionState(),
-        BackgroundProcessJudge(::request)::classify, ::publishBackgroundStatus)
+        BackgroundProcessJudge({ model, options -> backgroundJudgeModel(model, options) }, ::request)::classify,
+        ::publishBackgroundStatus, ::sampleShell)
+
+    private fun sampleShell(pid: Long): List<ProcessSample>? {
+        val (url, candidate) = localServerCandidate ?: return null
+        val uri = URI(url)
+        if (url != getUrl() || uri.host !in setOf("127.0.0.1", "localhost", "[::1]") ||
+            System.getProperty("os.name").startsWith("Windows")) return null
+        if (ProcessIdentity().listeners(uri.port).singleOrNull() != candidate) return null
+        return sampleBackgroundTree(pid, candidate)
+    }
+
     internal val savedPermissions = OpenCodeSavedPermissions({ apiVersion }, initialSavedPermissions, persistSavedPermissions, getUrl, ::request)
 
     private fun publishBackgroundStatus(sessionID: String, directory: String?) {
@@ -115,7 +129,7 @@ class OpenCodeTransport(
         emitEvent(event)
     }
 
-    fun resetProtocol() { apiVersion = 1; v2.reset(); savedPermissions.reset() }
+    fun resetProtocol() { apiVersion = 1; localServerCandidate = null; v2.reset(); savedPermissions.reset() }
 
     private val client: HttpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(10))
@@ -397,12 +411,13 @@ class OpenCodeTransport(
             }
         }
         var failure: String? = null
+        val url = getUrl()
         for (path in listOf("/api/info", "/api/status", HEALTH_PATH)) {
             checkCurrent()
             val remaining = java.util.concurrent.TimeUnit.NANOSECONDS.toMillis(deadline - System.nanoTime())
             if (remaining <= 0) break
             val health = runCatching {
-                val builder = HttpRequest.newBuilder(URI.create("${getUrl()}$path")).timeout(Duration.ofMillis(minOf(HEALTH_TIMEOUT_MS, remaining))).GET()
+                val builder = HttpRequest.newBuilder(URI.create("$url$path")).timeout(Duration.ofMillis(minOf(HEALTH_TIMEOUT_MS, remaining))).GET()
                 getAuthorization()?.let { builder.header("Authorization", it) }
                 val response = await(client.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofInputStream()))
                 val text = response.body().use { body ->
@@ -433,10 +448,16 @@ class OpenCodeTransport(
                 }
                 null
             }
-            if (health != null) { v2.setServerVersion(if (apiVersion == 2) health.version else null); healthFailure = null; return health }
+            if (health != null) {
+                localServerCandidate = health.pid?.takeIf { apiVersion == 2 }?.let { url to it }
+                v2.setServerVersion(if (apiVersion == 2) health.version else null)
+                healthFailure = null
+                return health
+            }
             // Never bypass explicit credential rejection with another health route.
             if (failure != null) break
         }
+        localServerCandidate = null
         healthFailure = failure
         return HealthInfo(false)
     }

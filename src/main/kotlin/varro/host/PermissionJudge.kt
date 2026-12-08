@@ -13,12 +13,14 @@ class PermissionJudge(
     private val native: NativeDecisions? = null,
     private val apiVersion: () -> Int = { 1 },
     private val readShellConfig: (String) -> JsonElement? = { request("GET", "/config", null, 2000) },
+    private val chatReviewer: ((JsonObject?) -> JsonObject?)? = null,
 ) {
     /** Display the configured reviewer even when its experimental Models section is hidden. */
     fun model(fallback: JsonObject? = null): JsonObject? =
         native?.model ?: jev?.model ?: judgeModel(fallback)
 
     private fun judgeModel(fallback: JsonObject?): JsonObject? {
+        if (chatReviewer != null) return chatReviewer.invoke(fallback)
         val configured = configuredModel().trim()
         val selection = configured.ifEmpty {
             request("GET", "/config", null, 3000).asObjectOrNull().str("small_model").orEmpty()

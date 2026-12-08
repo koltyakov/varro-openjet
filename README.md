@@ -52,7 +52,7 @@ Open **Settings > Tools > Varro** for server startup, models, fonts and chat opt
 - In V2 Claude Agent chats, shell steps list the changed files named in the command separately from other files changed during the same step. Expand a file to see its diff when local OpenCode snapshots are available. An attached server shows paths only.
 - Permission mode starts at `auto`. `default` follows OpenCode's rules; `full` allows actions without confirmation. Use **Permissions > Rejected-permission guidance** to keep the built-in instructions, write your own, or omit them.
 - **Permissions > Decision model** selects one reviewer for Auto mode: a direct TypeSafe Jev route such as `typesafe/jev-latest`, or an OpenCode-hosted decision model. Reviewer failures fall back to the chat model judge. Permission details and prior rejection feedback go to the selected reviewer.
-- Notifications are off by default. Enable desktop alerts or sounds under **Notifications**.
+- Notifications are off by default. Under **Notifications**, you can enable desktop alerts or a sound when a background process the chat is waiting for may be stuck. The warning leaves the process running.
 - To share model preferences across JetBrains IDEs, open **Shared OpenJet settings** and choose **Use this IDE's settings to initialize sharing**. Appearance and session selections stay local.
 
 ### Database context

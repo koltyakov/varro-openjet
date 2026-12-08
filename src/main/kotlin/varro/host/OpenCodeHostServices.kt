@@ -71,6 +71,7 @@ class OpenCodeHostServices(
     }
 
     fun dispose() {
+        server.transport.backgroundJudgeModel = { model, _ -> model }
         promptCompletion.invalidate()
         followups.close()
         providerQuotas.close()
@@ -406,6 +407,7 @@ class OpenCodeHostServices(
 
     private val judge = PermissionJudge(
         configuredModel = { settings.chatAutoApproveModel },
+        chatReviewer = { model -> chatReviewerModel(model, RequestOptions(timeoutMs = 3000)) },
         request = { method, path, body, timeout ->
             server.transport.request(method, path, body, RequestOptions(timeoutMs = timeout)).data
         },
@@ -426,6 +428,23 @@ class OpenCodeHostServices(
             server.transport.request("GET", "/config", options = options.copy(directory = directory)).data
         },
     )
+
+    init {
+        server.transport.backgroundJudgeModel = ::chatReviewerModel
+    }
+
+    private fun chatReviewerModel(owning: JsonObject?, options: RequestOptions): JsonObject? {
+        ChatReviewerModel.route(settings.chatAutoApproveModel)?.let { return it }
+        fun read(path: String) = runCatching {
+            server.transport.request("GET", path, options = options).data.asObjectOrNull()
+        }.getOrNull()
+        ChatReviewerModel.route(read("/config").str("small_model"))?.let { return it }
+        return ChatReviewerModel.fromCatalog(read("/config/providers"), owning) {
+            options.checkCancelled()
+            val status = providerQuotas.get("openai", null, options.directory)
+            status.str("status") == "available" && status.text("planName")?.trim()?.lowercase() in setOf("pro 5x", "pro 20x")
+        }
+    }
 
     override fun judgePermission(body: JsonElement?): JsonObject = judge.judge(body)
 

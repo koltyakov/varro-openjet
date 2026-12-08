@@ -69,6 +69,7 @@ internal class ProjectNotifications(
         if (settings.notificationsSoundQuestion) add(AttentionNotifications.Kind.QUESTION)
         if (settings.notificationsSoundCompleted) add(AttentionNotifications.Kind.COMPLETED)
         if (settings.notificationsSoundPlanReady) add(AttentionNotifications.Kind.PLAN_READY)
+        if (settings.notificationsSoundBackgroundStuck) add(AttentionNotifications.Kind.BACKGROUND_STUCK)
     })
 
     private fun inScope(id: String): Boolean? {

@@ -141,9 +141,9 @@ class OpenCodeV2BackgroundProcessTest {
             "/api/session/active" -> Json.obj()
             "/api/shell" -> listOf(shell())
             else -> shell()
-        })) }, state, { _, _, _ ->
+        })) }, state, { _, _, _, _ ->
             started.countDown()
-            try { release.await(5, TimeUnit.SECONDS); true } finally { finished.countDown() }
+            try { release.await(5, TimeUnit.SECONDS); BackgroundVerdict(true) } finally { finished.countDown() }
         })
         try {
             val initial = native.request("GET", "/session/status", null, RequestOptions()).data.asObjectOrNull().obj("ses_one")
@@ -165,7 +165,7 @@ class OpenCodeV2BackgroundProcessTest {
             "/api/session/active" -> Json.obj()
             "/api/shell" -> listOf(shell(command = "npm run dev"))
             else -> shell()
-        })) }, OpenCodeV2SessionState(temporary.newFolder().toPath()), { _, _, _ -> true }, { _, _ -> changed.countDown() })
+        })) }, OpenCodeV2SessionState(temporary.newFolder().toPath()), { _, _, _, _ -> BackgroundVerdict(true) }, { _, _ -> changed.countDown() })
         try {
             native.request("GET", "/session/status", null, RequestOptions())
             assertTrue(changed.await(2, TimeUnit.SECONDS))
@@ -190,7 +190,7 @@ class OpenCodeV2BackgroundProcessTest {
                 else -> error("Unexpected request $path")
             })
         }
-        assertEquals(true, judge.classify(shell(), "/one") { false })
+        assertEquals(BackgroundVerdict(true), judge.classify(shell(), "/one") { false })
         assertEquals("test", generated.obj("model").str("id"))
         assertEquals("fast", generated.obj("model").str("variant"))
         assertEquals(listOf("GET /api/session/ses_one", "GET /openapi.json", "POST /api/experimental/generate"), calls)
@@ -200,8 +200,9 @@ class OpenCodeV2BackgroundProcessTest {
             verdict = invalid
             assertNull(judge.classify(shell(), "/one") { false })
         }
-        verdict = "{\"blocking\":true}"
-        assertEquals(false, judge.classify(shell(), "/one") { false })
+        verdict = """{"blocking":true,"stuck":true,"reason":"  Waiting\n for stdin "}"""
+        assertEquals(BackgroundVerdict(false), judge.classify(shell(), "/one") { false })
+        assertEquals(BackgroundVerdict(false, "Waiting for stdin"), judge.classify(shell(), "/one", Json.obj("quietSeconds" to 300)) { false })
         assertEquals(300000L, OpenCodeV2BackgroundServices.nextReviewAt(0, 0))
         assertEquals(600000L, OpenCodeV2BackgroundServices.nextReviewAt(0, 300000))
         assertEquals(3600000L, OpenCodeV2BackgroundServices.nextReviewAt(0, 1800000))
@@ -210,13 +211,70 @@ class OpenCodeV2BackgroundProcessTest {
     @Test fun `conditional annotation update preserves another editor manual choice`() {
         val state = OpenCodeV2SessionState(temporary.newFolder().toPath())
         state.update("ses_one", Json.obj("shell_one" to false, "manual:shell_one" to true))
-        state.update("ses_one", Json.obj("shell_one" to true), onlyIfMissing = "manual:shell_one")
+        state.update("ses_one", Json.obj("shell_one" to true), condition = { !it.has("manual:shell_one") })
         assertEquals(false, state.read("ses_one").bool("shell_one"))
         val cancelled = AtomicBoolean(true)
         assertThrows(CancellationException::class.java) {
             state.update("ses_one", Json.obj("shell_one" to true)) { if (cancelled.get()) throw CancellationException() }
         }
         assertEquals(false, state.read("ses_one").bool("shell_one"))
+    }
+
+    @Test fun `old explicit wait reviews bounded evidence on restart and service clears the warning`() {
+        val state = OpenCodeV2SessionState(temporary.newFolder().toPath())
+        val choices = OpenCodeV2SessionState(state.directory.resolve("background-services"))
+        choices.update("ses_one", Json.obj("manual:shell_one" to true, "shell_one" to false,
+            "review:shell_one" to Json.obj("next" to System.currentTimeMillis() + 600_000)))
+        val changed = CountDownLatch(1)
+        val reads = mutableListOf<String>()
+        val options = RequestOptions(directory = "/one")
+        val tree = listOf(ProcessSample(42, 3, "S", 300_000, 40, "npm test"))
+        val adapter = OpenCodeV2Adapter({ method, path, _, _ ->
+            assertEquals("GET", method)
+            val data: Any = when (path.substringBefore('?')) {
+                "/api/session/active" -> Json.obj()
+                "/api/shell" -> listOf(shell())
+                "/api/shell/shell_one" -> shell()
+                "/api/shell/shell_one/output" -> {
+                    reads += path
+                    Json.obj("cursor" to 5000, "size" to 5000, "truncated" to false, "output" to "Password:")
+                }
+                else -> error(path)
+            }
+            OpenCodeResponse(Json.obj("data" to data))
+        }, state, { _, _, evidence, _ ->
+            assertEquals(300L, evidence.long("quietSeconds"))
+            assertEquals("Password:", evidence.str("outputTail"))
+            BackgroundVerdict(false, "Waiting for stdin")
+        }, { _, _ -> changed.countDown() }, { tree })
+        try {
+            fun status() = adapter.request("GET", "/session/status", null, options).data.asObjectOrNull().obj("ses_one")
+            status()
+            assertTrue(changed.await(3, TimeUnit.SECONDS))
+            assertEquals("Waiting for stdin", status().str("backgroundStuck"))
+            assertEquals("Waiting for stdin", adapter.request("GET", "/session/ses_one/background-process", null, options)
+                .data!!.asJsonArray[0].asJsonObject.str("stuck"))
+            assertNotNull(choices.read("ses_one").obj("probe:shell_one"))
+            assertEquals(listOf("cursor=0&limit=1", "cursor=904&limit=4096"), reads.map { it.substringAfter('?').substringBefore("&location") })
+            adapter.request("PATCH", "/session/ses_one/background-process/shell_one", Json.obj("service" to true), options)
+            assertNull(status().str("backgroundStuck"))
+            assertNull(choices.read("ses_one").obj("probe:shell_one"))
+            assertNull(choices.read("ses_one").obj("stuck:shell_one"))
+        } finally { adapter.reset() }
+    }
+
+    @Test fun `changed output CPU or children invalidate quiet evidence`() {
+        val tree = listOf(ProcessSample(42, 1, "S", 600_000, 0, "test"))
+        val baseline = BackgroundProbe.compare(tree, 12, "", null, 1_000_000).sample
+        for ((sample, bytes) in listOf(tree to 13L, tree.map { it.copy(cpuMs = 60_000) } to 12L,
+                tree.map { it.copy(pid = 43) } to 12L)) {
+            val result = BackgroundProbe.compare(sample, bytes, "", baseline, 1_300_000)
+            assertTrue(result.active)
+            assertNull(result.evidence)
+        }
+        assertEquals(1000L, psDuration("0:01.00"))
+        assertEquals(93_784_000L, psDuration("1-02:03:04"))
+        assertNull(sampleBackgroundTree(ProcessHandle.current().pid(), ProcessHandle.current().pid()))
     }
 
     @Test fun `supported process stop route retains tracking on failure and clears it on success`() {

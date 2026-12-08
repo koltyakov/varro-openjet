@@ -110,6 +110,7 @@ import { getPendingMeasuredEntranceHeight } from '../lib/measured-entrance';
 import { modelSupportsReasoning } from '../lib/model-capabilities';
 import { createRecordSnapshots } from '../lib/record-snapshots';
 import { navArrowDownIcon, xmarkIcon } from '../lib/ui-icons';
+import { findStuckBackgroundReason } from '../lib/background-session-status';
 import { STORAGE_KEYS, readStored, writeStored } from '../lib/state-storage';
 import { formatLabelWithProvider, formatModelName, formatVariantLabel } from '../lib/format';
 import {
@@ -1099,6 +1100,9 @@ export function MessageList() {
       equals: (a, b) =>
         a?.command === b?.command && a?.kind === b?.kind && a?.sessionID === b?.sessionID,
     }
+  );
+  const backgroundWorkStuck = createMemo(() =>
+    findStuckBackgroundReason(backgroundScopeIds(), state.sessionStatus)
   );
   const activePermissionReviewInFlight = createMemo(() => {
     const sessionId = state.activeSessionId;
@@ -8750,9 +8754,10 @@ export function MessageList() {
         for (const cleanup of cleanups.toReversed()) cleanup();
       };
     cleanups.push(
-      onBeforeMessageListScrollToBottom((targetMessageId) =>
+      onBeforeMessageListScrollToBottom((targetMessageId, options) =>
         untrack(() => {
           scrollRequestInputEpoch = directScrollInputEpoch;
+          immediateScrollRequest = !targetMessageId && !!options?.immediate;
           const sessionId = state.activeSessionId;
           if (
             !targetMessageId ||
@@ -9644,6 +9649,9 @@ export function MessageList() {
 
   let previousScrollRequestKey: number | undefined;
   let scrollRequestInputEpoch = directScrollInputEpoch;
+  // The before-request listener records the option; the key keeps it with a deferred request.
+  let immediateScrollRequest = false;
+  let immediateScrollRequestKey: number | null = null;
   createEffect(
     () => ({
       sessionId: state.activeSessionId,
@@ -9657,6 +9665,10 @@ export function MessageList() {
       if (previousRequestKey === undefined) return;
       if (!sessionId || !containerRef) return;
       const requestChanged = requestKey !== previousRequestKey;
+      if (requestChanged) {
+        immediateScrollRequestKey = immediateScrollRequest ? requestKey : null;
+        immediateScrollRequest = false;
+      }
       if (!requestChanged && deferredScrollToBottomRequestKey !== requestKey) return;
       if (scrollRequestInputEpoch !== directScrollInputEpoch) return;
       invalidatePendingHistoryRestoration(sessionId);
@@ -9704,6 +9716,12 @@ export function MessageList() {
       }
       setAutoScroll(true);
       if (!targetMessageId) {
+        if (immediateScrollRequestKey === requestKey) {
+          // Reopening the active chat lands like a session open: rows measured after the jump
+          // snap to the bottom until the follower settles instead of easing into view.
+          immediateScrollRequestKey = null;
+          bottomFollowResumePending = true;
+        }
         performScroll({ force: true, immediate: true });
         startFollowLoop(sessionId);
         return;
@@ -12431,6 +12449,7 @@ export function MessageList() {
                   waitingCommand={backgroundWorkLead()?.command}
                   waitingKind={backgroundWorkLead()?.kind}
                   waitingSessionID={backgroundWorkLead()?.sessionID}
+                  waitingStuck={backgroundWorkStuck()}
                   waitingSubagents={runningSubagentTitles()}
                   turnStartedAt={loadingTurnStartedAt()}
                   elapsedStartedAt={loadingElapsedStartedAt()}

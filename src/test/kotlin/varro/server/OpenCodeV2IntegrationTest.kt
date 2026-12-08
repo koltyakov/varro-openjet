@@ -351,6 +351,12 @@ class OpenCodeV2IntegrationTest {
             val processOptions = RequestOptions(directory = workspace.toString())
             try {
                 assertEquals("running", shell.str("status"))
+                if (!System.getProperty("os.name").startsWith("Windows") && OpenCodeCli.compareVersions(version, "2.4.6") >= 0) {
+                    val pid = requireNotNull(shell.long("pid"))
+                    val samples = sampleBackgroundTree(pid, transport.readHealthInfo().pid)
+                    assertTrue("Expected the fixture shell under the released server PID", samples?.any { it.pid == pid } == true)
+                    assertNull(sampleBackgroundTree(pid, pid))
+                }
                 assertTrue(transport.request("GET", "/session/$id/background-process", options = processOptions).data.asArrayOrNull()!!.any {
                     it.asObjectOrNull().str("id") == shellID
                 })
@@ -594,6 +600,7 @@ class OpenCodeV2IntegrationTest {
             assertFalse(transport.request("GET", "/session").data!!.asJsonArray.any { it.asObjectOrNull().str("id") == id })
             if (OpenCodeCli.compareVersions(version, "2.0.32") >= 0) verifyAttachedQuotaCredentials(transport, root)
             if (OpenCodeCli.compareVersions(version, "2.3.0") >= 0) verifyTransferredWorktree(transport, root)
+            if (OpenCodeCli.compareVersions(version, "2.4.3") >= 0) verifyPrimaryModelRouting(transport, root, providerInputs)
         } finally {
             streamGate.getAndSet(null)?.countDown()
             transport.dispose()
@@ -606,6 +613,45 @@ class OpenCodeV2IntegrationTest {
             provider.stop(0)
             providerExecutor.shutdownNow()
         }
+    }
+
+    private fun verifyPrimaryModelRouting(transport: OpenCodeTransport, root: java.nio.file.Path, requests: List<com.google.gson.JsonObject>) {
+        val workspace = Files.createDirectory(root.resolve("routed-workspace"))
+        val plugin = Files.createDirectory(root.resolve("fixture-model-router"))
+        Files.writeString(plugin.resolve("package.json"), """{"private":true,"type":"module"}""")
+        Files.writeString(plugin.resolve("server.js"), """
+            export default { id: "fixture-model-router", async setup(ctx) {
+              await ctx.session.hook("experimental.model.resolve", event => {
+                if (event.kind === "primary" && event.model.id === "fixture")
+                  event.model = {providerID: "fixture", id: "routed", variant: "high"};
+              }, {providerID: "fixture"});
+            }};
+        """.trimIndent())
+        fun model(effort: String) = Json.obj("name" to "Fixture $effort", "limit" to Json.obj("context" to 32000, "output" to 1000),
+            "variants" to listOf(Json.obj("id" to effort, "body" to Json.obj("reasoning_effort" to effort))))
+        Files.writeString(workspace.resolve("opencode.json"), Json.stringify(Json.obj(
+            "plugins" to listOf(Json.obj("package" to plugin.toString())),
+            "providers" to Json.obj("fixture" to Json.obj("models" to Json.obj("fixture" to model("low"), "routed" to model("high")))))))
+        val options = RequestOptions(directory = workspace.toString())
+        val selected = Json.obj("providerID" to "fixture", "modelID" to "fixture", "variant" to "low")
+        val session = transport.request("POST", "/session", Json.obj("title" to "Routing fixture", "model" to selected), options).data.asObjectOrNull()
+        val id = requireNotNull(session.text("id"))
+        try {
+            transport.request("POST", "/session/$id/prompt_async",
+                Json.obj("parts" to listOf(Json.obj("type" to "text", "text" to "Reply without tools."))), options)
+            waitFor("Routed model and variant were missing from projected history") {
+                transport.request("GET", "/session/$id/message", options = options).data.asArrayOrNull()!!.any {
+                    val info = it.asObjectOrNull().obj("info")
+                    info.str("role") == "assistant" && info.str("modelID") == "routed" && info.str("variant") == "high"
+                }
+            }
+            assertTrue(requests.any { it.str("model") == "routed" && it.str("reasoning_effort") == "high" })
+            val stored = transport.request("GET", "/session/$id", options = options).data.asObjectOrNull().obj("model")
+            selected.entrySet().forEach { assertEquals(it.value, stored?.get(it.key)) }
+            val before = requests.size
+            transport.request("POST", "/api/session/$id/generate", Json.obj("prompt" to "Side question"), options)
+            assertTrue(requests.drop(before).any { it.str("model") == "fixture" && it.str("reasoning_effort") == "low" })
+        } finally { transport.request("DELETE", "/session/$id", options = options) }
     }
 
     private fun verifyTransferredWorktree(transport: OpenCodeTransport, root: java.nio.file.Path) {

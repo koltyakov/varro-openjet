@@ -13,8 +13,9 @@ import java.util.concurrent.ConcurrentHashMap
 internal class OpenCodeV2Adapter(
     private val wire: (String, String, JsonElement?, RequestOptions) -> OpenCodeResponse,
     private val annotations: OpenCodeV2SessionState = OpenCodeV2SessionState(),
-    classifyBackgroundProcess: ((JsonObject, String?, () -> Boolean) -> Boolean?)? = null,
+    classifyBackgroundProcess: BackgroundClassifier? = null,
     private val backgroundChanged: ((String, String?) -> Unit)? = null,
+    private val sampleTree: ((Long) -> List<ProcessSample>?)? = null,
 ) {
     private val permissions = ConcurrentHashMap<String, String>()
     private val forms = ConcurrentHashMap<String, JsonObject>()
@@ -31,7 +32,24 @@ internal class OpenCodeV2Adapter(
     private val backgroundWork = OpenCodeV2BackgroundWork()
     private val backgroundJobs = OpenCodeV2BackgroundJobs()
     private var backgroundGeneration = 0L
-    private val backgroundServices = OpenCodeV2BackgroundServices(annotations, backgroundWork, classifyBackgroundProcess, backgroundChanged)
+    private val backgroundServices = OpenCodeV2BackgroundServices(annotations, backgroundWork, classifyBackgroundProcess,
+        backgroundChanged, if (sampleTree == null) null else ::probeProcess)
+
+    private fun probeProcess(shell: JsonObject, directory: String?, previous: JsonObject?, cancelled: () -> Boolean): BackgroundProbe {
+        val tree = shell.long("pid")?.let { sampleTree?.invoke(it) }?.takeIf { it.isNotEmpty() } ?: return BackgroundProbe(null)
+        val options = RequestOptions(directory = directory, isCancelled = cancelled, maxResponseBytes = 64 * 1024, timeoutMs = 2000)
+        val endpoint = "/api/shell/${encode(requireNotNull(shell.str("id")))}/output"
+        fun read(cursor: Long, limit: Int): JsonObject? {
+            val output = request("GET", "$endpoint?cursor=$cursor&limit=$limit", null, options).data.asObjectOrNull().obj("data")
+            val size = output.num("size") ?: return null
+            val end = output.num("cursor") ?: return null
+            return output?.takeIf { size in 0.0..9_007_199_254_740_991.0 && size % 1 == 0.0 &&
+                end in 0.0..size && end % 1 == 0.0 && it.bool("truncated") != null && it.str("output") != null }
+        }
+        val size = read(0, 1).long("size") ?: return BackgroundProbe(null)
+        val tail = read(maxOf(0, size - 4096), 4096) ?: return BackgroundProbe(null)
+        return BackgroundProbe.compare(tree, tail.long("size")!!, tail.str("output")!!.takeLast(4096), previous, System.currentTimeMillis())
+    }
     @Volatile private var apiCapabilities: OpenCodeApiCapabilities? = null
     @Volatile private var nativeModelExclusions = false
     @Volatile private var nativeChatCatalog = false
@@ -58,7 +76,7 @@ internal class OpenCodeV2Adapter(
         val data = event.obj("data") ?: return emptyList()
         childTasks.observe(type, data)
         val stepPart = stepFiles.observe(type, data, event.long("created"))
-        if (type in setOf("shell.exited", "shell.deleted")) data.str("id")?.let(backgroundServices::cancel)
+        if (type in setOf("shell.exited", "shell.deleted")) data.str("id")?.let(backgroundServices::forget)
         backgroundWork.observe(type, data, event.obj("location").str("directory"))
         val sessionID = data.str("sessionID")
         val context = sessionID?.let { id -> contexts.compute(id) { _, old -> (old?.deepCopy() ?: Json.obj()).apply {
@@ -90,6 +108,7 @@ internal class OpenCodeV2Adapter(
             work?.kind?.let { addProperty("backgroundKind", it) }
             work?.childSessionID?.let { addProperty("backgroundSessionID", it) }
             addProperty("backgroundServices", sessionID?.let(backgroundWork::serviceCount) ?: 0)
+            sessionID?.let(backgroundServices::stuckReason)?.let { addProperty("backgroundStuck", it) }
         })
         if (stepPart == null || projected.isEmpty()) return projected
         return listOf(Json.obj("id" to "${event.str("id")}:step-files", "type" to "message.part.updated",
@@ -201,7 +220,8 @@ internal class OpenCodeV2Adapter(
                     add(id, status(id, "busy"))
                 }
                 waiting.forEach { id -> add(id, status(id, "busy").apply {
-                    addProperty("background", true)
+                     addProperty("background", true)
+                    backgroundServices.stuckReason(id)?.let { addProperty("backgroundStuck", it) }
                     backgroundWork.startedAt(id)?.let { addProperty("backgroundStartedAt", it) }
                     val work = backgroundWork.describe(id)
                     work.command?.let { addProperty("backgroundCommand", it) }
@@ -334,6 +354,8 @@ internal class OpenCodeV2Adapter(
                         for (key in listOf("id", "status", "cwd", "pid", "exit", "signal", "time")) if (shell.hasNonNull(key)) add(key, shell.get(key))
                         addProperty("command", shell.str("command")?.take(16 * 1024).orEmpty())
                         if (choices.bool(shell.str("id").orEmpty()) == true) addProperty("service", true)
+                        else if (shell.str("status") == "running")
+                            choices.obj("stuck:${shell.str("id")}").text("reason")?.let { addProperty("stuck", it) }
                     }
                 })
             }
@@ -350,7 +372,7 @@ internal class OpenCodeV2Adapter(
                 if (method == "DELETE") {
                     // Released V2 APIs do not support silent cancellation; deletion may notify the owning session.
                     raw("DELETE", scoped(target))
-                    backgroundServices.cancel(shellID)
+                    backgroundServices.forget(shellID)
                     backgroundWork.observe("shell.deleted", Json.obj("id" to shellID), directory)
                     notifyBackgroundChange(id, directory)
                     return result(true)

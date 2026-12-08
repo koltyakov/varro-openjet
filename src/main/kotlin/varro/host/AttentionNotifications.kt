@@ -16,6 +16,7 @@ internal class AttentionNotifications(
     enum class Kind(val label: String) {
         PERMISSION("Permission approval needed"), QUESTION("Your answer is needed"),
         COMPLETED("Response ready"), PLAN_READY("Plan ready for review"),
+        BACKGROUND_STUCK("Background process may be stuck"),
     }
     data class Settings(val native: Boolean = false, val sounds: Set<Kind> = emptySet()) {
         fun enabled(kind: Kind) = native || kind in sounds
@@ -34,6 +35,7 @@ internal class AttentionNotifications(
     private val seenEvents = linkedSetOf<String>()
     private val seenUserMessages = linkedSetOf<String>()
     private val finished = linkedSetOf<String>()
+    private val stuckSessions = linkedSetOf<String>()
     private data class Completion(val messageId: String?, val completedAt: Long?, val observedAt: Long)
     private val completions = linkedMapOf<String, Completion>()
     private val awaitingMetadata = linkedSetOf<String>()
@@ -68,6 +70,17 @@ internal class AttentionNotifications(
         val props = event.properties
         val info = props.obj("info") ?: props
         val sessionId = props.text("sessionID") ?: info.text("sessionID")
+        if (sessionId != null && event.type in setOf("session.status", "session.idle")) {
+            val status = props.obj("status")
+            val stuck = status.str("type") == "busy" && status.bool("background") == true && status.text("backgroundStuck") != null
+            val key = "stuck:$sessionId"
+            if (!stuck) {
+                stuckSessions.remove(sessionId)
+                queued.remove(key)
+            } else if (remember(stuckSessions, sessionId) && shouldNotify(sessionId, Kind.BACKGROUND_STUCK)) {
+                queued[key] = Notice(sessionId, Kind.BACKGROUND_STUCK)
+            }
+        }
         when (event.type) {
             "session.created", "session.updated" -> info?.let {
                 observeSession(it, full = event.type == "session.created" || knowsSession(it.text("id").orEmpty()))
@@ -147,6 +160,7 @@ internal class AttentionNotifications(
             "server.connected", "server.instance.disposed", "global.disposed" -> {
                 // Reconnect snapshots may restore pending asks, but must not announce historical completions.
                 runs.clear()
+                stuckSessions.clear()
                 awaitingMetadata.clear()
                 queued.clear()
                 batchAt = null
@@ -270,6 +284,8 @@ internal class AttentionNotifications(
     }
 
     private fun removeSession(id: String) {
+        stuckSessions.remove(id)
+        queued.remove("stuck:$id")
         mutate("session:$id")
         pending.filterValues { it.sessionId == id }.keys.toList().forEach { key ->
             pending.remove(key)

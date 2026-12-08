@@ -151,13 +151,14 @@ class VarroConfigurable : BoundConfigurable("Varro") {
             row {
                 checkBox("Show desktop notifications when this project window is not focused")
                     .bindSelected(settings::notificationsNative)
-                    .comment("Permissions, questions, completed replies and plans ready for review. Also requires IDE and operating-system notification permissions.")
+                    .comment("Permissions, questions, completed replies, plans ready for review and background processes that may be stuck. Requires IDE and operating-system notification permissions.")
             }
             row { comment("Play the water-bubble sound for selected events when this project window is not focused, including while another IDE window is active. Sound is independent of desktop notifications.") }
             row { checkBox("Permission requests, including subagents").bindSelected(settings::notificationsSoundPermission) }
             row { checkBox("Questions needing your answer").bindSelected(settings::notificationsSoundQuestion) }
             row { checkBox("Completed replies").bindSelected(settings::notificationsSoundCompleted) }
             row { checkBox("Plans ready for review").bindSelected(settings::notificationsSoundPlanReady) }
+            row { checkBox("Background process may be stuck").bindSelected(settings::notificationsSoundBackgroundStuck) }
         }
 
         group("Permissions") {
