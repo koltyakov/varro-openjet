@@ -76,9 +76,12 @@ internal class QuotaAdapters(
                 if (access == null && windows.isNotEmpty()) return available(windows)
                 if (access == null && claudeAgent) throw QuotaFailure("Claude Code OAuth credentials are unavailable. Run claude auth login to sign in.", 401)
                 if (access == null) throw QuotaFailure("No Anthropic OAuth credentials available. Connect Anthropic in OpenCode or Claude Code.", 401)
-                val headers = mapOf("anthropic-beta" to "oauth-2025-04-20", "User-Agent" to "claude-code/2.1.69")
+                val endpoint = "https://api.anthropic.com/api/oauth/usage" + if (claudeAgent) "?cedar_ember=1" else ""
+                val headers = mapOf("anthropic-beta" to "oauth-2025-04-20",
+                    "User-Agent" to if (claudeAgent) "claude-cli/2.1.334 (external, cli)" else "claude-code/2.1.334")
+                var resets: JsonObject? = null
                 try {
-                    var response = send("https://api.anthropic.com/api/oauth/usage", access, headers)
+                    var response = send(endpoint, access, headers)
                     if (claudeAgent && response.code in setOf(401, 403)) {
                         throw QuotaFailure("Anthropic usage endpoint rejected credentials (${response.code}). Run claude auth login to sign in again.", response.code)
                     }
@@ -90,9 +93,10 @@ internal class QuotaAdapters(
                         ))
                         credentials.updateClaude(refresh, refreshed, now)
                         access = refreshed.string("access_token") ?: throw QuotaFailure("Claude token refresh returned no access token")
-                        response = send("https://api.anthropic.com/api/oauth/usage", access, headers)
+                        response = send(endpoint, access, headers)
                     }
                     val payload = checked(response).json()
+                    if (claudeAgent) resets = claudeResetGrants(payload, now)
                     for (key in listOf("five_hour", "seven_day", "seven_day_sonnet", "monthly_limit", "extra_usage")) {
                         val row = payload.obj(key) ?: continue
                         if (row.bool("is_enabled") == false || row.bool("isEnabled") == false) continue
@@ -111,7 +115,14 @@ internal class QuotaAdapters(
                         windows.add(if (spend < 0) windows.size else spend, fable)
                     }
                 } catch (failure: Exception) { if (windows.isEmpty()) throw failure }
-                available(windows, plan)
+                available(windows, plan).apply {
+                    resets?.let {
+                        add("usageLimitResets", it)
+                        addProperty("status", "available")
+                        if (!has("windows")) add("windows", Json.array(emptyList<JsonObject>()))
+                        addProperty("note", "Polled Anthropic OAuth usage endpoint")
+                    }
+                }
             }
             "openai" -> {
                 if (auth.obj(id).str("type") == "oauth" && auth.obj(id).str("methodID") == "chatgpt-token-sharing") {

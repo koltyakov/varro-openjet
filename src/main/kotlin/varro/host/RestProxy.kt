@@ -18,6 +18,7 @@ import varro.protocol.obj
 import varro.protocol.str
 import varro.protocol.strings
 import varro.protocol.text
+import varro.protocol.hasNonNull
 import varro.server.OpenCodeRequestScope
 import varro.server.OpenCodeResponse
 import varro.server.OpenCodeServer
@@ -69,6 +70,7 @@ class RestProxy internal constructor(
     private val titleFallback: SessionTitleFallback = SessionTitleFallback(backend::request, { backend.apiVersion },
         { varro.settings.VarroSettings.getInstance().chatAutoRenameUntitledSessions }, store::hideSession),
     private val setupGuides: SessionSetupGuides = SessionSetupGuides(),
+    private val onPromptRequested: (String) -> Unit = {},
 ) {
     internal constructor(
         project: Project,
@@ -88,9 +90,10 @@ class RestProxy internal constructor(
         catalog: SessionCatalog? = null,
         titleFallback: SessionTitleFallback,
         setupGuides: SessionSetupGuides,
+        onPromptRequested: (String) -> Unit = {},
     ) : this(ServerBackend(server), ProjectWorkspace(project, context), store, services, postResponse, admitQueuedDispatch,
         completeQueuedDispatch, selections, isPermissionAutomationLeaseCurrent, transfers, grants, catalog,
-        titleFallback = titleFallback, setupGuides = setupGuides)
+        titleFallback = titleFallback, setupGuides = setupGuides, onPromptRequested = onPromptRequested)
 
     /** The OpenCode server as the proxy uses it. Tests supply a recording fake. */
     interface Backend {
@@ -475,6 +478,7 @@ class RestProxy internal constructor(
 
         val sessionDirectory = sessionId?.takeIf { it != "status" }?.let(::sessionScope)
         val outgoing = if (method == "POST" && sessionId != null && request.segments.size == 3 && request.segments[2] in setOf("prompt_async", "message", "command")) {
+            onPromptRequested(sessionId)
             val directory = transferDirectory ?: request.query["directory"]?.firstOrNull() ?: sessionDirectory ?: backend.workspaceDirectory()
             CitationPaths.withGuidance(body, directory, rejectionGuidance(),
                 setupGuides.prompt(backend.url(), sessionId, directory, services::globalConfigDirectory))
@@ -495,6 +499,74 @@ class RestProxy internal constructor(
             }
         }
         return result
+    }
+
+    /** Read-only checks return a single-use send, after QuotaContinuations durably consumes the entry. */
+    internal fun prepareQuotaContinuation(entry: JsonObject, cancelled: () -> Boolean): (() -> Unit)? {
+        val value = QuotaContinuations.parse(entry) ?: error("Invalid scheduled Continue")
+        val id = value.str("sessionId")!!
+        val directory = value.str("directory") ?: return null
+        val model = value.obj("model")!!
+        val agent = value.str("agent")!!
+        requestDirectories.require(id, directory)
+        val key = backend.requestGeneration() to backend.url()
+        val options = RequestOptions(directory = directory, timeoutMs = 15_000, maxResponseBytes = 2 * 1024 * 1024,
+            isCancelled = { cancelled() || disposed.get() || !backend.isRunning() || key != (backend.requestGeneration() to backend.url()) })
+        fun read(path: String) = backend.request("GET", path, options = options).data
+        val path = "/session/${encode(id)}"
+        val session = read(path).asObjectOrNull() ?: return null
+        if (session.str("id") != id || !WorkspacePaths.isSame(session.str("directory"), directory) ||
+            id in store.hiddenSessionIds || trash.isHidden(id) || session.hasNonNull("revert") ||
+            (session.obj("time").num("archived") ?: 0.0) > 0) return null
+        val saved = session.obj("metadata").obj("varro")
+        val native = session.obj("model")
+        val stored = saved.obj("model")
+        for ((selected, providerKey, modelKey) in listOf(Triple(native, "providerID", "modelID"), Triple(stored, "provider", "model"))) {
+            if (selected != null && (selected.str(providerKey) != model.str("providerID") ||
+                selected.str(modelKey) != model.str("modelID") ||
+                selected.str("variant").orEmpty() != model.str("variant").orEmpty())) return null
+        }
+        if (listOfNotNull(session.str("agent"), saved.str("agent")).any { it != agent }) return null
+        val statuses = read("/session/status").asObjectOrNull() ?: error("Cannot verify idle sessions")
+        if (statuses.has(id)) {
+            val status = statuses.obj(id).str("type")
+            check(status in setOf("idle", "busy", "retry")) { "Cannot verify the session status" }
+            if (status != "idle") return null
+        }
+        for (route in listOf("/permission", "/question")) {
+            val pending = read(route)?.takeIf { it.isJsonArray }?.asJsonArray ?: error("Cannot verify pending requests")
+            for (item in pending) {
+                val owner = item.asObjectOrNull().text("sessionID") ?: error("Cannot verify pending request ownership")
+                if (owner == id) return null
+            }
+        }
+        if (backend.apiVersion == 2) {
+            val inbox = read("/api/session/${encode(id)}/inbox").asObjectOrNull()?.arr("data") ?: error("Cannot verify the session inbox")
+            if (!inbox.isEmpty) return null
+        }
+        val history = read("$path/message?limit=2")?.takeIf { it.isJsonArray }?.asJsonArray ?: return null
+        val info = history.lastOrNull().asObjectOrNull().obj("info")
+        val error = info.obj("error").obj("data")
+        if (info.str("id") != value.str("messageId") || info.str("sessionID") != id || info.str("role") != "assistant" ||
+            listOf("agent" to agent, "providerID" to model.str("providerID"), "modelID" to model.str("modelID")).any { (field, expected) ->
+                info.str(field)?.let { it != expected } == true
+            } || !(error.int("statusCode") == 429 || QuotaContinuations.exhausted(error.str("message").orEmpty()))) return null
+        val body = Json.obj("messageID" to "msg_${java.util.UUID.randomUUID().toString().replace("-", "")}",
+            "agent" to agent, "model" to Json.obj("providerID" to model.str("providerID"), "modelID" to model.str("modelID")),
+            "parts" to listOf(Json.obj("type" to "text", "text" to "Continue"))).apply {
+            model.str("variant")?.let { addProperty("variant", it) }
+        }
+        return {
+            options.checkCancelled()
+            requestDirectories.require(id, directory)
+            if (id !in store.hiddenSessionIds && !trash.isHidden(id)) {
+                transfers?.checkWritable(id)
+                val outgoing = CitationPaths.withGuidance(body, directory, rejectionGuidance(),
+                    setupGuides.prompt(backend.url(), id, directory, services::globalConfigDirectory))
+                backend.request("POST", "$path/prompt_async", outgoing, options.copy(timeoutMs = 35_000,
+                    deadlineNanos = null))
+            }
+        }
     }
 
     private fun readContent(request: ApiRoutes.Request, transferDirectory: String?, isCancelled: () -> Boolean): JsonElement {

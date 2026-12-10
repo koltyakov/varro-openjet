@@ -50,6 +50,33 @@ link carries its decoded heading ID separately from the path, so a literal `#` i
 a filename is preserved. With the Markdown plugin enabled, OpenJet opens the heading
 in preview. Other files without a line target use their registered IDE editor.
 
+## Schedules and quota continuations
+
+`Schedules.kt` reads the V2 server-wide automation list with a 4 MiB response
+limit. `SchedulesDialog.kt` uses native JetBrains controls instead of upstream's
+VS Code editor webview. The composer receives only folder-scoped counts.
+Polling is 30 seconds for visible chats, 5 seconds for the open dialog and
+1.5 seconds while a listed job is running. Hidden chats skip reads. Controls
+re-read the exact job before one mutation; active or running jobs cannot be
+deleted. Missing routes and V1 remain explicit unsupported states.
+
+`QuotaContinuations.kt` keeps project-local opt-ins in a separate fsynced,
+atomically replaced journal beside queued dispatches. `RestProxy.kt` checks
+fresh session location, model and agent, history, activity, permissions,
+questions and the V2 inbox before preparing a Continue. Admission removes the
+entry durably before sending. Read-only preparation can resume after reconnect;
+an uncertain prompt never replays. Activity and selection changes cancel pending
+entries, and project disposal stops their timers.
+
+`OutdatedServiceMonitor.kt` separately inspects the private current-user default
+service registration, authenticates only to its loopback URL and checks its HTTP
+PID. It skips custom databases, attach-only connections and the connected
+service. `OutdatedServices.kt` starts delayed background checks and cross-window
+notice markers. An explicit Stop rechecks registration, process birth, identity
+and active sessions before SIGTERM. Discovery alone never grants normal server
+ownership or restart rights. About remains read-only and always reports the
+observation.
+
 ## Layout
 
 ```

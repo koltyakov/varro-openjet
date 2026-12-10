@@ -17,6 +17,45 @@ import java.util.concurrent.atomic.AtomicReference
 class OpenCodeV2IntegrationTest {
     @JvmField @Rule val temporary = TemporaryFolder()
 
+    private fun verifySchedules(transport: OpenCodeTransport, workspace: java.nio.file.Path) {
+        val path = varro.host.Schedules.PATH
+        val session = transport.request("POST", "/session", Json.obj("title" to "Schedule fixture",
+            "permission" to listOf(Json.obj("permission" to "shell", "pattern" to "echo openjet-schedule-fixture", "action" to "allow"))),
+            RequestOptions(directory = workspace.toString())).data.asObjectOrNull().str("id")!!
+        val created = transport.request("POST", path, Json.obj("name" to "OpenJet schedule fixture",
+            "sessionID" to session, "trigger" to Json.obj("type" to "every", "every" to "1 day"),
+            "action" to Json.obj("type" to "shell", "command" to "echo openjet-schedule-fixture")),
+            RequestOptions(unscoped = true)).data.asObjectOrNull().obj("data")!!
+        val id = created.str("id")!!
+        val executor = java.util.concurrent.ScheduledThreadPoolExecutor(1)
+        val service = varro.host.Schedules(transport::request, { true }, { 2 }, { "fixture" }, { false }, executor, {})
+        try {
+            service.refresh()
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertTrue(service.state.schedules.any { it.str("id") == id })
+            assertEquals(1, service.summary(listOf(workspace.toString())).int("count"))
+            service.control(id, "run")
+            waitFor("Native schedule did not finish its fixture command") {
+                val job = transport.request("GET", "$path/$id", options = RequestOptions(unscoped = true)).data.asObjectOrNull().obj("data")
+                job.bool("running") != true && job.str("lastOutput").orEmpty().contains("openjet-schedule-fixture")
+            }
+            service.control(id, "pause")
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertEquals("paused", service.state.schedules.single { it.str("id") == id }.str("status"))
+            service.control(id, "resume")
+            service.control(id, "pause")
+            service.control(id, "delete")
+            executor.submit {}.get(5, TimeUnit.SECONDS)
+            assertFalse(service.state.schedules.any { it.str("id") == id })
+        } finally {
+            service.close()
+            executor.shutdownNow()
+            // Fixture-only cleanup is allowed even if a control assertion failed.
+            runCatching { transport.request("DELETE", "$path/$id", options = RequestOptions(unscoped = true)) }
+            transport.request("DELETE", "/session/$session", options = RequestOptions(directory = workspace.toString()))
+        }
+    }
+
     private fun verifyMcpDefaults(root: java.nio.file.Path, transport: OpenCodeTransport) {
         val workspace = Files.createDirectories(root.resolve("mcp-workspace"))
         val globalDirectory = root.resolve("config/opencode")
@@ -262,6 +301,7 @@ class OpenCodeV2IntegrationTest {
                 assertTrue(capabilities.savedPermissionEditing)
             }
             assertNotNull(password.get())
+            if (OpenCodeCli.compareVersions(version, "2.4.5") >= 0) verifySchedules(transport, workspace)
             if (OpenCodeCli.compareVersions(version, "2.0.27") >= 0) verifyMcpDefaults(root, transport)
             verifySymlinkedWorkspace(root, workspace, port, password, version)
             if (OpenCodeCli.compareVersions(version, "2.2.6") >= 0) verifyPermissionScopes(root, transport)

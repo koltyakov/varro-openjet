@@ -29,6 +29,8 @@ Automatic CLI updates are enabled by default for Varro-managed servers. You can 
 
 If a managed server crashes, Varro shares the restart count with other open windows. After three quick relaunches it shows the failure in chat and waits longer between attempts. Disable automatic restarts in **Settings > Tools > Varro** to leave relaunches to you. A window can still reconnect to a replacement started elsewhere.
 
+Varro warns when a separate terminal or desktop OpenCode service sharing its default database is older than the installed CLI. About lists that service even with warnings disabled. **Tools > Varro > Stop Outdated OpenCode Service** only stops a freshly verified idle outdated service, never the connected server.
+
 ## Using Varro
 
 Chat in the tool window, an editor tab or a detached window. **Open in Window** requires IDE 2026.1+; on older IDEs, drag an editor tab into a separate window. Unsent text follows session navigation within each view and workspace. Other views and workspaces keep separate drafts.
@@ -41,6 +43,7 @@ Chat in the tool window, an editor tab or a detached window. **Open in Window** 
 - Choose **Tools > Varro > Walk Through Changes with Varro**, or find it with **Find Action**, for an AI-guided Markdown reading order through staged, unstaged or all uncommitted Git changes. It requires v2 and uses the walkthrough model (**Use for reviews** in Models) or the sidebar chat's selected model and reasoning. Nothing runs automatically, and oversized diffs are refused before any request.
 - Use **Mark as ToDo** in the session menu for sessions to come back to. The mark clears when the next prompt reaches the session or the session is deleted.
 - Restore deleted sessions from the recycle bin for up to seven days.
+- Open **Tools > Varro > Show OpenCode Schedules**, or the composer's schedule count, to inspect existing V2 automations. Filter by project, inspect output, pause, resume or run timer schedules, and delete paused or completed jobs. OpenCode owns execution; this dialog does not create schedules. Listing needs V2 2.3.1+, and Run now needs 2.4.5+.
 
 ### Settings
 
@@ -80,6 +83,10 @@ Pin providers in the chat provider list to show remaining quotas in the IDE stat
 Open usage reports from the tool-window menu for prompt counts, tokens, cache usage and assistant duration by provider and model. V2 auxiliary generation, titles and compaction appear as unattributed usage. Native totals with no retained dated record appear separately as undated usage, not as additional user prompts. The chat context popup opens a session usage report covering the conversation's root session and all nested sessions, by model and by session. Cache write tokens are included in Input unless **Settings > Tools > Varro > Usage and Limits > Show cache write tokens in usage reports** gives them a separate column.
 
 Anthropic's weekly Fable allowance appears in the limits popup but not in inline or status-bar summaries. Claude Code logins also report their Pro or Max plan.
+
+Claude Agent's limits popup includes saved full, Fable, weekly and 5-hour reset grants when the usage API reports them. OpenJet does not redeem reset grants.
+
+After a quota error with a known reset time, **Continue at reset** opts that chat into one automatic Continue. It uses the same model, reasoning and agent, and can consume paid tokens or subscription quota. New activity, a changed selection or cancellation retires the opt-in. The project must remain open and connected; overdue entries reconcile after reconnect. Entries are consumed durably before sending, so a crash or uncertain response never repeats a send.
 
 The Yesterday section covers the previous local calendar day, including daylight-saving transitions.
 

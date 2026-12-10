@@ -111,6 +111,62 @@ class RestProxyRoutingTest {
         fun last(method: String, prefix: String) = calls.last { it.method == method && it.path.startsWith(prefix) }
     }
 
+    @Test fun `quota continuation verifies current error idle state model and directory before one send`() {
+        val fixture = Fixture()
+        val entry = Json.obj("sessionId" to "ses_local", "messageId" to "msg_quota", "directory" to "/origin",
+            "resetAt" to 1234, "agent" to "build", "model" to Json.obj("providerID" to "fixture", "modelID" to "fixture"))
+        var session = fixture.session("ses_local", "/origin").apply {
+            add("model", Json.obj("providerID" to "fixture", "modelID" to "fixture"))
+            addProperty("agent", "build")
+        }
+        var statuses = Json.obj()
+        var pending = JsonArray()
+        var inbox = JsonArray()
+        var latest = Json.obj("info" to Json.obj("id" to "msg_quota", "sessionID" to "ses_local", "role" to "assistant",
+            "error" to Json.obj("data" to Json.obj("statusCode" to 429, "message" to "Quota exhausted"))))
+        fixture.responder = { method, path, _ ->
+            when {
+                path == "/session/ses_local" -> session
+                path == "/session/status" -> statuses
+                path in listOf("/permission", "/question") -> pending
+                path.endsWith("/inbox") -> Json.obj("data" to inbox)
+                path.contains("/message") -> Json.array(listOf(latest))
+                method == "POST" && path.endsWith("/prompt_async") -> Json.obj()
+                else -> error("Unexpected $method $path")
+            }
+        }
+        val send = fixture.proxy.prepareQuotaContinuation(entry) { false }
+        assertNotNull(send)
+        assertTrue(fixture.calls.all { it.method == "GET" })
+        send!!()
+        assertEquals(1, fixture.calls.count { it.method == "POST" })
+        assertEquals("Continue", fixture.lastBody.asObjectOrNull().arr("parts")!!.first().asObjectOrNull().str("text"))
+        assertEquals("build", fixture.lastBody.asObjectOrNull().str("agent"))
+        assertNotNull(fixture.lastBody.asObjectOrNull().str("messageID"))
+
+        for (state in listOf("busy", "permission", "inbox", "error", "model", "moved", "archived", "revert")) {
+            val original = session.deepCopy()
+            when (state) {
+                "busy" -> statuses = Json.obj("ses_local" to Json.obj("type" to "busy"))
+                "permission" -> pending = Json.array(listOf(Json.obj("sessionID" to "ses_local")))
+                "inbox" -> inbox = Json.array(listOf(Json.obj("id" to "pending")))
+                "error" -> latest = Json.obj("info" to Json.obj("id" to "msg_new", "role" to "user", "sessionID" to "ses_local"))
+                "model" -> session.add("model", Json.obj("providerID" to "different", "modelID" to "fixture"))
+                "moved" -> session.addProperty("directory", "/elsewhere")
+                "archived" -> session.obj("time")!!.addProperty("archived", 1000)
+                "revert" -> session.add("revert", Json.obj("messageID" to "msg_old"))
+            }
+            assertNull(state, fixture.proxy.prepareQuotaContinuation(entry) { false })
+            statuses = Json.obj(); pending = JsonArray(); inbox = JsonArray(); session = original
+            latest = Json.obj("info" to Json.obj("id" to "msg_quota", "sessionID" to "ses_local", "role" to "assistant",
+                "error" to Json.obj("data" to Json.obj("statusCode" to 429))))
+        }
+        assertEquals(1, fixture.calls.count { it.method == "POST" })
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            fixture.proxy.prepareQuotaContinuation(entry) { true }
+        }
+    }
+
     @Test fun `prompt forwarding applies the current rejection setting without changing existing system text`() {
         val fixture = Fixture()
         val body = Json.obj("system" to "Existing system text.")

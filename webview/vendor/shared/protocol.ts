@@ -567,6 +567,21 @@ export type ServerErrorDetail = {
   retrying?: boolean;
 };
 
+export type SchedulesSummary = { count: number; running: number };
+
+export type QuotaContinuation = {
+  sessionId: string;
+  messageId: string;
+  directory: string;
+  resetAt: number;
+  model: ChatModelSelection;
+  agent: string;
+};
+
+export type QuotaContinuationUpdate =
+  | QuotaContinuation
+  | { sessionId: string; messageId: string; resetAt: null };
+
 export type ServerStatus =
   | {
       state: 'starting';
@@ -1259,6 +1274,9 @@ export type ExtensionMessage =
       payload: { open: boolean; sessionIds: string[]; openSessionIds: string[] };
     }
   | { type: 'sibling-workspace-alerts/update'; payload: SiblingWorkspaceAlert[] }
+  /** Unfinished OpenCode V2 schedules in the view's folder; null hides the composer count. */
+  | { type: 'schedules/summary'; payload: SchedulesSummary | null }
+  | { type: 'quota-continuations/sync'; payload: QuotaContinuation[] }
   | { type: 'permission-automation/update'; payload: { owner: boolean; lease: number } }
   | { type: 'permission/actionable'; payload: { permissionId: string } }
   | {
@@ -1385,6 +1403,8 @@ export type WebviewMessage =
   | { type: 'vscode/open-folder'; payload?: { sessionId: string; directory: string } }
   | { type: 'vscode/open-settings'; payload: { query?: string } }
   | { type: 'vscode/show-output' }
+  | { type: 'schedules/open' }
+  | { type: 'quota-continuation/update'; payload: QuotaContinuationUpdate }
   | { type: 'vscode/mermaid-preview'; payload: { open: boolean } }
   | { type: 'server/restart'; payload?: { force: true } }
   | { type: 'server/restart/check'; payload: { checkId: number } }

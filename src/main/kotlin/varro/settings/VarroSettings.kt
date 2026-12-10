@@ -40,6 +40,7 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
     /** Start OpenCode automatically the first time the tool window needs it. */
     var serverAutoStart: Boolean = true
     var serverAutoRestart: Boolean = true
+    var serverWarnAboutOutdatedServices: Boolean = true
 
     // --- chat -----------------------------------------------------------------
 

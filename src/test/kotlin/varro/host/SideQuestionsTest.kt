@@ -8,6 +8,15 @@ import java.util.concurrent.CancellationException
 import java.util.concurrent.TimeUnit
 
 class SideQuestionsTest {
+    @Test fun `native session generation has a three minute transport deadline`() {
+        val transport = varro.server.OpenCodeTransport({ "http://127.0.0.1:1" }, { "/repo" },
+            { varro.server.ServerStatus.Stopped }, { false }, {}, {})
+        try {
+            assertEquals(180_000L, transport.requestTimeoutMs("POST", "/api/session/ses_side/generate"))
+            assertEquals(180_000L, transport.requestTimeoutMs("POST", "/api/session/ses_side/generate?location=x"))
+            assertEquals(30_000L, transport.requestTimeoutMs("GET", "/api/session/ses_side"))
+        } finally { transport.dispose() }
+    }
     @Test fun `verified retained worktree access is session-bound and does not widen directory scope`() {
         var calls = 0
         var authorized = true
@@ -55,14 +64,14 @@ class SideQuestionsTest {
                 assertEquals(Json.obj("question" to "Why?"), body)
                 assertEquals("/repo", options.directory)
                 assertEquals(512 * 1024L, options.maxResponseBytes)
-                assertEquals(35_000L, options.timeoutMs)
+                assertEquals(185_000L, options.timeoutMs)
                 assertTrue(options.cancellableBody)
                 when (outcome) {
                     "cancel" -> cancelled = true
                     "restart" -> generation++
                     "stop" -> running = false
                     "version" -> version = 1
-                    "timeout" -> now = TimeUnit.SECONDS.toNanos(35)
+                    "timeout" -> now = TimeUnit.SECONDS.toNanos(185)
                 }
                 options.checkCancelled()
                 OpenCodeResponse(Json.obj("text" to "Because"))
@@ -123,7 +132,7 @@ class SideQuestionsTest {
                     runCatching { questions.ask("/session/ses_side/side-question", Json.obj("question" to "Why?"), "/repo", cancelled::get) }.exceptionOrNull()
                 }
                 assertTrue(entered.await(2, TimeUnit.SECONDS))
-                if (outcome == "cancel") cancelled.set(true) else now.set(TimeUnit.SECONDS.toNanos(35))
+                if (outcome == "cancel") cancelled.set(true) else now.set(TimeUnit.SECONDS.toNanos(185))
                 val failure = result.get(2, TimeUnit.SECONDS)
                 if (outcome == "cancel") assertTrue(failure is CancellationException)
                 else assertEquals("Side question timed out", failure?.message)

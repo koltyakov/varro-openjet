@@ -80,6 +80,11 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                     .bindSelected(settings::serverAutoUpdate)
                     .comment("Updates stay on the installed major version and run only while no session is active.")
             }
+            row {
+                checkBox("Warn about outdated OpenCode services sharing the database")
+                    .bindSelected(settings::serverWarnAboutOutdatedServices)
+                    .comment("About always shows the shared service. Servers are never stopped without your action.")
+            }
         }
 
         group("Chat") {

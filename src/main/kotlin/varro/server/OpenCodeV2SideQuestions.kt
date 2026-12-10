@@ -10,7 +10,7 @@ internal object OpenCodeV2SideQuestions {
     const val MAX_ANSWER_LENGTH = 64_000
     const val MAX_TURNS = 12
     const val MAX_CONTEXT_LENGTH = 128_000
-    const val TIMEOUT_MS = 35_000L
+    const val TIMEOUT_MS = 185_000L
 
     fun prompt(input: JsonObject): String {
         val question = input.text("question")

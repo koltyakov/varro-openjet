@@ -26,6 +26,7 @@ import {
 } from './protocol';
 import { MAX_NATIVE_PDF_TOTAL_BYTES, isNativePdfAttachment } from './native-pdf';
 import { parseModelPreferences } from './model-preferences';
+import { parseQuotaContinuation } from './quota-continuation';
 import type { LearnedPromptCacheLifetime } from './prompt-cache-lifetime';
 import { asRecord, isBoolean, isNumber, isString } from './type-utils';
 import type { UnknownRecord } from './type-utils';
@@ -67,6 +68,8 @@ const KNOWN_TYPES = new Set<string>([
   'model-preferences/sync',
   'editor-tabs/state',
   'sibling-workspace-alerts/update',
+  'schedules/summary',
+  'quota-continuations/sync',
   'permission-automation/update',
   'permission/actionable',
   'recovery/interrupted-sessions',
@@ -753,6 +756,22 @@ export function parseExtensionMessage<T>(value: T): ExtensionMessage | null {
               openSessionIds: payload.openSessionIds,
             },
           }
+        : null;
+    }
+
+    case 'quota-continuations/sync': {
+      if (!Array.isArray(record.payload)) return null;
+      const entries = record.payload.map(parseQuotaContinuation);
+      if (!entries.every((entry) => entry !== null && entry.resetAt !== null)) return null;
+      return { type, payload: entries };
+    }
+    case 'schedules/summary': {
+      if (record.payload === null) return { type, payload: null };
+      const payload = asRecord(record.payload);
+      const isCount = (count: unknown): count is number =>
+        isNumber(count) && Number.isSafeInteger(count) && count >= 0;
+      return payload && isCount(payload.count) && isCount(payload.running)
+        ? { type, payload: { count: payload.count, running: payload.running } }
         : null;
     }
 

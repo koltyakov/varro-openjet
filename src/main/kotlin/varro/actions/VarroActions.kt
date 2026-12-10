@@ -185,6 +185,14 @@ class AboutAction : VarroAction() {
     override fun perform(project: Project, service: VarroProjectService, event: AnActionEvent) = service.showAbout()
 }
 
+class OpenSchedulesAction : VarroAction() {
+    override fun perform(project: Project, service: VarroProjectService, event: AnActionEvent) = service.openSchedules()
+}
+
+class StopOutdatedServiceAction : VarroAction() {
+    override fun perform(project: Project, service: VarroProjectService, event: AnActionEvent) = service.stopOutdatedService()
+}
+
 class UsageAction : VarroAction() {
     override fun perform(project: Project, service: VarroProjectService, event: AnActionEvent) = service.generateUsageReport()
 }

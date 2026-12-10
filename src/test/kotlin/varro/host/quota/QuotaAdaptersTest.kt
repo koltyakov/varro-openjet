@@ -50,6 +50,21 @@ class QuotaAdaptersTest {
     private val now = 1_800_000_000_000L
     private data class Fixture(val id: String, val endpoint: String, val payload: String, val remaining: Int, val quotaId: String)
 
+    @Test fun `Claude reset grants alone retain the available quota event contract`() {
+        val credentials = QuotaCredentials(temporary.newFolder().toPath(), mapOf("CLAUDE_CODE_OAUTH_TOKEN" to "fixture")) { null }
+        val payload = Json.obj("cedar_ember" to Json.obj("eligible" to true,
+            "grants" to listOf(Json.obj("type" to "weekly", "resets_left" to 2, "ends_at" to null))))
+        val adapters = QuotaAdapters(QuotaHttp { request ->
+            assertTrue(request.url.endsWith("?cedar_ember=1"))
+            QuotaResponse(200, payload.toString().toByteArray())
+        }, credentials, null)
+        val result = adapters.poll(Json.obj("id" to "claude-agent"), JsonObject(), null, now)!!
+        assertEquals("available", result.str("status"))
+        assertEquals(Json.array(emptyList<JsonObject>()), result.arr("windows"))
+        assertEquals(2, result.obj("usageLimitResets").int("availableCount"))
+        assertEquals("Weekly reset", result.obj("usageLimitResets").arr("credits")!!.first().asObjectOrNull().str("title"))
+    }
+
     @Test fun `provider-wide Claude Agent poll ignores stale idle statusline and reads quotas without inference or credential writes`() {
         val home = temporary.newFolder().toPath()
         val creds = QuotaCredentials(home, mapOf("CLAUDE_CODE_OAUTH_TOKEN" to "idle-token")) { error("Explicit token must bypass Keychain") }
@@ -61,7 +76,8 @@ class QuotaAdaptersTest {
         var requests = 0
         val adapters = QuotaAdapters(QuotaHttp { request ->
             requests++
-            assertEquals("https://api.anthropic.com/api/oauth/usage", request.url)
+            assertEquals("https://api.anthropic.com/api/oauth/usage?cedar_ember=1", request.url)
+            assertEquals("claude-cli/2.1.334 (external, cli)", request.headers["User-Agent"])
             assertEquals("Bearer idle-token", request.headers["Authorization"])
             QuotaResponse(200, """{"five_hour":{"utilization":20},"seven_day":{"utilization":30}}""".toByteArray())
         }, creds) { _, _ -> fail("Quota polling cannot write Claude Code credentials") }
@@ -93,7 +109,7 @@ class QuotaAdaptersTest {
             var requests = 0
             val adapters = QuotaAdapters(QuotaHttp { request ->
                 requests++
-                assertEquals("https://api.anthropic.com/api/oauth/usage", request.url)
+                assertEquals("https://api.anthropic.com/api/oauth/usage?cedar_ember=1", request.url)
                 val expected = if (source in setOf("env", "keychain")) "$source-token" else "file-token"
                 assertEquals("Bearer $expected", request.headers["Authorization"])
                 QuotaResponse(200, """{"five_hour":{"utilization":20},"seven_day":{"utilization":30}}""".toByteArray())
@@ -175,7 +191,7 @@ class QuotaAdaptersTest {
             var requests = 0
             val adapters = QuotaAdapters(QuotaHttp { request ->
                 requests++
-                assertEquals("https://api.anthropic.com/api/oauth/usage", request.url)
+                assertEquals("https://api.anthropic.com/api/oauth/usage?cedar_ember=1", request.url)
                 QuotaResponse(code, byteArrayOf())
             }, creds) { _, _ -> fail("Must not write credentials") }
             val failure = assertThrows(QuotaFailure::class.java) {

@@ -57,6 +57,14 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.14.14</h3>
+        <ul>
+            <li>Sync Varro 0.39.10 and verify the Kotlin adapter against OpenCode V2 2.5.1.</li>
+            <li>Inspect and control existing OpenCode schedules from a native dialog or the composer count.</li>
+            <li>Opt into one automatic Continue after a quota reset, with durable no-replay admission.</li>
+            <li>Show Claude Agent reset grants and warn about outdated shared OpenCode services.</li>
+            <li>Allow longer side-question generation and retain cancellation through response reads.</li>
+        </ul>
         <h3>0.12.x</h3>
         <ul>
             <li>Edit plans before implementing, open summarized V2 plans, or hand a plan to a new chat
@@ -237,6 +245,10 @@
         </action>
         <group id="Varro.ActionGroup" text="Varro" popup="true">
             <add-to-group group-id="ToolsMenu" anchor="last"/>
+            <action id="Varro.OpenSchedules" class="varro.actions.OpenSchedulesAction"
+                    text="Show OpenCode Schedules" description="Inspect and manage existing OpenCode V2 schedules"/>
+            <action id="Varro.StopOutdatedService" class="varro.actions.StopOutdatedServiceAction"
+                    text="Stop Outdated OpenCode Service" description="Stop a verified idle outdated shared service, never the connected server"/>
 
             <action id="Varro.FocusChat"
                     class="varro.actions.FocusChatAction"

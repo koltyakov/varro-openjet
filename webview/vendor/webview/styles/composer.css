@@ -1060,7 +1060,8 @@
   color: currentColor;
 }
 
-.toolbar-lsp-count {
+.toolbar-lsp-count,
+.toolbar-schedules-count {
   display: inline-flex;
   align-items: center;
   gap: 2px;
@@ -1080,22 +1081,35 @@
   -webkit-user-select: none;
 }
 
-.toolbar-lsp-count:hover {
+.toolbar-lsp-count:hover,
+.toolbar-schedules-count:hover {
   color: var(--color-vscode-fg-soft);
 }
 
-.toolbar-lsp-count:focus-visible {
+.toolbar-lsp-count:focus-visible,
+.toolbar-schedules-count:focus-visible {
   outline: 1px solid var(--color-vscode-accent);
   outline-offset: 1px;
 }
 
-.toolbar-lsp-count-label {
+.toolbar-lsp-count-label,
+.toolbar-schedules-count-icon {
   color: color-mix(in srgb, var(--color-vscode-fg-soft) 34%, transparent);
   font-weight: 400;
 }
 
-.toolbar-lsp-count-value {
+.toolbar-lsp-count-value,
+.toolbar-schedules-count-value {
   color: currentColor;
+}
+
+/* Match the turn timer's icon-to-value spacing; the shared rule above suits text labels. */
+.toolbar-schedules-count {
+  gap: 3px;
+}
+
+.toolbar-schedules-count.is-running .toolbar-schedules-count-value {
+  color: var(--color-vscode-accent);
 }
 
 .toolbar-meta-compact-label {
@@ -1126,7 +1140,9 @@
 }
 
 .provider-limit-popup-resets {
-  width: 200px;
+  width: max-content;
+  max-width: min(320px, calc(100vw - 24px));
+  white-space: normal;
 }
 
 .provider-limit-popup-header {
@@ -1309,6 +1325,8 @@
 }
 
 .provider-limit-reset-expiration {
+  display: inline-block;
+  max-width: 100%;
   font-variant-numeric: tabular-nums;
 }
 
@@ -3192,6 +3210,43 @@
   outline-offset: 2px;
 }
 
+.chat-quota-reset-section {
+  margin-block-start: 6px;
+  container-type: inline-size;
+  display: grid;
+  align-items: start;
+}
+
+/* Keep the transcript height when Cancel replaces the wrapping action buttons. */
+.chat-quota-reset-section > .chat-usage-limit-banner {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+.chat-quota-reset-section > .chat-usage-limit-banner[inert] {
+  visibility: hidden;
+}
+
+.chat-quota-reset-section .chat-usage-limit-banner {
+  flex-wrap: wrap;
+  align-items: center;
+}
+
+.chat-usage-limit-alternatives {
+  max-width: 100%;
+  display: grid;
+  grid-auto-columns: 1fr;
+  grid-auto-flow: column;
+  gap: 6px;
+}
+
+@container (max-width: 240px) {
+  .chat-usage-limit-alternatives {
+    width: 100%;
+    grid-auto-flow: row;
+  }
+}
+
 .chat-usage-limit-banner {
   display: flex;
   align-items: flex-start;
@@ -3431,6 +3486,10 @@
 @media (max-width: 640px) {
   .chat-usage-limit-banner {
     flex-direction: column;
+  }
+
+  .chat-quota-reset-section .chat-usage-limit-banner {
+    flex-direction: row;
   }
 
   .chat-usage-limit-actions {

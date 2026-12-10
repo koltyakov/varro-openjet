@@ -285,6 +285,16 @@ class OpenCodeManagedServiceIntegrationTest {
                 assertTrue(replacement.waitFor(10, TimeUnit.SECONDS))
                 assertTrue(desktopProcess.isAlive)
                 assertEquals(desktopOriginal, Files.readString(OpenCodeConnection.serviceFile(environment)))
+                // Inspect and stop only this fixture's separately registered global service.
+                // Its HOME/XDG roots and database remain isolated even when the observer exercises
+                // the default-database admission branch with OPENCODE_DB omitted from its inputs.
+                val observer = OutdatedServiceMonitor(environment - "OPENCODE_DB", { "99.0.0" },
+                    { "http://127.0.0.1:$replacementPort" to registration.pid }, { false })
+                val observation = observer.refresh()
+                assertEquals("outdated", observation.state)
+                assertEquals(desktopRegistration.pid, observation.pid)
+                assertEquals("stopped", observer.stop(observation))
+                assertTrue(desktopProcess.waitFor(10, TimeUnit.SECONDS))
             } finally {
                 runCatching { recovered.stop() }
                 replacement.destroy()

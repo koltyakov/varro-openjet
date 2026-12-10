@@ -254,6 +254,51 @@ class VarroProjectService(private val project: Project) : Disposable {
         }
     }, post = { broadcast("promptCache/learned", it) })
 
+    private val auxiliaryExecutor = java.util.concurrent.Executors.newScheduledThreadPool(3) { runnable ->
+        Thread(runnable, "varro-schedules").apply { isDaemon = true }
+    }
+    private val quotaJournal = varro.store.JsonJournal(java.nio.file.Path.of(
+        com.intellij.openapi.application.PathManager.getConfigPath(), "varro", project.locationHash, "quota-continuations.json"))
+    private val quotaProxyDelegate = lazy {
+        RestProxy(project, server, store, context, hostServices, {}, selections = selections,
+            transfers = transfers, grants = sessionGrants, catalog = sessionCatalog,
+            titleFallback = titleFallback, setupGuides = setupGuides)
+    }
+    private val quotaContinuations = QuotaContinuations(
+        quotaJournal.read(Json.obj()).arr("entries") ?: JsonArray(),
+        save = { quotaJournal.write(Json.obj("entries" to it)) },
+        connected = { (lastStatus.get() as? ServerStatus.Running)?.eventStream == varro.server.EventStreamState.HEALTHY },
+        prepare = { entry, cancelled -> quotaProxyDelegate.value.prepareQuotaContinuation(entry, cancelled) },
+        changed = { broadcast("quota-continuations/sync", it) },
+        report = { notify("Scheduled Continue: $it", NotificationType.WARNING) },
+        executor = auxiliaryExecutor,
+    )
+    private var schedulesDialog: SchedulesDialog? = null
+    private val schedules = Schedules(server.transport::request, { lastStatus.get() is ServerStatus.Running },
+        { server.transport.apiVersion }, { server.requestGeneration() to server.url() },
+        { panels.any { it.isReady && it.component.isShowing } }, auxiliaryExecutor, ::schedulesChanged)
+    private val outdatedServices = OutdatedServices(project, server, settings, auxiliaryExecutor, ::showAbout)
+
+    private fun schedulesChanged(snapshot: Schedules.Snapshot) {
+        schedulesDialog?.update(snapshot)
+        panels.filter { it.isReady }.forEach { host ->
+            val directory = routes[host.viewId]?.str("directory") ?: project.basePath
+            host.post("schedules/summary", schedules.summary(listOfNotNull(directory)))
+        }
+    }
+
+    fun openSchedules() = ApplicationManager.getApplication().invokeLater {
+        if (!project.isDisposed) {
+            val existing = schedulesDialog?.takeUnless { it.isDisposed }
+            if (existing != null) existing.toFront()
+            else SchedulesDialog(project, schedules, project.basePath) { id, directory ->
+                openSession(id, directory).exceptionally { notify(it.cause?.message ?: "Could not open session", NotificationType.WARNING); null }
+            }.also { schedulesDialog = it; it.show() }
+        }
+    }
+
+    fun stopOutdatedService() { outdatedServices.stopFromUser() }
+
     init {
         server.transport.onSessionObserved = { session ->
             setupGuides.observe(server.url(), session)
@@ -318,8 +363,12 @@ class VarroProjectService(private val project: Project) : Disposable {
                 hostServices.clearProviderQuotaCache()
             }
             broadcast("server/status", status.toJson())
+            quotaContinuations.wake()
+            if (previous::class != status::class ||
+                (previous is ServerStatus.Running && status is ServerStatus.Running && previous.url != status.url)) schedules.statusChanged()
             reportStatusFailure(status)
             if (status is ServerStatus.Running && previous !is ServerStatus.Running) {
+                outdatedServices.running()
                 ApplicationManager.getApplication().executeOnPooledThread {
                     queue.recover(::readQueuedHistoryPage)
                     syncQueue()
@@ -386,6 +435,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             transfers = transfers,
             grants = sessionGrants,
             catalog = sessionCatalog,
+            onPromptRequested = quotaContinuations::cancelSession,
         )
         panels.add(host)
         Disposer.register(host) {
@@ -603,6 +653,13 @@ class VarroProjectService(private val project: Project) : Disposable {
     private fun deliverServerEvent(parsed: varro.server.ParsedServerEvent) {
         if (project.isDisposed) return
         val info = parsed.properties.obj("info")
+        when {
+            parsed.type == "session.status" && parsed.properties.obj("status").str("type") in setOf("busy", "retry") ->
+                parsed.properties.str("sessionID")?.let(quotaContinuations::cancelSession)
+            parsed.type == "message.updated" && info.str("role") == "user" ->
+                info.str("sessionID")?.let(quotaContinuations::cancelSession)
+            parsed.type == "session.deleted" -> (info.str("id") ?: parsed.properties.str("sessionID"))?.let(quotaContinuations::cancelSession)
+        }
         val eventDirectory = parsed.workspaceDirectory
         val projectDirectory = project.guessProjectDir()?.path ?: project.basePath
         val payload = JsonObject().apply {
@@ -734,6 +791,10 @@ class VarroProjectService(private val project: Project) : Disposable {
                     )
                     broadcast("model-preferences/sync", modelStore.modelPreferences)
                     broadcastQueue()
+                    host?.post("quota-continuations/sync", quotaContinuations.list())
+                    schedulesChanged(schedules.state)
+                    schedules.refresh()
+                    quotaContinuations.wake()
                     ensureServerStarted()
                 }
 
@@ -855,6 +916,14 @@ class VarroProjectService(private val project: Project) : Disposable {
                 "vscode/open-settings" -> openSettings()
 
                 "vscode/show-output" -> showLog()
+                "schedules/open" -> openSchedules()
+                "quota-continuation/update" -> {
+                    val update = QuotaContinuations.parse(payload) ?: return
+                    val id = update.str("sessionId")!!
+                    if (update.long("resetAt") != null) require(WorkspacePaths.isSame(update.str("directory"),
+                        server.transport.observedSessionDirectories()[id] ?: project.basePath)) { "The session directory has changed." }
+                    quotaContinuations.update(update)
+                }
 
                 "vscode/open-folder" -> if (payload == null) ApplicationManager.getApplication().invokeLater {
                     com.intellij.ide.actions.OpenFileAction.openFile(project.basePath ?: return@invokeLater, project)
@@ -887,6 +956,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 }
 
                 "session-model/update" -> payload.str("sessionId")?.let {
+                    quotaContinuations.selectionChanged(it, payload.obj("model"))
                     selections.updateModel(it, payload?.get("model"), selectionDirectory(it), payload.str("selectionId"))
                 }
 
@@ -904,6 +974,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                         }
                     }
                     payload.text("agent")?.let { agent ->
+                        quotaContinuations.selectionChanged(sessionId, agent = agent)
                         selections.updateAgent(sessionId, agent, selectionDirectory(sessionId), payload.str("selectionId"))
                     }
                 }
@@ -1011,6 +1082,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 "editor/route-changed" -> payload.obj("route")?.let { route ->
                     host?.let { rememberRoute(it.viewId, route) }
                     broadcastEditorTabs()
+                    schedulesChanged(schedules.state)
                 }
                 "webview/focus" -> if (payload.bool("focused") == true) focusedHost = host
                 "commands/state" -> host?.let {
@@ -1084,6 +1156,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 broadcast("ralph/state", ralph.snapshot())
                 notify("Could not update Ralph run: ${failure.message}", NotificationType.ERROR)
             }
+            if (type == "quota-continuation/update") notify("Scheduled Continue: ${failure.message}", NotificationType.WARNING)
         }
     }
 
@@ -1444,6 +1517,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         ApplicationManager.getApplication().executeOnPooledThread {
             val diagnostics = server.readVersionInfo(refresh = true)
             val database = AboutDatabase.markdown(LocalUsageDatabase.defaultPath(), server.isAttachOnly())
+            val otherServers = outdatedServices.describe()
             if (project.isDisposed) return@executeOnPooledThread
             editor.openText(
                 """
@@ -1457,6 +1531,9 @@ class VarroProjectService(private val project: Project) : Disposable {
                 - Server: ${Json.stringify(lastStatus.get().toJson())}
                 - Server PID: ${diagnostics?.processId ?: "Unknown"}
                 - Webview revision: ${WebviewAssets.assetVersion}
+                - Other servers: __OTHER_SERVERS__
+
+                Use Tools | Varro | Stop Outdated OpenCode Service to stop a verified idle outdated shared service.
 
                 __DATABASE_DETAILS__
 
@@ -1468,7 +1545,7 @@ class VarroProjectService(private val project: Project) : Disposable {
 
                 Licensed under MIT. Settings are under Settings | Tools | Varro.
                 IDE diagnostics are available under Help | Show Log in Finder/Explorer.
-                """.trimIndent().replace("__DATABASE_DETAILS__", database),
+                """.trimIndent().replace("__DATABASE_DETAILS__", database).replace("__OTHER_SERVERS__", otherServers),
                 "About Varro OpenJet.md", "markdown",
                 previewOnly = true,
             )
@@ -1654,6 +1731,12 @@ class VarroProjectService(private val project: Project) : Disposable {
     }
 
     override fun dispose() {
+        quotaContinuations.close()
+        if (quotaProxyDelegate.isInitialized()) quotaProxyDelegate.value.dispose()
+        schedules.close()
+        outdatedServices.close()
+        schedulesDialog?.let { dialog -> ApplicationManager.getApplication().invokeLater { dialog.close(0) } }
+        auxiliaryExecutor.shutdownNow()
         promptCacheObserver.dispose()
         pinnedProviderLimits.close()
         streamingToolContent.clear()
@@ -1669,6 +1752,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             "files/pick", "files/drop", "files/drop-content", "pdfs/store", "images/store", "files/search",
             "database/attach", "file/read", "vscode/open", "server/restart/check",
             "permission-mode/update", "session-model/update", "session-plan-state/update",
+            "quota-continuation/update",
         )
         const val TOOL_WINDOW_ID = "Varro"
         const val NOTIFICATION_GROUP = "Varro Notifications"

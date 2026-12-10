@@ -29,9 +29,9 @@
     "solid-js": "2.0.5"
   },
   "devDependencies": {
-    "@opencode/client": "^2.4.6",
+    "@opencode/client": "^2.5.1",
     "@solidjs/vite-plugin": "3.0.1",
-    "@types/node": "26.6.11",
+    "@types/node": "26.6.12",
     "@tailwindcss/vite": "4.3.5",
     "iconoir": "7.12.2",
     "material-icon-theme": "5.41.0",
@@ -46,7 +46,7 @@
     }
   },
   "volta": {
-    "node": "24.23.0",
+    "node": "24.24.0",
     "npm": "12.2.3"
   },
   "allowScripts": {

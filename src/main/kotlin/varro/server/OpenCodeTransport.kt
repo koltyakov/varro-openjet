@@ -71,7 +71,7 @@ data class RequestOptions(
  *    reload and delete flows when directory strings differ in separators or
  *    casing.
  *  - Per-route timeouts: MCP/OAuth authentication gets minutes, async prompts
- *    get a little longer than a normal call, everything else 30s.
+ *    get a little longer than a normal call, session generation gets 180s.
  *  - The event stream reconnects with jittered exponential backoff and reports
  *    `degraded` so the UI can show a reconnecting banner while REST still works.
  *  - `Last-Event-ID` is advanced *before* the payload is parsed, so one
@@ -226,8 +226,11 @@ class OpenCodeTransport(
     }
 
     private fun performRequest(method: String, path: String, body: JsonElement?, options: RequestOptions): OpenCodeResponse {
+        val timeoutMs = if (method == "POST" && SESSION_GENERATE_ROUTE.matches(path.substringBefore('?')))
+            minOf(options.timeoutMs ?: SESSION_GENERATE_TIMEOUT_MS, SESSION_GENERATE_TIMEOUT_MS)
+        else options.timeoutMs ?: requestTimeoutMs(method, path)
         val requestedDeadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(
-            options.timeoutMs ?: requestTimeoutMs(method, path))
+            timeoutMs)
         val deadline = minOf(options.deadlineNanos ?: requestedDeadline, requestedDeadline)
         fun checkActive() {
             if (disposed.get() || isDisposing()) throw java.util.concurrent.CancellationException("OpenCode transport disposed")
@@ -247,7 +250,7 @@ class OpenCodeTransport(
 
         val normalizedMethod = method.uppercase()
         val builder = HttpRequest.newBuilder(URI.create(scoped.url))
-            .timeout(Duration.ofMillis(options.timeoutMs ?: requestTimeoutMs(normalizedMethod, path)))
+            .timeout(Duration.ofMillis(timeoutMs))
         getAuthorization()?.let { builder.header("Authorization", it) }
 
         OpenCodeRequestScope.directoryHeaders(scoped.directory).forEach(builder::header)
@@ -351,7 +354,7 @@ class OpenCodeTransport(
      * Per-route timeouts. MCP and provider OAuth callbacks wait on a human in a
      * browser, so they get minutes rather than the default 30 seconds.
      */
-    private fun requestTimeoutMs(method: String, path: String): Long {
+    internal fun requestTimeoutMs(method: String, path: String): Long {
         val pathname = path.substringBefore('?')
         if (method == "POST" &&
             (MCP_AUTH_ROUTE.matches(pathname) || PROVIDER_OAUTH_ROUTE.matches(pathname))
@@ -359,6 +362,7 @@ class OpenCodeTransport(
             return MCP_AUTH_TIMEOUT_MS
         }
         if (method == "POST" && ASYNC_SESSION_ROUTE.matches(pathname)) return ASYNC_REQUEST_TIMEOUT_MS
+        if (method == "POST" && SESSION_GENERATE_ROUTE.matches(pathname)) return SESSION_GENERATE_TIMEOUT_MS
         return REQUEST_TIMEOUT_MS
     }
 
@@ -768,6 +772,8 @@ class OpenCodeTransport(
 
         private const val HEALTH_TIMEOUT_MS = 2_000L
         private const val REQUEST_TIMEOUT_MS = 30_000L
+        private const val SESSION_GENERATE_TIMEOUT_MS = 180_000L
+        private val SESSION_GENERATE_ROUTE = Regex("^/api/session/[^/]+/generate$")
         private const val ASYNC_REQUEST_TIMEOUT_MS = 35_000L
         private const val MCP_AUTH_TIMEOUT_MS = 5 * 60_000L + 10_000L
         private const val EVENT_CONNECT_TIMEOUT_MS = 10_000L
