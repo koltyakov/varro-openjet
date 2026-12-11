@@ -34,17 +34,18 @@ class OpenCodeV2IntegrationTest {
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertTrue(service.state.schedules.any { it.str("id") == id })
             assertEquals(1, service.summary(listOf(workspace.toString())).int("count"))
-            service.control(id, "run")
+            val source = service.state.source!!
+            service.control(id, "run", source)
             waitFor("Native schedule did not finish its fixture command") {
                 val job = transport.request("GET", "$path/$id", options = RequestOptions(unscoped = true)).data.asObjectOrNull().obj("data")
                 job.bool("running") != true && job.str("lastOutput").orEmpty().contains("openjet-schedule-fixture")
             }
-            service.control(id, "pause")
+            service.control(id, "pause", source)
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertEquals("paused", service.state.schedules.single { it.str("id") == id }.str("status"))
-            service.control(id, "resume")
-            service.control(id, "pause")
-            service.control(id, "delete")
+            service.control(id, "resume", source)
+            service.control(id, "pause", source)
+            service.control(id, "delete", source)
             executor.submit {}.get(5, TimeUnit.SECONDS)
             assertFalse(service.state.schedules.any { it.str("id") == id })
         } finally {

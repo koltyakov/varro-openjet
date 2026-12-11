@@ -101,6 +101,11 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                 comboBox(listOf("left", "right"))
                     .bindItem(settings::chatDesktopSessionPaneSide.toNullableProperty())
             }
+            row("Enter while working:") {
+                comboBox(listOf("queue", "steer"))
+                    .bindItem(settings::chatBusySendMode.toNullableProperty())
+                    .comment("Enter and Send use this action. Ctrl+Enter or Cmd+Enter uses the other. Both queue when steering is unavailable.")
+            }
             row {
                 checkBox("Show line-by-line edits in file-change cards")
                     .bindSelected(settings::chatShowFileDiffs)

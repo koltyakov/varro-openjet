@@ -22,6 +22,7 @@ internal class QuotaContinuations(
     private var entries = initial.mapNotNull { parse(it.asObjectOrNull())?.takeIf { row -> row.long("resetAt") != null } }
     private val checking = mutableMapOf<String, AtomicBoolean>()
     private val cancelled = mutableSetOf<String>()
+    private val retryAt = mutableMapOf<String, Long>()
     private var timer: ScheduledFuture<*>? = null
     @Volatile private var closed = false
 
@@ -58,24 +59,25 @@ internal class QuotaContinuations(
         if ((model != null && model != entry.obj("model")) || (agent != null && agent != entry.str("agent"))) cancelSession(id)
     }
 
-    @Synchronized fun wake(delay: Long? = null) {
+    private fun dueAt(entry: JsonObject) = maxOf(entry.long("resetAt")!!, retryAt[entry.str("sessionId")] ?: 0L)
+
+    @Synchronized fun wake() {
         timer?.cancel(false)
         if (closed || !connected()) return
         val waiting = entries.filter { it.str("sessionId") !in checking && it.str("sessionId") !in cancelled }
-        val due = waiting.minOfOrNull { it.long("resetAt")!! } ?: return
-        timer = executor.schedule({ runDue() }, delay ?: maxOf(0, due - now()), TimeUnit.MILLISECONDS)
+        val due = waiting.minOfOrNull(::dueAt) ?: return
+        timer = executor.schedule({ runDue() }, maxOf(0, due - now()), TimeUnit.MILLISECONDS)
     }
 
     /** Kept synchronous for deterministic tests; the production scheduler invokes it off the EDT. */
     fun runDue() {
         val work = synchronized(this) {
             if (closed || !connected()) return
-            entries.filter { it.long("resetAt")!! <= now() && it.str("sessionId") !in checking && it.str("sessionId") !in cancelled }
+            entries.filter { dueAt(it) <= now() && it.str("sessionId") !in checking && it.str("sessionId") !in cancelled }
                 .map { entry -> entry to AtomicBoolean(false).also { checking[entry.str("sessionId")!!] = it } }
         }
         for ((entry, token) in work) {
             val id = entry.str("sessionId")!!
-            var retryStorage = false
             try {
                 val send = try { prepare(entry.deepCopy()) { closed || token.get() || !connected() } }
                 catch (failure: Exception) {
@@ -87,16 +89,19 @@ internal class QuotaContinuations(
                     if (entries.none { it === entry } || id in cancelled) return@synchronized false
                     // fsync and atomic publication happen before any prompt admission.
                     try { persist(entries.filter { it !== entry }) }
-                    catch (failure: Exception) { retryStorage = true; throw failure }
+                    catch (failure: Exception) {
+                        if (entries.any { it === entry }) retryAt[id] = now() + 30_000
+                        throw failure
+                    }
                     true
                 }
                 if (claimed && !token.get() && connected() && send != null) {
-                    synchronized(this) { checking.remove(id) }
+                    synchronized(this) { checking.remove(id, token) }
                     send()
                 }
             } catch (failure: Exception) { report(failure.message ?: "Scheduled Continue failed") }
             finally {
-                synchronized(this) { checking.remove(id); wake(if (retryStorage) 30_000 else null) }
+                synchronized(this) { checking.remove(id, token); wake() }
             }
         }
     }
@@ -105,6 +110,7 @@ internal class QuotaContinuations(
         val array = Json.array(next)
         save(array)
         entries = next
+        retryAt.keys.retainAll(next.map { it.str("sessionId")!! }.toSet())
         changed(array.deepCopy())
     }
     @Synchronized override fun close() {

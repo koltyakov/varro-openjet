@@ -37,11 +37,14 @@ it('accepts the host todo-mark and learned prompt-cache snapshots', () => {
   }
 });
 
-it('accepts an explicit opt-out from composer tabs in host config updates', () => {
+it('preserves busy send preferences and the composer tab opt-out in host config updates', () => {
   const message = { type: 'config/update', payload: {
     desktopSessionPaneSide: 'right', defaultPermissionMode: 'auto',
     chatFontSize: 13, chatEditorFontSize: 12, chatFontFamily: 'default', groupComposerBlocks: false,
     groupActiveEdits: true,
   } };
-  expect(parseExtensionMessage(message)).toEqual(message);
+  for (const busySendMode of ['queue', 'steer', 'interrupt']) {
+    const update = { ...message, payload: { ...message.payload, busySendMode } };
+    expect(parseExtensionMessage(update)).toEqual(busySendMode === 'interrupt' ? message : update);
+  }
 });

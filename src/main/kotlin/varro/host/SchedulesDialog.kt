@@ -32,7 +32,9 @@ internal class SchedulesDialog(
     private val filter = JCheckBox("Current project", directory != null)
     private val controls = mutableMapOf<String, JButton>()
     private var rows = emptyList<JsonObject>()
-    private var pending = false
+    private var source: Schedules.Connection? = null
+    private var pending: Schedules.Connection? = null
+    private var rendering = false
 
     init {
         title = "OpenCode Schedules"
@@ -41,7 +43,7 @@ internal class SchedulesDialog(
         table.setDefaultRenderer(Any::class.java, javax.swing.table.DefaultTableCellRenderer().apply {
             putClientProperty("html.disable", true)
         })
-        table.selectionModel.addListSelectionListener { updateSelection() }
+        table.selectionModel.addListSelectionListener { if (!rendering) updateSelection() }
         filter.addActionListener { update(schedules.state) }
         schedules.setPanelVisible(true)
         update(schedules.state)
@@ -79,13 +81,18 @@ internal class SchedulesDialog(
         else ApplicationManager.getApplication().invokeLater { if (!isDisposed) render(snapshot) }
     }
     private fun render(snapshot: Schedules.Snapshot) {
-        val selected = selected()?.str("id")
+        if (snapshot !== schedules.state) return
+        val selected = selected()?.str("id")?.takeIf { source == snapshot.source }
+        source = snapshot.source
+        val focused = controls.values.firstOrNull { it.isFocusOwner }
         val next = snapshot.schedules.filter { !filter.isSelected || directory == null ||
             WorkspacePaths.relativeWithin(it.str("directory"), directory) != null }
         // Preserve displayed order during polling. New rows follow existing rows.
         val order = rows.mapIndexed { index, row -> row.str("id") to index }.toMap()
         rows = next.sortedWith(compareBy<JsonObject> { order[it.str("id")] ?: Int.MAX_VALUE }
             .thenByDescending { it.bool("running") == true }.thenBy { it.str("status") }.thenBy { it.long("nextDueAt") ?: Long.MAX_VALUE })
+        // Don't disable a focused control while JTable temporarily clears selection.
+        rendering = true
         model.rowCount = 0
         rows.forEach { row ->
             val trigger = row.obj("trigger")
@@ -104,8 +111,10 @@ internal class SchedulesDialog(
                 row.long("runCount") ?: 0, row.str("directory")))
         }
         rows.indexOfFirst { it.str("id") == selected }.takeIf { it >= 0 }?.let { table.setRowSelectionInterval(it, it) }
+        rendering = false
         status.text = snapshot.error ?: snapshot.reason ?: if (snapshot.loading) "Loading…" else "${rows.size} schedule${if (rows.size == 1) "" else "s"}"
         updateSelection()
+        if (focused != null && !focused.isEnabled) table.requestFocusInWindow()
     }
     private fun selected() = rows.getOrNull(table.selectedRow)
     private fun updateSelection() {
@@ -119,7 +128,7 @@ internal class SchedulesDialog(
                 "", it.str("lastOutput").orEmpty()).joinToString("\n")
         }.orEmpty()
         controls.forEach { (action, button) ->
-            button.isEnabled = !pending && row != null && when (action) {
+            button.isEnabled = pending != source && row != null && when (action) {
                 "pause" -> row.str("status") == "active"
                 "resume" -> row.str("status") == "paused"
                 "run" -> Schedules.canRun(row, schedules.state.runNow)
@@ -132,18 +141,21 @@ internal class SchedulesDialog(
     }
     private fun mutate(action: String) {
         val row = selected() ?: return
+        val target = source ?: return
         if (action == "delete" && Messages.showYesNoDialog(project,
                 "Delete \"${row.text("name") ?: row.str("id")}\"? This cannot be undone.",
                 "Delete schedule", Messages.getWarningIcon()) != Messages.YES) return
-        pending = true
+        if (isDisposed || !schedules.isCurrent(target)) return
+        pending = target
         updateSelection()
         ApplicationManager.getApplication().executeOnPooledThread {
-            val failure = runCatching { schedules.control(row.text("id")!!, action) }.exceptionOrNull()
+            val failure = runCatching { schedules.control(row.text("id")!!, action, target) }.exceptionOrNull()
             ApplicationManager.getApplication().invokeLater {
-                if (!isDisposed) {
-                    pending = false
+                if (!isDisposed && pending == target) {
+                    pending = null
                     updateSelection()
-                    failure?.let { Messages.showErrorDialog(project, it.message ?: "Schedule action failed", "OpenCode Schedules") }
+                    if (failure != null && schedules.isCurrent(target))
+                        Messages.showErrorDialog(project, failure.message ?: "Schedule action failed", "OpenCode Schedules")
                 }
             }
         }

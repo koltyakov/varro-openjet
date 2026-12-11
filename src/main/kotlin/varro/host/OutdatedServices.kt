@@ -23,7 +23,8 @@ internal class OutdatedServices(
     private val details: () -> Unit,
 ) : AutoCloseable {
     private val monitor = OutdatedServiceMonitor(System.getenv(), { server.cli.readInstalledVersion() },
-        { server.url() to server.readVersionInfo()?.processId }, server::isAttachOnly)
+        { server.url() to server.readVersionInfo()?.processId }, server::isAttachOnly,
+        disposed = { closed || project.isDisposed })
     private val notices = ServerOwnership.sharedDirectory().resolve("outdated-service-notices")
     @Volatile private var closed = false
     @Volatile private var dueAt = Long.MAX_VALUE
@@ -63,9 +64,15 @@ internal class OutdatedServices(
         notification.notify(project)
     }
 
-    fun stopFromUser() = executor.execute {
-        val observation = monitor.refresh()
-        stopNow(observation)
+    fun stopFromUser() {
+        // The Tools action has no embedded service key. Show the exact target before stopping it.
+        executor.execute {
+            if (closed) return@execute
+            val observation = monitor.refresh()
+            if (closed) return@execute
+            if (observation.state == "outdated") announce(observation)
+            else stopNow(observation)
+        }
     }
     private fun stop(observation: OutdatedServiceMonitor.Observation) = executor.execute { stopNow(observation) }
     private fun stopNow(observation: OutdatedServiceMonitor.Observation) {

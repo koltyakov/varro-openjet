@@ -9,6 +9,25 @@ import varro.protocol.*
 class QueuedDispatchesTest {
     @JvmField @Rule val temporary = TemporaryFolder()
 
+    @Test fun `a pause revokes automatic admission but preserves a manual steer across other session claims`() {
+        val item = Json.obj("id" to "item", "sessionId" to "s")
+        val other = Json.obj("id" to "other", "sessionId" to "s2")
+        val queue = QueuedDispatches(temporary.root.toPath().resolve("queue.json"), Json.array(listOf(item, other)))
+        val automatic = queue.claim("sidebar", "s", "item", false)!!
+        assertNull(queue.claim("sidebar", "s", "item", true))
+        item.addProperty("paused", true)
+        queue.update("sidebar", Json.array(listOf(item, other)))
+        fun request(lease: Long) = Json.obj("method" to "POST", "path" to "/session/s/prompt_async",
+            "queuedMessageDispatch" to Json.obj("itemId" to "item", "lease" to lease), "body" to Json.obj())
+        assertFalse(queue.admit("sidebar", request(automatic)))
+        val manual = queue.claim("sidebar", "s", "item", true)!!
+        queue.update("sidebar", Json.array(listOf(item, other)))
+        assertNotNull(queue.claim("sidebar", "s2", "other", false))
+        assertNull(queue.claim("sidebar", "s", "item", false))
+        assertEquals(manual, queue.claim("sidebar", "s", "item", true))
+        assertTrue(queue.admit("sidebar", request(manual)))
+    }
+
     @Test fun `queued follow-up title survives restart and write-ahead admission without changing the prompt`() {
         val path = temporary.root.toPath().resolve("queue.json")
         val item = Json.obj("id" to "item", "sessionId" to "s", "messageId" to "msg_fixture", "text" to "Run only the parser tests",

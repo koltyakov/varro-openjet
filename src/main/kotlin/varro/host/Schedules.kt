@@ -21,23 +21,28 @@ internal class Schedules(
     private val executor: ScheduledExecutorService,
     private val changed: (Snapshot) -> Unit,
 ) : AutoCloseable {
+    data class Connection(val epoch: Long, val key: Any)
     data class Snapshot(
         val availability: String = "unknown", val reason: String? = null,
         val schedules: List<JsonObject> = emptyList(), val error: String? = null,
         val runNow: Boolean = true, val loading: Boolean = false,
+        val source: Connection? = null,
     )
     @Volatile var state = Snapshot()
         private set
     @Volatile var panelVisible = false
         private set
-    private var generation = 0L
+    private var readGeneration = 0L
+    @Volatile private var connectionEpoch = 0L
     private var loading = false
     private var missing = false
-    private var closed = false
+    @Volatile private var closed = false
     private var timer: ScheduledFuture<*>? = null
 
     @Synchronized fun statusChanged() {
-        generation++
+        if (closed) return
+        connectionEpoch++
+        readGeneration++
         loading = false
         missing = false
         timer?.cancel(false)
@@ -65,8 +70,8 @@ internal class Schedules(
             return
         }
         loading = true
-        val current = generation
-        val key = connection()
+        val current = readGeneration
+        val source = Connection(connectionEpoch, connection())
         state = state.copy(loading = true)
         changed(state)
         executor.execute {
@@ -75,10 +80,10 @@ internal class Schedules(
                 parse(body) ?: error("OpenCode returned an invalid automation list")
             }
             synchronized(this) {
-                if (closed || current != generation || key != connection()) return@execute
+                if (current != readGeneration || !isCurrent(source)) return@execute
                 loading = false
                 result.fold({ rows ->
-                    state = state.copy(availability = "available", reason = null, schedules = rows, error = null, loading = false)
+                    state = state.copy(availability = "available", reason = null, schedules = rows, error = null, loading = false, source = source)
                 }, { failure ->
                     val message = failure.message.orEmpty()
                     when {
@@ -96,13 +101,15 @@ internal class Schedules(
         }
     }
 
-    /** A fresh read prevents controls from acting on an old status or a replaced connection. */
-    fun control(id: String, action: String) {
+    fun isCurrent(source: Connection) = !closed && running() && apiVersion() == 2 &&
+        source.epoch == connectionEpoch && source.key == connection()
+
+    /** The displayed row, confirmation, fresh status read and mutation must share a server. */
+    fun control(id: String, action: String, source: Connection) {
         require(action in setOf("pause", "resume", "run", "delete") && id.isNotBlank() && id.length <= 512)
-        val key = connection()
-        check(running() && apiVersion() == 2) { "Connect to OpenCode V2 before managing schedules." }
+        if (!isCurrent(source)) return
         val encoded = URLEncoder.encode(id, Charsets.UTF_8)
-        val options = options().copy(isCancelled = { closed || key != connection() || !running() })
+        val options = options().copy(isCancelled = { !isCurrent(source) })
         try {
             val current = request("GET", "$PATH/$encoded", null, options).data.asObjectOrNull().obj("data")
                 ?.let { parse(Json.array(listOf(it)))?.singleOrNull() } ?: error("This schedule no longer exists.")
@@ -118,16 +125,20 @@ internal class Schedules(
                 "$PATH/$encoded" + if (action == "delete") "" else "/$action",
                 if (action == "delete") null else Json.obj(), options)
         } catch (failure: Exception) {
-            if (action == "run" && failure.message?.startsWith("404 ") == true &&
-                !failure.message.orEmpty().contains("automation not found", true)) {
-                synchronized(this) { state = state.copy(runNow = false); changed(state) }
-                error("Run now needs OpenCode 2.4.5 or newer.")
+            synchronized(this) {
+                if (!isCurrent(source)) return
+                if (action == "run" && failure.message?.startsWith("404 ") == true &&
+                    !failure.message.orEmpty().contains("automation not found", true)) {
+                    state = state.copy(runNow = false)
+                    changed(state)
+                    error("Run now needs OpenCode 2.4.5 or newer.")
+                }
             }
             if (!(action == "delete" && failure.message?.startsWith("404 ") == true &&
                 failure.message.orEmpty().contains("automation not found", true))) throw failure
         } finally {
             synchronized(this) {
-                if (key == connection() && !closed) { generation++; loading = false; refresh() }
+                if (isCurrent(source)) { readGeneration++; loading = false; refresh() }
             }
         }
     }
@@ -152,7 +163,7 @@ internal class Schedules(
         }, delay, TimeUnit.MILLISECONDS)
     }
 
-    @Synchronized override fun close() { closed = true; generation++; timer?.cancel(false) }
+    @Synchronized override fun close() { closed = true; readGeneration++; timer?.cancel(false) }
 
     companion object {
         const val PATH = "/api/experimental/automation"

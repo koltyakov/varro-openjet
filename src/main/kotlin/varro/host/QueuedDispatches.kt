@@ -37,12 +37,23 @@ class QueuedDispatches(private val path: Path, initialMessages: JsonArray) {
             .forEach { item -> if (next.none { it.asJsonObject.str("id") == item.str("id") }) next.add(item.deepCopy().apply { addProperty("paused", true) }) }
         state.add("messages", next)
         save()
+        // Pausing revokes automatic dispatch, but a manual steer can target a paused item.
+        claims.entries.removeIf { (sessionId, claim) ->
+            claim.str("viewId") == viewId && !dispatches().has(claim.str("itemId")) &&
+                next.none { value ->
+                    val item = value.asJsonObject
+                    item.str("sessionId") == sessionId && item.str("id") == claim.str("itemId") &&
+                        owner(item) == viewId && (claim.bool("steer") == true || item.bool("paused") != true)
+                }
+        }
         if (mutationId != null) mutationIds[viewId] = mutationId
         return messages()
     }
 
     @Synchronized fun claim(viewId: String, sessionId: String, itemId: String, steer: Boolean): Long? {
-        claims[sessionId]?.let { return if (it.str("viewId") == viewId && it.str("itemId") == itemId) it.long("lease") else null }
+        claims[sessionId]?.let {
+            return if (it.str("viewId") == viewId && it.str("itemId") == itemId && it.bool("steer") == steer) it.long("lease") else null
+        }
         if (dispatches().has(itemId) || dispatches().entrySet().any {
             it.value.asJsonObject.str("sessionId") == sessionId && it.value.asJsonObject.str("status") == "admitting"
         }) return null
@@ -54,7 +65,7 @@ class QueuedDispatches(private val path: Path, initialMessages: JsonArray) {
         val lease = (state.long("nextLease") ?: 0) + 1
         state.addProperty("nextLease", lease)
         save()
-        claims[sessionId] = Json.obj("viewId" to viewId, "itemId" to itemId, "lease" to lease)
+        claims[sessionId] = Json.obj("viewId" to viewId, "itemId" to itemId, "lease" to lease, "steer" to steer)
         return lease
     }
 

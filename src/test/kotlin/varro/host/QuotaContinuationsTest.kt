@@ -70,6 +70,34 @@ class QuotaContinuationsTest {
         } finally { service.close(); executor.shutdownNow() }
     }
 
+    @Test fun `only the failed storage claim backs off across wakeups and other sessions`() {
+        val executor = ScheduledThreadPoolExecutor(1)
+        var now = 1000L
+        val sent = mutableListOf<String>()
+        val prepared = mutableListOf<String>()
+        var writes = 0
+        val initial = Json.array(listOf(entry(1), entry(3000).apply { addProperty("sessionId", "ses_2") }))
+        val service = QuotaContinuations(initial, { if (++writes == 1) error("disk full") }, { true }, { value, _ ->
+            val id = value.str("sessionId")!!
+            prepared += id
+            { sent += id }
+        }, {}, {}, executor) { now }
+        try {
+            service.runDue()
+            service.wake()
+            now = 3000
+            service.runDue()
+            assertEquals(listOf("ses_2"), sent)
+            now = 30_999
+            service.runDue()
+            assertEquals(listOf("ses_1", "ses_2"), prepared)
+            now++
+            service.runDue()
+            assertEquals(listOf("ses_2", "ses_1"), sent)
+            assertTrue(service.list().isEmpty)
+        } finally { service.close(); executor.shutdownNow() }
+    }
+
     @Test fun `disconnect during preparation preserves the opt in until reconnect`() {
         val executor = ScheduledThreadPoolExecutor(1)
         var connected = true

@@ -57,6 +57,13 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.15.0</h3>
+        <ul>
+            <li>Sync Varro 0.40.0. Choose whether Enter queues a follow-up or steers a running turn.</li>
+            <li>Prevent duplicate text after reconnects, stabilize long transcripts and count failed tools separately.</li>
+            <li>Keep paused steering messages separate from automatic sends. A failed quota journal write no longer delays other sessions.</li>
+            <li>Keep schedule controls and outdated-service stops tied to the server you selected.</li>
+        </ul>
         <h3>0.14.14</h3>
         <ul>
             <li>Sync Varro 0.39.10 and verify the Kotlin adapter against OpenCode V2 2.5.1.</li>

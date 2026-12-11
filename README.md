@@ -29,14 +29,15 @@ Automatic CLI updates are enabled by default for Varro-managed servers. You can 
 
 If a managed server crashes, Varro shares the restart count with other open windows. After three quick relaunches it shows the failure in chat and waits longer between attempts. Disable automatic restarts in **Settings > Tools > Varro** to leave relaunches to you. A window can still reconnect to a replacement started elsewhere.
 
-Varro warns when a separate terminal or desktop OpenCode service sharing its default database is older than the installed CLI. About lists that service even with warnings disabled. **Tools > Varro > Stop Outdated OpenCode Service** only stops a freshly verified idle outdated service, never the connected server.
+Varro warns when a separate terminal or desktop OpenCode service sharing its default database is older than the installed CLI. About lists that service even with warnings disabled. **Tools > Varro > Stop Outdated OpenCode Service** shows the version and process ID. **Stop server** checks that the displayed process still owns the listener, belongs to you and is idle. It skips the connected server.
 
 ## Using Varro
 
 Chat in the tool window, an editor tab or a detached window. **Open in Window** requires IDE 2026.1+; on older IDEs, drag an editor tab into a separate window. Unsent text follows session navigation within each view and workspace. Other views and workspaces keep separate drafts.
 
 - Add context by dropping files into the composer or choosing **Add to Varro Context** in the editor or Project view.
-- Queue follow-ups while a task runs. On v2, `/btw` asks a side question without interrupting it. The question can use up to 8,000 characters. Captured file context and previous answers share a separate 128,000-character limit with the question.
+- While a task runs, **Enter** and **Send** queue a follow-up. **Ctrl+Enter** steers the current turn. **Cmd+Enter** also works on macOS. To swap these actions, set **Settings > Tools > Varro > Chat > Enter while working** to `steer`. Both shortcuts queue while approval is pending or if you change the agent, model or reasoning level.
+- On v2, `/btw` asks a side question without interrupting the current turn. The question can use up to 8,000 characters. Captured file context and previous answers share a separate 128,000-character limit with the question.
 - Choose models and agents in chat. With five or more visible primary or `all` agents, the picker groups them by folder and lets you search by name, description, provider or model. Pin an agent to keep it at the top across chat views.
 - Set session or project permission rules in Permissions.
 - Generate commit messages from the commit toolbar. Generation does not stage files or commit changes.

@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `5aac6dbff92e`, version 0.39.10. Tested baselines are V1 1.19.6 and V2 2.5.1. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `adeb27b85310`, version 0.40.0. Tested baselines are V1 1.19.6 and V2 2.5.1. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4493,6 +4493,32 @@ remain, as does the previously accepted AVIF decoder limitation. Live Claude
 grant responses, native notification delivery, interactive quota opt-in, OAuth
 and Windows/Linux GUI behavior were not exercised. OpenCode's unrelated
 Desktop/TUI, MCP Apps and secret-management UIs were not ported.
+
+## Varro 0.40.0 sync
+
+Reviewed `5aac6dbff92e..adeb27b85310` across the extension, shared protocol,
+configuration and browser sources. The SDK and client remain at V1 1.19.6
+and V2 2.5.1. This revision adds no server route or browser dependency.
+
+| Upstream change | OpenJet behavior |
+| --- | --- |
+| `extension-config.ts`, `sidebar-provider.ts`, `webview-session.ts`, shared `busySendMode` | `VarroSettings.kt` and `VarroConfigurable.kt` expose queue or steer, defaulting to queue. `VarroProjectService.kt` supplies both the initial state and live updates. |
+| `queued-message-store.ts`, `quota-continuations.ts` | `QueuedDispatches.kt` binds each lease to its delivery mode. Pausing invalidates automatic dispatch but preserves manual steering. `QuotaContinuations.kt` backs off a failed storage claim for 30 seconds per session. |
+| `schedules-service.ts`, `schedules-panel.ts`, `schedules-view.ts` | `Schedules.kt` rejects stale confirmations and mutation results on `/api/experimental/automation`. `SchedulesDialog.kt` keeps native selection and focus during polling. Only the VS Code implementation rebuilds HTML controls. |
+| `outdated-service-monitor.ts`, `commands.ts`, `about-view.ts` | About is read-only on JetBrains. `OutdatedServices.kt` binds Stop to the displayed notification. `OutdatedServiceMonitor.kt` verifies the sole same-user listener, private registration, process start time, `/api/info` and `/api/session/active` before stopping that process. |
+| `session-reasoning-events.ts`, `state-messages.ts`, transcript and activity components | The vendored UI reconciles recovered reasoning and text, skips collapsed history rows and counts failed tools separately. Existing Kotlin history and event projections supply the required fields. |
+
+The full 0.15.0 build passed 1,162 Kotlin tests, including all seven published
+OpenCode 2.5.1 cases, and 134 browser host tests. The optional database benchmark
+and V1 integration fixture were skipped. Another 1,501 focused upstream browser
+and protocol tests passed. The isolated IntelliJ 2026.2.2 sandbox on macOS
+verified the initial queue setting, live queue/steer updates, the JCEF schedule
+link and native Run now and Pause actions. The packaged ZIP excludes the sandbox
+hook. No isolated server remained after cleanup.
+
+No required backend gap remains in this delta. The VS Code demo and Marketplace
+keywords are platform-specific. Native notification delivery, Windows and Linux
+GUI behavior and live provider traffic were not exercised.
 
 ## Verification
 

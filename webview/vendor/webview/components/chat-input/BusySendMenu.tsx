@@ -16,7 +16,10 @@ export function BusySendMenu(props: {
   sideQuestionDisabledReason?: string;
   onStopAndSend: () => void;
   queueOnly?: boolean;
+  enterSteers?: boolean;
 }) {
+  const plainHint = 'Enter';
+  const modifiedHint = /Macintosh|Mac OS X/.test(navigator.userAgent) ? '⌃Enter' : 'Ctrl+Enter';
   return (
     <div ref={props.ref} class="toolbar-popover busy-menu" onClick={(e) => e.stopPropagation()}>
       <button class="toolbar-popover-item" onClick={props.onQueue}>
@@ -24,7 +27,7 @@ export function BusySendMenu(props: {
           <UiIcon source={transitionUpIcon} width={14} height={14} />
         </span>
         <span class="busy-menu-label">Queue</span>
-        <span class="busy-menu-hint">Enter</span>
+        <span class="busy-menu-hint">{props.enterSteers ? modifiedHint : plainHint}</span>
       </button>
       <button
         class="toolbar-popover-item"
@@ -36,7 +39,9 @@ export function BusySendMenu(props: {
           <UiIcon source={transitionUpSolidIcon} width={14} height={14} />
         </span>
         <span class="busy-menu-label">Steer</span>
-        <span class="busy-menu-hint">{'\u2303'}Enter</span>
+        <Show when={!props.queueOnly}>
+          <span class="busy-menu-hint">{props.enterSteers ? plainHint : modifiedHint}</span>
+        </Show>
       </button>
       <Show when={props.onSideQuestion}>
         <button

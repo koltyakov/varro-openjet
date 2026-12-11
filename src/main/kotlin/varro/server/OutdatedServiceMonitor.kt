@@ -18,17 +18,23 @@ internal class OutdatedServiceMonitor(
     private val alive: (Long) -> Boolean = { ProcessHandle.of(it).orElse(null)?.isAlive == true },
     private val read: (Registration, String) -> com.google.gson.JsonObject = ::readService,
     private val birth: (Long) -> String? = { ProcessHandle.of(it).orElse(null)?.info()?.startInstant()?.orElse(null)?.toString() },
-    private val terminate: (Long) -> Unit = { pid ->
+    private val terminate: (Long, String) -> Unit = { pid, expectedBirth ->
         ProcessHandle.of(pid).orElse(null)?.let { process ->
+            check(process.info().startInstant().orElse(null)?.toString() == expectedBirth) { "The OpenCode process changed. Nothing was stopped." }
             check(process.destroy()) { "Could not stop OpenCode server $pid" }
             process.onExit().get(5, TimeUnit.SECONDS)
         }
     },
+    private val processes: ProcessIdentity = ProcessIdentity(),
+    private val disposed: () -> Boolean = { false },
 ) {
     // Deliberately not a data class: default toString must never expose credentials.
-    class Registration(val file: Path, val url: String, val pid: Long, val password: String?, val key: String, val bytes: String)
+    class Registration(val file: Path, val url: String, val pid: Long, val password: String?, val key: String, bytes: String) {
+        val fingerprint = java.util.HexFormat.of().formatHex(java.security.MessageDigest.getInstance("SHA-256").digest(bytes.toByteArray()))
+    }
     data class Observation(val state: String, val reason: String? = null, val version: String? = null,
-        val installed: String? = null, val pid: Long? = null, val key: String? = null, val birth: String? = null) {
+        val installed: String? = null, val pid: Long? = null, val key: String? = null, val birth: String? = null,
+        val fingerprint: String? = null) {
         fun describe(): String = when (state) {
             "none" -> "None detected"
             "outdated" -> "OpenCode $version, PID $pid, outdated. Installed OpenCode is $installed. Different server versions on one database can conflict."
@@ -61,26 +67,33 @@ internal class OutdatedServiceMonitor(
         val running = info.str("version")?.takeIf { Regex("^2\\.\\d+\\.\\d+(?:[-+].*)?$").matches(it) }
             ?: return Observation("unchecked", "The registered OpenCode server returned an invalid version")
         return Observation(if (OpenCodeCli.compareVersions(running, version) < 0) "outdated" else "current",
-            version = running, installed = version, pid = registration.pid, key = registration.key, birth = birth(registration.pid))
+            version = running, installed = version, pid = registration.pid, key = registration.key, birth = birth(registration.pid),
+            fingerprint = registration.fingerprint)
     }
 
     /** Caller must have received an explicit user action for this exact observation. */
     @Synchronized fun stop(expected: Observation): String {
+        if (disposed() || expected.state != "outdated" || expected.birth == null) return "changed"
         val current = refresh()
-        if (expected.state != "outdated" || current.state != "outdated" || expected.key != current.key ||
-            expected.birth == null || current.birth != expected.birth) return "changed"
+        if (current.state != "outdated" || expected.version != current.version ||
+            current.fingerprint != expected.fingerprint || current.birth != expected.birth) return "changed"
         val registration = registration() ?: return "changed"
-        if (registration.key != expected.key || registration.pid != expected.pid) return "changed"
-        val identity = birth(registration.pid) ?: error("Cannot verify the OpenCode process identity. Nothing was stopped.")
+        if (registration.fingerprint != expected.fingerprint || registration.pid != expected.pid) return "changed"
+        val port = URI(registration.url).port
+        if (processes.listeners(port) != setOf(registration.pid)) return "changed"
+        val account = processes.account(registration.pid)
+        check(account.sameUser == true && account.identity != null) { "Cannot verify the OpenCode server account. Nothing was stopped." }
         val active = runCatching { read(registration, "/api/session/active").obj("data") }
             .getOrElse { error("Could not confirm the server is idle. Nothing was stopped.") }
             ?: error("Could not confirm the server is idle. Nothing was stopped.")
         if (active.size() > 0) return "busy"
         // Revalidate immediately before SIGTERM. Never stop a replacement or clean up its registration.
-        if (registration()?.bytes != registration.bytes || birth(registration.pid) != identity ||
-            attachOnly() || connected().let { it.first == registration.url || it.second == registration.pid } ||
-            read(registration, "/api/info").long("pid") != registration.pid) return "changed"
-        terminate(registration.pid)
+        val info = read(registration, "/api/info")
+        if (info.long("pid") != registration.pid || info.str("version") != expected.version ||
+            connected().let { it.first == registration.url || it.second == registration.pid } ||
+            processes.listeners(port) != setOf(registration.pid) || registration()?.fingerprint != expected.fingerprint ||
+            birth(registration.pid) != expected.birth || attachOnly() || disposed()) return "changed"
+        terminate(registration.pid, expected.birth)
         check(!alive(registration.pid)) { "OpenCode server ${registration.pid} is still running" }
         // Let the service remove its own registration; never unlink a replacement.
         snapshot = Observation("none")

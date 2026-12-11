@@ -20,6 +20,9 @@ class OutdatedServiceMonitorTest {
         var active = Json.obj()
         var reportedPid = 123L
         var identity = "birth-1"
+        var listeners = setOf(123L)
+        var sameUser: Boolean? = true
+        var disposed = false
         var stopped = 0
         var afterActive: () -> Unit = {}
         val monitor = OutdatedServiceMonitor(environment, { "2.5.1" }, { connected }, { attached },
@@ -27,12 +30,23 @@ class OutdatedServiceMonitorTest {
                 assertEquals("private-fixture-password", registration.password)
                 if (path == "/api/info") Json.obj("pid" to reportedPid, "version" to "2.4.6")
                 else Json.obj("data" to active).also { afterActive() }
-            }, { identity }, { stopped++; live = false })
+            }, { identity }, { pid, birth ->
+                assertEquals(123L, pid)
+                assertEquals("birth-1", birth)
+                stopped++
+                live = false
+            }, object : ProcessIdentity() {
+                override fun listeners(port: Int): Set<Long> {
+                    assertEquals(4567, port)
+                    return listeners
+                }
+                override fun account(pid: Long) = Account(sameUser, identity)
+            }, { disposed })
         init { register("service-1") }
-        fun register(id: String) {
+        fun register(id: String, version: String = "2.4.6") {
             Files.createDirectories(file.parent)
             Files.writeString(file, Json.stringify(Json.obj("url" to "http://127.0.0.1:4567", "pid" to 123,
-                "id" to id, "version" to "2.4.6", "password" to "private-fixture-password")))
+                "id" to id, "version" to version, "password" to "private-fixture-password")))
             if (!System.getProperty("os.name").startsWith("Windows"))
                 Files.setPosixFilePermissions(file, PosixFilePermissions.fromString("rw-------"))
         }
@@ -66,18 +80,36 @@ class OutdatedServiceMonitorTest {
         assertEquals(0, fixture.stopped)
     }
     @Test fun `explicit stop refuses busy unknown and replaced services`() {
-        for (change in listOf("busy", "identity", "registration", "connection")) {
+        for (change in listOf("busy", "identity", "registration", "connection", "disposed", "listener")) {
             val fixture = Fixture()
             val observation = fixture.monitor.refresh()
             when (change) {
                 "busy" -> fixture.active = Json.obj("ses_active" to Json.obj())
                 "identity" -> fixture.afterActive = { fixture.identity = "birth-2" }
                 "registration" -> fixture.afterActive = { fixture.register("replacement") }
+                "disposed" -> fixture.afterActive = { fixture.disposed = true }
+                "listener" -> fixture.afterActive = { fixture.listeners = setOf(123L, 999L) }
                 else -> fixture.afterActive = { fixture.attached = true }
             }
             assertTrue(fixture.monitor.stop(observation) in setOf("busy", "changed"))
             assertEquals(0, fixture.stopped)
             assertTrue(Files.exists(fixture.file))
+        }
+    }
+    @Test fun `background refresh cannot retarget an old notification even with the same key and pid`() {
+        val fixture = Fixture()
+        val displayed = fixture.monitor.refresh()
+        fixture.register("service-1", version = "2.4.5")
+        assertEquals("outdated", fixture.monitor.refresh().state)
+        assertEquals("changed", fixture.monitor.stop(displayed))
+        assertEquals(0, fixture.stopped)
+    }
+    @Test fun `a sole listener must belong to the current user`() {
+        for (account in listOf(false, null)) {
+            val fixture = Fixture()
+            fixture.sameUser = account
+            assertThrows(IllegalStateException::class.java) { fixture.monitor.stop(fixture.monitor.refresh()) }
+            assertEquals(0, fixture.stopped)
         }
     }
     @Test fun `explicit stop verifies idle process and leaves registration cleanup to OpenCode`() {

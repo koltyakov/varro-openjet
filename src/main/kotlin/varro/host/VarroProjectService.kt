@@ -365,7 +365,8 @@ class VarroProjectService(private val project: Project) : Disposable {
             broadcast("server/status", status.toJson())
             quotaContinuations.wake()
             if (previous::class != status::class ||
-                (previous is ServerStatus.Running && status is ServerStatus.Running && previous.url != status.url)) schedules.statusChanged()
+                (previous is ServerStatus.Running && status is ServerStatus.Running &&
+                    (previous.url != status.url || previous.apiVersion != status.apiVersion))) schedules.statusChanged()
             reportStatusFailure(status)
             if (status is ServerStatus.Running && previous !is ServerStatus.Running) {
                 outdatedServices.running()
@@ -538,6 +539,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             addProperty("groupActiveEdits", settings.chatGroupActiveEdits)
             addProperty("showChangedFiles", settings.chatShowChangedFiles)
             addProperty("showTurnTimer", settings.chatShowTurnTimer)
+            addProperty("busySendMode", settings.chatBusySendMode)
             addProperty("groupComposerBlocks", settings.chatGroupComposerBlocks)
             addProperty("remoteImages", settings.remoteImageMode())
             addProperty("promptCompletionModel", settings.chatPromptCompletionModel)
@@ -583,6 +585,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 "groupActiveEdits" to settings.chatGroupActiveEdits,
                 "showChangedFiles" to settings.chatShowChangedFiles,
                 "showTurnTimer" to settings.chatShowTurnTimer,
+                "busySendMode" to settings.chatBusySendMode,
                 "groupComposerBlocks" to settings.chatGroupComposerBlocks,
                 "remoteImages" to settings.remoteImageMode(),
                 "promptCompletionModel" to settings.chatPromptCompletionModel,
@@ -1176,6 +1179,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         payload.bool("groupActiveEdits")?.let { settings.chatGroupActiveEdits = it }
         payload.bool("showChangedFiles")?.let { settings.chatShowChangedFiles = it }
         payload.bool("showTurnTimer")?.let { settings.chatShowTurnTimer = it }
+        payload.str("busySendMode")?.takeIf { it == "queue" || it == "steer" }?.let { settings.chatBusySendMode = it }
         payload.bool("groupComposerBlocks")?.let { settings.chatGroupComposerBlocks = it }
         payload.bool("followupsEnabled")?.let { settings.chatFollowupsEnabled = it }
         payload.str("followupModel")?.let { settings.chatFollowupModel = it.trim() }

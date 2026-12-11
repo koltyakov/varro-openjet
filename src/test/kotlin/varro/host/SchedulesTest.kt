@@ -47,12 +47,43 @@ class SchedulesTest {
             assertEquals("available", service.state.availability)
             assertEquals(2, service.summary(listOf("/project")).int("count"))
             assertNull(service.summary(listOf("/elsewhere")))
-            service.control("job_1", "pause")
+            val source = service.state.source!!
+            service.control("job_1", "pause", source)
             executor.submit {}.get(2, TimeUnit.SECONDS)
             assertEquals("paused", service.state.schedules.first().str("status"))
             assertEquals(1, calls.count { it.startsWith("POST") })
-            try { service.control("job_1", "pause"); fail() } catch (_: IllegalArgumentException) {}
+            try { service.control("job_1", "pause", source); fail() } catch (_: IllegalArgumentException) {}
             assertEquals(1, calls.count { it.startsWith("POST") })
+        } finally { service.close(); executor.shutdownNow() }
+    }
+
+    @Test fun `a late run failure and a pending delete cannot affect a replacement using the same URL and job ID`() {
+        val executor = ScheduledThreadPoolExecutor(1)
+        val calls = java.util.concurrent.CopyOnWriteArrayList<String>()
+        lateinit var service: Schedules
+        var current = row()
+        service = Schedules({ method, path, _, _ ->
+            calls += method
+            if (method == "POST") {
+                current = row(status = "paused")
+                service.statusChanged()
+                error("404 Not found")
+            }
+            OpenCodeResponse(Json.obj("data" to if (path == Schedules.PATH) listOf(current) else current))
+        }, { true }, { 2 }, { "same endpoint" }, { false }, executor, {})
+        try {
+            service.refresh()
+            executor.submit {}.get(2, TimeUnit.SECONDS)
+            val old = service.state.source!!
+            service.control("job_1", "run", old)
+            executor.submit {}.get(2, TimeUnit.SECONDS)
+            assertTrue(service.state.runNow)
+            assertEquals("paused", service.state.schedules.single().str("status"))
+            val confirmation = service.state.source!!
+            service.statusChanged()
+            executor.submit {}.get(2, TimeUnit.SECONDS)
+            service.control("job_1", "delete", confirmation)
+            assertEquals(listOf("GET", "GET", "POST", "GET", "GET"), calls)
         } finally { service.close(); executor.shutdownNow() }
     }
 

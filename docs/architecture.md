@@ -58,13 +58,17 @@ VS Code editor webview. The composer receives only folder-scoped counts.
 Polling is 30 seconds for visible chats, 5 seconds for the open dialog and
 1.5 seconds while a listed job is running. Hidden chats skip reads. Controls
 re-read the exact job before one mutation; active or running jobs cannot be
-deleted. Missing routes and V1 remain explicit unsupported states.
+deleted. Each row carries the connection that supplied it. Reconnecting invalidates
+pending confirmations and late control results, even if the URL and job ID match.
+Polling and event-stream health changes keep controls on the same connection valid.
+Missing routes and V1 remain explicit unsupported states.
 
 `QuotaContinuations.kt` keeps project-local opt-ins in a separate fsynced,
 atomically replaced journal beside queued dispatches. `RestProxy.kt` checks
 fresh session location, model and agent, history, activity, permissions,
 questions and the V2 inbox before preparing a Continue. Admission removes the
-entry durably before sending. Read-only preparation can resume after reconnect;
+entry durably before sending. A failed journal write delays only that entry for
+30 seconds, even across wakeups. Read-only preparation can resume after reconnect;
 an uncertain prompt never replays. Activity and selection changes cancel pending
 entries, and project disposal stops their timers.
 
@@ -72,8 +76,9 @@ entries, and project disposal stops their timers.
 service registration, authenticates only to its loopback URL and checks its HTTP
 PID. It skips custom databases, attach-only connections and the connected
 service. `OutdatedServices.kt` starts delayed background checks and cross-window
-notice markers. An explicit Stop rechecks registration, process birth, identity
-and active sessions before SIGTERM. Discovery alone never grants normal server
+notice markers. Stop targets the process shown in the notification. It checks
+the registration fingerprint, process start time, sole listener, account and
+active sessions before SIGTERM. Discovery alone never grants normal server
 ownership or restart rights. About remains read-only and always reports the
 observation.
 
