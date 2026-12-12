@@ -14,6 +14,17 @@ class SchedulesTest {
         "action" to Json.obj("type" to "shell", "command" to "echo fixture"),
         "time" to Json.obj("created" to 1, "updated" to 2))
 
+    @Test fun `a failed last run is distinct from active status and clears on recovery`() {
+        val schedule = row()
+        for ((outcome, label) in listOf("failed" to "Failed", "fired" to "Ran")) {
+            schedule.addProperty("lastOutcome", outcome)
+            val parsed = Schedules.parse(Json.array(listOf(schedule)))!!.single()
+            assertEquals("active", parsed.str("status"))
+            assertTrue(Schedules.canRun(parsed, true))
+            assertEquals(label, Schedules.lastRunLabel(parsed))
+        }
+    }
+
     @Test fun `parses timer and event jobs rejects malformed rows and bounds output`() {
         val valid = row().apply { addProperty("lastOutput", "x".repeat(70_000)); addProperty("privateField", "not rendered") }
         val event = row("job_event").apply { add("trigger", Json.obj("type" to "event", "server" to "mcp", "event" to "changed")) }

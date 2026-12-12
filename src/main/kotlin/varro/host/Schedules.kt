@@ -167,6 +167,13 @@ internal class Schedules(
 
     companion object {
         const val PATH = "/api/experimental/automation"
+        fun lastRunLabel(row: JsonObject) = when (val outcome = row.str("lastOutcome")) {
+            "fired" -> "Ran"
+            "late" -> "Ran late"
+            "disabled" -> "Skipped (turned off)"
+            else -> outcome?.replaceFirstChar { it.uppercase() }.orEmpty()
+        }
+
         fun canDelete(row: JsonObject) = row.str("status") in setOf("paused", "done") && row.bool("running") != true
         fun canRun(row: JsonObject, supported: Boolean) = supported && row.str("status") == "active" &&
             row.obj("trigger").str("type") != "event" && row.bool("running") != true

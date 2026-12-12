@@ -913,6 +913,8 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   let nativeScrollbarActive = false;
   let scrollTouch: { identifier: number; x: number; y: number } | null = null;
   let pointerScrollRange = 0;
+  let coldPrefixReserve = 0;
+  let trackStartPadding = 0;
   let heldScrollFloor = 0;
   let wheelListenerPassive = true;
   let diffFocusPauseActive = false;
@@ -2318,8 +2320,35 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   }
 
   let inlinePreviewLayoutAnchor: VisibleScrollAnchor | null = null;
+  const heldPreviewRows = new Map<HTMLDivElement, string>();
+  function releaseHeldPreviewRows() {
+    for (const [row, messageId] of heldPreviewRows) {
+      if (!inlineDiffHeightHolds.has(messageId)) row.style.removeProperty('min-height');
+    }
+    heldPreviewRows.clear();
+  }
   onCleanup(
     onBeforeShowFileDiffsPreferenceChange(() => {
+      if (nativeScrollbarActive) {
+        // The fixed track keeps the thumb stable, but hiding a viewport of previews can
+        // leave every row above it. Keep the space on the rows, not below the transcript.
+        if (showFileDiffs()) {
+          const previews = [...mountedMessageRows]
+            .filter(([, row]) => row.querySelector('.file-change-inline-diffs'))
+            .map(([messageId, row]) => ({
+              messageId,
+              row,
+              height: row.getBoundingClientRect().height,
+            }));
+          for (const { messageId, row, height } of previews) {
+            heldPreviewRows.set(row, messageId);
+            row.style.minHeight = `${height}px`;
+          }
+        } else {
+          releaseHeldPreviewRows();
+        }
+        return;
+      }
       // Capture at the mutation boundary, before preview removal can clamp the
       // browser's range. This must not depend on reactive effect scheduling.
       inlinePreviewLayoutAnchor =
@@ -2385,13 +2414,15 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     inputEpoch: number;
     /** False while it only waits for details. Other growth then follows normally. */
     settling: boolean;
-    resume: () => void;
+    resume: (source: 'mount' | 'release') => void;
   } | null = null;
   const pendingInlineDiffLoads = new Set<object>();
   const inlineDiffHeightHolds = new Map<string, { loads: Set<object>; height: number }>();
   let pendingPreviewMount: { element: HTMLElement; messageId: string } | null = null;
   function onInlineDiffMount(element: HTMLElement, messageId: string) {
-    if (!resumeChangedLayoutAnchor || !inlineDiffHeightHolds.has(messageId)) return;
+    if (!inlineDiffHeightHolds.has(messageId)) return;
+    inlinePreviewBottomFollow?.resume('mount');
+    if (!resumeChangedLayoutAnchor) return;
     const queued = pendingPreviewMount !== null;
     pendingPreviewMount = { element, messageId };
     if (queued) return;
@@ -2452,7 +2483,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
           if (hold.loads.size || inlineDiffHeightHolds.get(messageId) !== hold) return;
           inlineDiffHeightHolds.delete(messageId);
           const mountedRow = mountedMessageRows.get(messageId);
-          if (mountedRow) {
+          if (mountedRow && !heldPreviewRows.has(mountedRow)) {
             reserveInlineDiffHeightRelease(mountedRow);
             // Publishing reserve may admit another deferred load on this row.
             if (inlineDiffHeightHolds.has(messageId)) return;
@@ -2463,7 +2494,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
           }
           resumeChangedLayoutAnchor?.();
         });
-        inlinePreviewBottomFollow?.resume();
+        inlinePreviewBottomFollow?.resume('release');
       };
     }, onInlineDiffMount)
   );
@@ -2869,10 +2900,17 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         sessionId,
         inputEpoch: directScrollInputEpoch,
         settling: true,
-        resume: () => {
+        resume: (source: 'mount' | 'release') => {
           owner.settling = true;
           attempts = 0;
           stableFrames = 0;
+          // A sibling can mount before the previous preview's settle frame. Position
+          // its new content before frame observers run. Unmounts from range churn
+          // still share the scheduled frame instead of chaining microtasks.
+          if (source === 'mount' && frameId && !settleQueued) {
+            cancelAnimationFrame(frameId);
+            frameId = 0;
+          }
           queueSettle();
         },
       };
@@ -4038,7 +4076,18 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     // Chromium keeps its own thumb destination until release. Prefix compensation writes
     // fight that destination and the next native move reverses them. Touch and wheel
     // scrolling still need compensation for newly measured content above their destination.
+    const thumbTop = nativeScrollbarActive ? options?.scrollDestination : undefined;
     if (
+      metricsBefore &&
+      thumbTop !== undefined &&
+      thumbTop < lastObservedScrollTop - 0.5 &&
+      !historyOwnsAnchor
+    ) {
+      firstVisibleIndex = getFirstVisibleMessageIndexFromVirtualMetrics({
+        metrics: metricsBefore,
+        scrollTop: getVirtualScrollTop(thumbTop),
+      });
+    } else if (
       metricsBefore &&
       containerRef &&
       !autoScroll() &&
@@ -4113,15 +4162,20 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       changed = true;
     }
 
-    const resolvedScrollAdjustment = mountedDetachedAnchorAlreadyPreserved ? 0 : scrollAdjustment;
-    if (containerRef && Math.abs(resolvedScrollAdjustment) > 0.5) {
-      setPreservedScrollTop(measurementScrollTop + resolvedScrollAdjustment);
+    const scrollAdjusted =
+      thumbTop === undefined &&
+      !mountedDetachedAnchorAlreadyPreserved &&
+      Math.abs(scrollAdjustment) > 0.5;
+    if (thumbTop !== undefined) {
+      updateColdPrefixReserve(thumbTop, scrollAdjustment);
+    } else if (scrollAdjusted) {
+      setPreservedScrollTop(measurementScrollTop + scrollAdjustment);
     }
     if (widthResizeActive && widthResizeAnchor && widthResizeCanOwnScroll()) {
       restoreVisibleScrollAnchor(widthResizeAnchor);
     }
 
-    return { changed, scrollAdjusted: !!containerRef && Math.abs(resolvedScrollAdjustment) > 0.5 };
+    return { changed, scrollAdjusted };
   }
 
   function setMeasuredHeightsFor(entries: ResizeObserverEntry[]) {
@@ -5099,7 +5153,12 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         : []
     );
     pendingMountedRowMeasurements.clear();
-    if (rows.length === 0) return;
+    if (rows.length === 0) {
+      if (nativeScrollbarActive && coldPrefixReserve && scrollDestination !== undefined) {
+        updateColdPrefixReserve(scrollDestination, 0);
+      }
+      return;
+    }
     if (
       checkStickyPreview &&
       rows.some(({ element }) => element.classList.contains('interactive-request'))
@@ -5114,6 +5173,13 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
 
   function observeMeasuredRow(element: HTMLDivElement, messageId: string, active: boolean) {
     if (!active) {
+      if (heldPreviewRows.delete(element)) {
+        // The held size described the old preview, not the summary that will remount.
+        element.style.removeProperty('min-height');
+        measuredHeights.delete(messageId);
+        estimatedRowHeights()?.delete(messageId);
+        markVirtualMetricsDirty(messageId);
+      }
       if (mountedMessageRows.get(messageId) === element) mountedMessageRows.delete(messageId);
       if (pendingMountedRowMeasurements.get(messageId) === element) {
         pendingMountedRowMeasurements.delete(messageId);
@@ -6867,13 +6933,20 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   function releaseEmptyPointerScrollRange() {
     if (!containerRef || !pointerScrollOwnershipActive) return;
     if (trackRef && heldScrollFloor > 0) {
-      // A measurement correction can leave the whole held viewport below every message. There is
-      // no painted anchor to keep there, so let the browser clamp to real content.
       const content = heldTrackContentHeight();
-      if (
-        trackRef.getBoundingClientRect().top + content <=
-        containerRef.getBoundingClientRect().top + 0.5
-      ) {
+      const contentBottom = trackRef.getBoundingClientRect().top + content;
+      const viewport = containerRef.getBoundingClientRect();
+      const overshoot = viewport.bottom - contentBottom;
+      // If the stale range contains a whole blank viewport, clamp as the thumb crosses
+      // the real bottom. Waiting for the last line to disappear would paint an overshoot
+      // and move that line backwards on the next downward step. Don't move a reader
+      // already inside a partial reserve when content shrinks under a stationary thumb.
+      const crossesBottom =
+        nativeScrollbarActive &&
+        heldScrollFloor - content >= containerRef.clientHeight &&
+        overshoot > 0.5 &&
+        containerRef.scrollTop - lastObservedScrollTop >= overshoot - 0.5;
+      if (crossesBottom || contentBottom <= viewport.top + 0.5) {
         heldScrollFloor = content;
         setHeldTrackHeight(content);
       }
@@ -7471,8 +7544,46 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     return lastObservedScrollTop > physicalBottom + 1 && top >= physicalBottom - 1;
   }
 
+  function setColdPrefixReserve(height: number) {
+    if (!trackRef || height === coldPrefixReserve) return;
+    if (!coldPrefixReserve)
+      trackStartPadding = Number.parseFloat(getComputedStyle(trackRef).paddingTop) || 0;
+    coldPrefixReserve = height;
+    if (height) trackRef.style.paddingTop = `${trackStartPadding + height}px`;
+    else trackRef.style.removeProperty('padding-top');
+  }
+
+  function updateColdPrefixReserve(top: number, adjustment: number) {
+    if (!containerRef || (!coldPrefixReserve && adjustment >= 0)) return;
+    // A cold overscan row can shrink more than the thumb moved. Keep the excess
+    // in the track padding, already included in getVirtualContentOrigin. Leave
+    // at least a quarter of each step for visible progress. Bound the space to
+    // one viewport and taper it to zero before it can enter the viewport.
+    const step = Math.abs(top - lastObservedScrollTop);
+    const remaining = coldPrefixReserve - adjustment - Math.floor(step * 0.75);
+    setColdPrefixReserve(
+      Math.max(0, Math.min(remaining, Math.floor(top / 2), containerRef.clientHeight))
+    );
+  }
+
+  // Leave the painted destination alone at pointerup. Convert any remaining
+  // space back to normal list coordinates before the next independent input.
+  function releaseColdPrefixReserve() {
+    if (!coldPrefixReserve || pointerScrollOwnershipActive || !containerRef) return;
+    const top = containerRef.scrollTop - coldPrefixReserve;
+    setColdPrefixReserve(0);
+    setPreservedScrollTop(top);
+  }
+
   function onScroll() {
     if (!containerRef) return;
+    if (
+      coldPrefixReserve &&
+      !pointerScrollOwnershipActive &&
+      containerRef.scrollTop <= coldPrefixReserve
+    ) {
+      releaseColdPrefixReserve();
+    }
     releaseEmptyPointerScrollRange();
     const autoScrollEnabled = autoScroll();
     const now = performance.now();
@@ -7908,6 +8019,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     // A purely horizontal gesture cannot move the transcript's vertical scroll position.
     if (event.deltaY === 0) return;
     if (nestedScrollerWillConsumeWheel(event)) return;
+    releaseColdPrefixReserve();
     if (widthResizeActive) {
       publishPendingWidthMeasurements({ preserveVisibleAnchor: false });
       widthResizeAnchor = null;
@@ -8185,6 +8297,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
 
   function handleKeyDownCapture(event: KeyboardEvent) {
     if (!isTranscriptScrollKey(event)) return;
+    releaseColdPrefixReserve();
     if (window.innerWidth !== lastHostViewportWidth || widthResizeActive) {
       // Host reflow can precede its resize notification. Align mounted rows before
       // the key establishes a destination, not in a later frame that reverses it.
@@ -8331,6 +8444,8 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
           ? event.clientX >= rect.left && event.clientX <= rect.left + gutterWidth
           : event.clientX >= rect.right - gutterWidth && event.clientX <= rect.right;
       if (!inScrollbarGutter) return;
+    } else {
+      releaseColdPrefixReserve();
     }
     if (widthResizeActive) {
       publishPendingWidthMeasurements({ preserveVisibleAnchor: false });
@@ -8408,6 +8523,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     // and scroll ownership until touchend/touchcancel, even during a long swipe.
     if (event?.pointerType === 'touch' && scrollTouch) return;
     const ownedScroll = pointerScrollOwnershipActive;
+    if (heldPreviewRows.size) releaseHeldPreviewRows();
     releaseEmptyPointerScrollRange();
     releaseScrollFloor();
     pointerScrollOwnershipActive = false;
@@ -9491,6 +9607,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       clearActivityExitReserve();
       appendBottomReserveTarget = 0;
       newTurnReserveSessionId = null;
+      setColdPrefixReserve(0);
       lastVirtualContentOrigin = 0;
       rememberDetachedVisibleAnchor(null);
       deferredLayoutInputAnchor = null;

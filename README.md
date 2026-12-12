@@ -44,7 +44,8 @@ Chat in the tool window, an editor tab or a detached window. **Open in Window** 
 - Choose **Tools > Varro > Walk Through Changes with Varro**, or find it with **Find Action**, for an AI-guided Markdown reading order through staged, unstaged or all uncommitted Git changes. It requires v2 and uses the walkthrough model (**Use for reviews** in Models) or the sidebar chat's selected model and reasoning. Nothing runs automatically, and oversized diffs are refused before any request.
 - Use **Mark as ToDo** in the session menu for sessions to come back to. The mark clears when the next prompt reaches the session or the session is deleted.
 - Restore deleted sessions from the recycle bin for up to seven days.
-- Open **Tools > Varro > Show OpenCode Schedules**, or the composer's schedule count, to inspect existing V2 automations. Filter by project, inspect output, pause, resume or run timer schedules, and delete paused or completed jobs. OpenCode owns execution; this dialog does not create schedules. Listing needs V2 2.3.1+, and Run now needs 2.4.5+.
+- Open **Tools > Varro > Show OpenCode Schedules**, or the composer's schedule count, to inspect existing V2 automations. The list shows the last run separately from the schedule's current status. Filter by project, inspect output, pause, resume or run timer schedules, and delete paused or completed jobs. OpenCode owns execution; this dialog does not create schedules. Listing needs V2 2.3.1+, and Run now needs 2.4.5+.
+- Follow a local HTML link with a fragment, such as `report.html#results`, to preview that section in the IDE.
 
 ### Settings
 
@@ -57,6 +58,7 @@ Open **Settings > Tools > Varro** for server startup, models, fonts and chat opt
 - Permission mode starts at `auto`. `default` follows OpenCode's rules; `full` allows actions without confirmation. Use **Permissions > Rejected-permission guidance** to keep the built-in instructions, write your own, or omit them.
 - **Permissions > Decision model** selects one reviewer for Auto mode: a direct TypeSafe Jev route such as `typesafe/jev-latest`, or an OpenCode-hosted decision model. Reviewer failures fall back to the chat model judge. Permission details and prior rejection feedback go to the selected reviewer.
 - Notifications are off by default. Under **Notifications**, you can enable desktop alerts or a sound when a background process the chat is waiting for may be stuck. The warning leaves the process running.
+- **Stop process** targets only the selected background process, even if you marked it as a service. On OpenCode V2 2.4.0 and later, OpenJet cancels its running job so the agent can distinguish a manual stop from a shell failure.
 - To share model preferences across JetBrains IDEs, open **Shared OpenJet settings** and choose **Use this IDE's settings to initialize sharing**. Appearance and session selections stay local.
 
 ### Database context

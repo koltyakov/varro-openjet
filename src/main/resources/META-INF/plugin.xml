@@ -57,6 +57,14 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.15.1</h3>
+        <ul>
+            <li>Sync Varro 1.0.0. Composer tabs now show icons and highlight the selected tab.</li>
+            <li>Open HTML links at the cited section in an IDE preview.</li>
+            <li>Stop individual background jobs without reporting a missing shell to the agent on OpenCode 2.4.0 and later.</li>
+            <li>Show each schedule's location and last result in the list.</li>
+            <li>Keep the transcript steady during slow scrollbar drags and the model picker beside its button.</li>
+        </ul>
         <h3>0.15.0</h3>
         <ul>
             <li>Sync Varro 0.40.0. Choose whether Enter queues a follow-up or steers a running turn.</li>

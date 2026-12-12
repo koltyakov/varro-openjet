@@ -134,6 +134,26 @@ class FileReferencesTest {
         }
     }
 
+    @Test fun `HTML references preserve the resolved filename and decoded anchor in the preview URL`() = fixture { root ->
+        for (extension in listOf("htm", "HTML")) {
+            val file = file(root, "report #1%20.$extension")
+            val anchor = "résumé #2%20?x"
+            val payload = Json.obj("path" to file.toString(), "fragment" to anchor, "exact" to true)
+            assertEquals("opened", FileReferences.open(payload, { _, _ -> error("Unexpected scope") }) { path, _, _, _, _, fragment ->
+                assertEquals(FileReferences.FragmentKind.HTML, FileReferences.fragmentKind(path))
+                val uri = java.net.URI(FileReferences.htmlPreviewUrl(Path.of(path), fragment!!))
+                assertEquals(file.toUri().path, uri.path)
+                assertEquals(anchor, uri.fragment)
+                assertNull(uri.query)
+                "opened"
+            })
+            payload.addProperty("fragment", "invalid\u007f")
+            assertThrows(IllegalArgumentException::class.java) {
+                FileReferences.open(payload, { _, _ -> false }) { _, _, _, _, _, _ -> error("Must not open") }
+            }
+        }
+    }
+
     @Test fun `line selections clamp to the document and include the final cited line`() {
         assertEquals(709..743, FileReferences.lineRange(710, 744, 800))
         assertEquals(2..2, FileReferences.lineRange(710, 744, 3))

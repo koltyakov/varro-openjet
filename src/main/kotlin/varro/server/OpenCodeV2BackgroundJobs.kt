@@ -60,18 +60,16 @@ internal class OpenCodeV2BackgroundJobs {
         return grouped
     }
 
-    /**
-     * Cancels a waiting session's running native jobs, including descendant sessions' jobs, and returns the shells
-     * they owned. Cancelled jobs settle without a completion notice, so Stop does not wake the session again.
-     * Services keep running, as they do with shell-only Stop. Servers before 2.4.0 keep shell deletion.
-     */
-    fun cancel(sessionID: String, load: (String) -> JsonElement, post: (String) -> Unit, isService: (JsonObject) -> Boolean): Set<String> {
+    /** Stop a selected process (including a service), or all non-service jobs in a waiting session's tree. */
+    fun cancel(sessionID: String, shellID: String?, load: (String) -> JsonElement, post: (String) -> Unit,
+        isService: (JsonObject) -> Boolean): Set<String> {
         synchronized(this) {
             val release = version ?: return emptySet()
             val comparison = OpenCodeCli.compareVersions(release, "2.4.0")
             if (unavailable || comparison < 0 || (comparison == 0 && '-' in release)) return emptySet()
         }
-        val target = "/api/experimental/job?sessionID=${OpenCodeV2Adapter.encode(sessionID)}&descendants=true&status=running"
+        val scope = if (shellID == null) "descendants=true" else "kind=shell"
+        val target = "/api/experimental/job?sessionID=${OpenCodeV2Adapter.encode(sessionID)}&$scope&status=running"
         val jobs = try { parse(load(target)).filter { it.str("status") == "running" } } catch (failure: Exception) {
             // A deleted session or unavailable route leaves the shell-only fallback.
             if (failure.message.orEmpty().startsWith("404 ")) return emptySet()
@@ -79,7 +77,11 @@ internal class OpenCodeV2BackgroundJobs {
         }
         val cancelled = mutableSetOf<String>()
         var failure: Exception? = null
-        for (job in jobs.filterNot { it.str("kind") == "shell" && isService(it) }) {
+        val selected = jobs.filter { job ->
+            if (shellID != null) job.str("kind") == "shell" && job.str("sessionID") == sessionID && job.str("shellID") == shellID
+            else job.str("kind") != "shell" || !isService(job)
+        }
+        for (job in selected) {
             try {
                 post("/api/experimental/job/${OpenCodeV2Adapter.encode(job.str("id")!!)}/cancel")
                 if (job.str("kind") == "shell") cancelled += job.str("shellID")!!

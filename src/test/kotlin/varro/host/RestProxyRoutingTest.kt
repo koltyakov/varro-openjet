@@ -18,7 +18,7 @@ class RestProxyRoutingTest {
 
     private data class Call(val method: String, val path: String, val directory: String?, val unscoped: Boolean)
 
-    private inner class Fixture(scope: String = "directory") {
+    private inner class Fixture(scope: String = "directory", version: Int = 2) {
         val calls = mutableListOf<Call>()
         var lastBody: JsonElement? = null
         var rejectionGuidance = PermissionReviewPolicy.guidance("default", "")
@@ -33,7 +33,7 @@ class RestProxyRoutingTest {
         val setupGuides = SessionSetupGuides()
 
         private val backend = object : RestProxy.Backend {
-            override val apiVersion = 2
+            override val apiVersion = version
             override fun request(method: String, path: String, body: JsonElement?, options: RequestOptions): OpenCodeResponse {
                 options.checkCancelled()
                 calls += Call(method, path, options.directory, options.unscoped)
@@ -178,7 +178,7 @@ class RestProxyRoutingTest {
 
         fixture.rejectionGuidance = PermissionReviewPolicy.guidance("custom", "  Ask what to try next.  ")
         fixture.send("POST", route, body)
-        assertTrue(fixture.lastBody.asObjectOrNull().str("system")!!.endsWith("Ask what to try next."))
+        assertTrue(fixture.lastBody.asObjectOrNull().str("system")!!.contains("Ask what to try next."))
         assertEquals(PermissionReviewPolicy.guidance("default", ""), PermissionReviewPolicy.guidance("custom", " "))
 
         fixture.rejectionGuidance = PermissionReviewPolicy.guidance("off", "Ignore this")
@@ -188,6 +188,18 @@ class RestProxyRoutingTest {
         assertTrue(disabled.startsWith("Existing system text."))
         assertTrue(disabled.contains("File citations"))
         assertEquals("Existing system text.", body.str("system"))
+    }
+
+    @Test fun `only V2 prompts explain intentionally stopped processes even with rejection guidance off`() {
+        for (version in listOf(1, 2)) {
+            val fixture = Fixture(version = version)
+            fixture.rejectionGuidance = ""
+            fixture.send("POST", "/session/ses_local/prompt_async", Json.obj())
+            val system = fixture.lastBody.asObjectOrNull().str("system")!!
+            assertEquals(version == 2, system.contains("state=\"cancelled\""))
+            assertEquals(version == 2, system.contains("Shell.NotFoundError"))
+            assertEquals(version == 2, system.contains("do not investigate, restart, or replace"))
+        }
     }
 
     @Test fun `setup chats retain the selected install target across turns and moves`() {

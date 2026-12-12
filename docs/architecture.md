@@ -45,16 +45,19 @@ fresh session records. Legacy non-exact open actions prefer an exact session-rel
 suffix search within that session, then its containing workspace. Discovery respects generated-directory defaults and JetBrains project exclusions. It does not search an
 unrelated workspace for a missing citation. `EditorIntegration.kt` offers a native chooser
 for ambiguous matches and selects the clamped, inclusive line range. Cancelling returns
-`cancelled`, so the webview does not mark the citation unavailable. A Markdown heading
-link carries its decoded heading ID separately from the path, so a literal `#` in
-a filename is preserved. With the Markdown plugin enabled, OpenJet opens the heading
-in preview. Other files without a line target use their registered IDE editor.
+`cancelled`, so the webview does not mark the citation unavailable. Markdown and HTML
+links carry their decoded fragment separately from the path, preserving literal `#`
+characters in filenames. The Markdown plugin previews headings. For `.html` and `.htm`
+anchors, OpenJet opens the resolved file URL in the IDE's JCEF preview, separate
+from the chat bridge. If preview is unavailable, OpenJet uses the registered editor.
 
 ## Schedules and quota continuations
 
 `Schedules.kt` reads the V2 server-wide automation list with a 4 MiB response
 limit. `SchedulesDialog.kt` uses native JetBrains controls instead of upstream's
-VS Code editor webview. The composer receives only folder-scoped counts.
+VS Code editor webview. Each row shows the folder and last run separately from
+the schedule status, so an active schedule can show a failed run. The composer
+receives only folder-scoped counts.
 Polling is 30 seconds for visible chats, 5 seconds for the open dialog and
 1.5 seconds while a listed job is running. Hidden chats skip reads. Controls
 re-read the exact job before one mutation; active or running jobs cannot be

@@ -23,7 +23,7 @@ internal class SchedulesDialog(
     private val directory: String?,
     private val openSession: (String, String?) -> Unit,
 ) : DialogWrapper(project, false) {
-    private val model = object : DefaultTableModel(arrayOf("Name", "Status", "Trigger", "Next run", "Runs", "Location"), 0) {
+    private val model = object : DefaultTableModel(arrayOf("Name", "Location", "Status", "Last run", "Trigger", "Next run", "Runs"), 0) {
         override fun isCellEditable(row: Int, column: Int) = false
     }
     private val table = JBTable(model)
@@ -96,8 +96,9 @@ internal class SchedulesDialog(
         model.rowCount = 0
         rows.forEach { row ->
             val trigger = row.obj("trigger")
-            model.addRow(arrayOf<Any?>(row.text("name") ?: row.str("id"),
+            model.addRow(arrayOf<Any?>(row.text("name") ?: row.str("id"), row.str("directory"),
                 if (row.bool("running") == true) "Running" else row.str("status"),
+                Schedules.lastRunLabel(row),
                 when (trigger.str("type")) {
                     "every" -> "Every ${trigger.str("every")}"
                     "at" -> "Once, ${trigger.str("at")}"
@@ -108,7 +109,7 @@ internal class SchedulesDialog(
                     java.time.format.DateTimeFormatter.ofPattern("MMM d, yyyy HH:mm")
                         .format(Instant.ofEpochMilli(it).atZone(java.time.ZoneId.systemDefault()))
                 }.orEmpty(),
-                row.long("runCount") ?: 0, row.str("directory")))
+                row.long("runCount") ?: 0))
         }
         rows.indexOfFirst { it.str("id") == selected }.takeIf { it >= 0 }?.let { table.setRowSelectionInterval(it, it) }
         rendering = false
@@ -123,7 +124,7 @@ internal class SchedulesDialog(
             val action = it.obj("action")
             listOf("Time zone: ${it.str("tz").orEmpty()}", "Action: ${action.str("type")}",
                 action.str("prompt") ?: action.str("code") ?: action.str("command").orEmpty(),
-                "Target: ${action.obj("to") ?: ""}", "Last outcome: ${it.str("lastOutcome").orEmpty()}",
+                "Target: ${action.obj("to") ?: ""}", "Last outcome: ${Schedules.lastRunLabel(it)}",
                 "Expires: ${it.long("expires")?.let(Instant::ofEpochMilli) ?: ""}",
                 "", it.str("lastOutput").orEmpty()).joinToString("\n")
         }.orEmpty()

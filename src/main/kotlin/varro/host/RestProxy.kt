@@ -480,8 +480,7 @@ class RestProxy internal constructor(
         val outgoing = if (method == "POST" && sessionId != null && request.segments.size == 3 && request.segments[2] in setOf("prompt_async", "message", "command")) {
             onPromptRequested(sessionId)
             val directory = transferDirectory ?: request.query["directory"]?.firstOrNull() ?: sessionDirectory ?: backend.workspaceDirectory()
-            CitationPaths.withGuidance(body, directory, rejectionGuidance(),
-                setupGuides.prompt(backend.url(), sessionId, directory, services::globalConfigDirectory))
+            withPromptGuidance(body, sessionId, directory)
         } else body
         val result = backend.request(method = method, path = path, body = outgoing, options = RequestOptions(isCancelled = isCancelled,
             directory = sessionDirectory)).data
@@ -499,6 +498,14 @@ class RestProxy internal constructor(
             }
         }
         return result
+    }
+
+    private fun withPromptGuidance(body: JsonElement?, id: String, directory: String?): JsonElement? {
+        val processGuidance = if (backend.apiVersion == 2)
+            """A background shell result with state="cancelled" and the message "Cancelled" means the process was stopped intentionally. Older servers may report a manual stop as Shell.NotFoundError. In either case, do not investigate, restart, or replace the process unless the user asks. Continue unrelated work."""
+        else ""
+        return CitationPaths.withGuidance(body, directory, rejectionGuidance(), processGuidance,
+            setupGuides.prompt(backend.url(), id, directory, services::globalConfigDirectory))
     }
 
     /** Read-only checks return a single-use send, after QuotaContinuations durably consumes the entry. */
@@ -561,8 +568,7 @@ class RestProxy internal constructor(
             requestDirectories.require(id, directory)
             if (id !in store.hiddenSessionIds && !trash.isHidden(id)) {
                 transfers?.checkWritable(id)
-                val outgoing = CitationPaths.withGuidance(body, directory, rejectionGuidance(),
-                    setupGuides.prompt(backend.url(), id, directory, services::globalConfigDirectory))
+                val outgoing = withPromptGuidance(body, id, directory)
                 backend.request("POST", "$path/prompt_async", outgoing, options.copy(timeoutMs = 35_000,
                     deadlineNanos = null))
             }

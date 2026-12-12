@@ -30,6 +30,7 @@ class OpenCodeV2BackgroundJobsTest {
     private inner class Fixture(initial: List<JsonObject> = emptyList()) {
         var jobs: JsonElement = Json.array(initial)
         var shells = listOf(shell())
+        var selectedShell = shell()
         var active = Json.obj()
         var jobFailure: String? = null
         var cancelFailure: String? = null
@@ -48,7 +49,7 @@ class OpenCodeV2BackgroundJobsTest {
             OpenCodeResponse(Json.obj("data" to when (val route = path.substringBefore('?')) {
                 "/api/session/active" -> active
                 "/api/shell" -> shells
-                "/api/shell/sh_one" -> shell()
+                "/api/shell/sh_one" -> selectedShell
                 "/api/experimental/job" -> {
                     val captured = jobs.deepCopy()
                     onJobs?.invoke()
@@ -256,6 +257,14 @@ class OpenCodeV2BackgroundJobsTest {
     private val list = "GET" to "/api/experimental/job?sessionID=ses_root&descendants=true&status=running"
     private val interrupt = "POST" to "/api/session/ses_root/interrupt?resume=false"
     private val deleteShell = "DELETE" to "/api/shell/sh_one?location%5Bdirectory%5D=%2Frepo"
+    private val readShell = "GET" to deleteShell.second
+    private val shellJobs = "GET" to "/api/experimental/job?sessionID=ses_root&kind=shell&status=running"
+    private fun Fixture.stopProcess(): List<Pair<String, String>> {
+        val from = requests.size
+        assertEquals(true, adapter.request("DELETE", "/session/ses_root/background-process/sh_one", null,
+            RequestOptions(directory = "/repo")).data?.asBoolean)
+        return requests.drop(from)
+    }
     private fun cancel(id: String) = "POST" to "/api/experimental/job/$id/cancel"
     private fun Fixture.stop(): List<Pair<String, String>> {
         val from = requests.size
@@ -264,6 +273,51 @@ class OpenCodeV2BackgroundJobsTest {
     }
     private fun Fixture.backgroundPending() = event("session.status.updated", Json.obj("sessionID" to "ses_root", "status" to Json.obj("type" to "idle")))
         .single().obj("properties").obj("status").bool("background") == true
+
+    @Test fun `explicit process stop cancels only its running job even for a service`() {
+        for (service in listOf(false, true)) {
+            val fixture = Fixture(listOf(job().apply { addProperty("shellID", "sh_other") },
+                job(owner = "ses_child"), job(status = "completed"), job("subagent"), job()))
+            fixture.adapter.setServerVersion("2.4.0")
+            fixture.adapter.request("PATCH", "/session/ses_root/background-process/sh_one", Json.obj("service" to service), RequestOptions(directory = "/repo"))
+            assertEquals(listOf(readShell, shellJobs, cancel("job_shell")), fixture.stopProcess())
+            assertEquals(0, fixture.adapter.backgroundServiceCount("ses_root"))
+        }
+    }
+
+    @Test fun `explicit process stop falls back to shell deletion only for missing jobs or unsupported cancellation`() {
+        for (reason in listOf("old", "absent", "list", "cancel")) {
+            val fixture = Fixture(if (reason == "absent") emptyList() else listOf(job()))
+            if (reason != "old") fixture.adapter.setServerVersion("2.5.1")
+            if (reason == "list") fixture.jobFailure = "404 Not Found"
+            if (reason == "cancel") fixture.cancelFailure = "404 Not Found"
+            val calls = mutableListOf(readShell)
+            if (reason != "old") calls += shellJobs
+            if (reason == "cancel") calls += cancel("job_shell")
+            assertEquals(calls + deleteShell, fixture.stopProcess())
+        }
+    }
+
+    @Test fun `a mismatched shell or job API failure never deletes or forgets the selected service`() {
+        for (reason in listOf("id", "owner", "list", "cancel")) {
+            val fixture = Fixture(listOf(job()))
+            fixture.adapter.setServerVersion("2.5.1")
+            fixture.adapter.request("PATCH", "/session/ses_root/background-process/sh_one", Json.obj("service" to true), RequestOptions(directory = "/repo"))
+            when (reason) {
+                "id" -> fixture.selectedShell.addProperty("id", "sh_other")
+                "owner" -> fixture.selectedShell.obj("metadata")!!.addProperty("sessionID", "ses_other")
+                "list" -> fixture.jobFailure = "500 Error"
+                "cancel" -> fixture.cancelFailure = "500 Error"
+            }
+            val failure = assertThrows(IllegalStateException::class.java) { fixture.stopProcess() }
+            if (reason == "id" || reason == "owner") {
+                assertEquals("404 Background process not found", failure.message)
+                assertFalse(fixture.requests.contains(shellJobs))
+            } else assertEquals("500 Error", failure.message)
+            assertFalse(fixture.requests.contains(deleteShell))
+            assertEquals(1, fixture.adapter.backgroundServiceCount("ses_root"))
+        }
+    }
 
     @Test fun `Stop cancels running jobs including descendants instead of deleting their shells on 2_4`() {
         val fixture = Fixture(listOf(job(), job("codemode"), job("video", "ses_child"), job("image", status = "completed")))

@@ -30,8 +30,8 @@ internal object FileReferences {
         val fragment = payload.str("fragment")
         if (payload.has("fragment")) {
             require(fragment != null && fragment.length in 1..4096 && fragment.none { it < ' ' || it == '\u007f' } &&
-                path.substringAfterLast('.', "").lowercase() in markdownExtensions &&
-                line == null && !payload.has("view") && kind != "directory") { "Invalid Markdown heading reference" }
+                fragmentKind(path) != null &&
+                line == null && !payload.has("view") && kind != "directory") { "Invalid file fragment reference" }
         }
         val id = payload.text("sessionID")
         val directory = payload.text("directory")
@@ -45,7 +45,17 @@ internal object FileReferences {
         return open(path, line, endLine, kind, scope, fragment)
     }
 
-    private val markdownExtensions = setOf("md", "markdown", "mdown", "mkd", "mkdn", "mdwn", "markdn", "mdtxt", "mdtext")
+    enum class FragmentKind { MARKDOWN, HTML }
+
+    fun fragmentKind(path: String) = when (path.substringAfterLast('.', "").lowercase()) {
+        "md", "markdown", "mdown", "mkd", "mkdn", "mdwn", "markdn", "mdtxt", "mdtext" -> FragmentKind.MARKDOWN
+        "html", "htm" -> FragmentKind.HTML
+        else -> null
+    }
+
+    // Encode the decoded fragment separately so literal hashes and percent signs in either part survive.
+    fun htmlPreviewUrl(path: Path, fragment: String): String =
+        path.toUri().toASCIIString() + java.net.URI(null, null, fragment).toASCIIString()
 
     /** Match the current history scope using fresh server records, never browser-supplied ownership. */
     fun authorizeDirectory(id: String, directory: String, roots: List<String>, historyScope: String,

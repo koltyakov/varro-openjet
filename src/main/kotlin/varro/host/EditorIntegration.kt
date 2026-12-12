@@ -11,6 +11,7 @@ import com.intellij.openapi.fileEditor.FileEditorManager
 import com.intellij.openapi.fileEditor.FileEditorStateLevel
 import com.intellij.openapi.fileEditor.OpenFileDescriptor
 import com.intellij.openapi.fileEditor.TextEditorWithPreview
+import com.intellij.openapi.fileEditor.impl.HTMLEditorProvider
 import com.intellij.openapi.fileTypes.FileType
 import com.intellij.openapi.fileTypes.FileTypeManager
 import com.intellij.openapi.fileTypes.FileTypes
@@ -134,11 +135,23 @@ class EditorIntegration(private val project: Project) {
         if (fragment != null) {
             if (file.isDirectory) return "unavailable"
             try {
-                if (project.getService(MarkdownHeadingPreview::class.java)?.open(file, fragment) == true) return "opened"
+                when (FileReferences.fragmentKind(file.name)) {
+                    FileReferences.FragmentKind.MARKDOWN ->
+                        if (project.getService(MarkdownHeadingPreview::class.java)?.open(file, fragment) == true) return "opened"
+                    FileReferences.FragmentKind.HTML -> if (com.intellij.ui.jcef.JBCefApp.isSupported()) {
+                        val url = FileReferences.htmlPreviewUrl(file.toNioPath(), fragment)
+                        var opened = false
+                        ApplicationManager.getApplication().invokeAndWait {
+                            opened = HTMLEditorProvider.openEditor(project, file.name, HTMLEditorProvider.Request.url(url)) != null
+                        }
+                        if (opened) return "opened"
+                    }
+                    null -> return "unavailable"
+                }
             } catch (cancelled: java.util.concurrent.CancellationException) {
                 throw cancelled
             } catch (failure: Exception) {
-                log.warn("Markdown preview unavailable for $path; opening its registered editor", failure)
+                log.warn("Preview unavailable for $path; opening its registered editor", failure)
             }
         }
         var result = "unavailable"

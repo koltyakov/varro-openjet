@@ -184,6 +184,8 @@ class OpenCodeV2IntegrationTest {
         val workspace = Files.createDirectory(root.resolve("workspace"))
         val providerRequests = java.util.concurrent.atomic.AtomicInteger()
         val providerInputs = CopyOnWriteArrayList<com.google.gson.JsonObject>()
+        val shellCommand = if (System.getProperty("os.name").startsWith("Windows")) "ping -n 30 127.0.0.1 > NUL" else "sleep 30"
+        val shellRequested = java.util.concurrent.atomic.AtomicBoolean()
         val oneShotOutput = AtomicReference("OpenJet stream verified.")
         val streamGate = AtomicReference<java.util.concurrent.CountDownLatch?>()
         val provider = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
@@ -204,9 +206,18 @@ class OpenCodeV2IntegrationTest {
             val response = if (input.bool("stream") == true) {
                 streamGate.get()?.await(20, TimeUnit.SECONDS)
                 exchange.responseHeaders.add("Content-Type", "text/event-stream")
+                val startShell = input.arr("messages")?.lastOrNull { it.asObjectOrNull().str("role") == "user" }
+                    .asObjectOrNull()?.get("content").toString().contains("RUN_BACKGROUND_FIXTURE") &&
+                    input.arr("tools")?.any { it.asObjectOrNull().obj("function").str("name") == "shell" } == true &&
+                    shellRequested.compareAndSet(false, true)
+                val delta = if (startShell) Json.obj("tool_calls" to listOf(Json.obj(
+                    "index" to 0, "id" to "call_fixture_shell", "type" to "function",
+                    "function" to Json.obj("name" to "shell", "arguments" to Json.stringify(Json.obj(
+                        "command" to shellCommand, "background" to true))))))
+                else Json.obj("content" to oneShotOutput.get())
                 val chunks = listOf(
-                    Json.obj("id" to "chatcmpl-fixture", "object" to "chat.completion.chunk", "created" to 1, "model" to "fixture", "choices" to listOf(Json.obj("index" to 0, "delta" to Json.obj("content" to oneShotOutput.get()), "finish_reason" to null))),
-                    Json.obj("id" to "chatcmpl-fixture", "object" to "chat.completion.chunk", "created" to 1, "model" to "fixture", "choices" to listOf(Json.obj("index" to 0, "delta" to Json.obj(), "finish_reason" to "stop")), "usage" to usage))
+                    Json.obj("id" to "chatcmpl-fixture", "object" to "chat.completion.chunk", "created" to 1, "model" to "fixture", "choices" to listOf(Json.obj("index" to 0, "delta" to delta, "finish_reason" to null))),
+                    Json.obj("id" to "chatcmpl-fixture", "object" to "chat.completion.chunk", "created" to 1, "model" to "fixture", "choices" to listOf(Json.obj("index" to 0, "delta" to Json.obj(), "finish_reason" to if (startShell) "tool_calls" else "stop")), "usage" to usage))
                 chunks.joinToString("") { "data: $it\n\n" } + "data: [DONE]\n\n"
             } else {
                 exchange.responseHeaders.add("Content-Type", "application/json")
@@ -385,7 +396,7 @@ class OpenCodeV2IntegrationTest {
                 assertEquals(callsBeforeStop, providerRequests.get())
             }
             val shell = transport.request("POST", "/api/shell", Json.obj(
-                "command" to if (System.getProperty("os.name").startsWith("Windows")) "ping -n 30 127.0.0.1 > NUL" else "sleep 30",
+                "command" to shellCommand,
                 "cwd" to workspace.toString(), "metadata" to Json.obj("sessionID" to id),
             )).data.asObjectOrNull().obj("data")!!
             val shellID = shell.str("id")!!
@@ -639,6 +650,7 @@ class OpenCodeV2IntegrationTest {
                 }
             } else transport.request("DELETE", "/session/$id")
             assertFalse(transport.request("GET", "/session").data!!.asJsonArray.any { it.asObjectOrNull().str("id") == id })
+            if (OpenCodeCli.compareVersions(version, "2.5.1") >= 0) verifyProcessStop(transport, workspace, providerInputs, shellCommand)
             if (OpenCodeCli.compareVersions(version, "2.0.32") >= 0) verifyAttachedQuotaCredentials(transport, root)
             if (OpenCodeCli.compareVersions(version, "2.3.0") >= 0) verifyTransferredWorktree(transport, root)
             if (OpenCodeCli.compareVersions(version, "2.4.3") >= 0) verifyPrimaryModelRouting(transport, root, providerInputs)
@@ -654,6 +666,37 @@ class OpenCodeV2IntegrationTest {
             provider.stop(0)
             providerExecutor.shutdownNow()
         }
+    }
+
+    private fun verifyProcessStop(transport: OpenCodeTransport, workspace: java.nio.file.Path,
+        requests: List<com.google.gson.JsonObject>, command: String) {
+        val options = RequestOptions(directory = workspace.toString())
+        val session = transport.request("POST", "/session", Json.obj("title" to "Process stop fixture",
+            "permission" to listOf(Json.obj("permission" to "shell", "pattern" to command, "action" to "allow"))), options)
+        val id = requireNotNull(session.data.asObjectOrNull().text("id"))
+        val path = "/session/$id/background-process"
+        fun runningShell() = transport.request("GET", path, options = options).data.asArrayOrNull()!!
+            .firstOrNull { it.asObjectOrNull().str("status") == "running" }.asObjectOrNull().text("id")
+        try {
+            transport.request("POST", "/session/$id/prompt_async", Json.obj(
+                "model" to Json.obj("providerID" to "fixture", "modelID" to "fixture"),
+                "parts" to listOf(Json.obj("type" to "text", "text" to "RUN_BACKGROUND_FIXTURE"))), options)
+            waitFor("Fixture did not start a background shell job") {
+                transport.request("GET", "/session/status", options = options).data.asObjectOrNull().obj(id).bool("background") == true &&
+                    runningShell() != null
+            }
+            val before = requests.size
+            transport.request("DELETE", "$path/${requireNotNull(runningShell())}", options = options)
+            waitFor("Agent did not receive the shell cancellation") {
+                requests.drop(before).flatMap { it.arr("messages")?.toList().orEmpty() }
+                    .mapNotNull { it.asObjectOrNull().str("content") }
+                    .firstOrNull { it.contains("<background-result kind=\"shell\"") }?.let {
+                        assertTrue(it.contains("state=\"cancelled\"") && it.contains("Cancelled"))
+                        assertFalse(it.contains("Shell.NotFoundError"))
+                        true
+                    } == true && runningShell() == null
+            }
+        } finally { transport.request("DELETE", "/session/$id", options = options) }
     }
 
     private fun verifyPrimaryModelRouting(transport: OpenCodeTransport, root: java.nio.file.Path, requests: List<com.google.gson.JsonObject>) {

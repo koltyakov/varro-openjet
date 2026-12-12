@@ -312,6 +312,13 @@ internal class OpenCodeV2Adapter(
         }
         Regex("^/session/([^/]+)(?:/(.*))?$").matchEntire(route)?.let { match ->
             val id = decode(match.groupValues[1]); val endpoint = "/api/session/${encode(id)}"; val action = match.groupValues[2]
+            fun cancelJobs(shellID: String? = null): Set<String> {
+                val choices = mutableMapOf<String, JsonObject>()
+                return backgroundJobs.cancel(id, shellID, { data("GET", it) }, { raw("POST", it, Json.obj()) }) { job ->
+                    val owner = job.str("sessionID")!!
+                    choices.getOrPut(owner) { backgroundServices.read(owner) }.bool(job.str("shellID")!!) == true
+                }
+            }
             if (action == "followup-usage" && method == "GET") {
                 require(body == null) { "Follow-up usage does not accept a body" }
                 val usage = OpenCodeV2FollowupUsage.read(
@@ -368,10 +375,10 @@ internal class OpenCodeV2Adapter(
                 require(cursor == null || (Regex("[0-9]+").matches(cursor) && cursor.toLongOrNull()?.let { it <= 9_007_199_254_740_991L } == true)) { "Invalid background output cursor" }
                 val target = "/api/shell/${encode(shellID)}"
                 val shell = data("GET", scoped(target)).asObjectOrNull() ?: error("Invalid background process")
-                check(shell.obj("metadata").str("sessionID") == id) { "404 Background process not found" }
+                check(shell.str("id") == shellID && shell.obj("metadata").str("sessionID") == id) { "404 Background process not found" }
                 if (method == "DELETE") {
-                    // Released V2 APIs do not support silent cancellation; deletion may notify the owning session.
-                    raw("DELETE", scoped(target))
+                    // Deleting a shell while its native job is running reports a failure to the agent.
+                    if (shellID !in cancelJobs(shellID)) raw("DELETE", scoped(target))
                     backgroundServices.forget(shellID)
                     backgroundWork.observe("shell.deleted", Json.obj("id" to shellID), directory)
                     notifyBackgroundChange(id, directory)
@@ -437,10 +444,7 @@ internal class OpenCodeV2Adapter(
                 "message" -> if (method == "GET") return messages(id, directory, query, options)
                 "abort", "summarize" -> {
                     if (action == "abort" && backgroundWork.isWaiting(id)) {
-                        val choices = mutableMapOf<String, JsonObject>()
-                        val cancelledShells = backgroundJobs.cancel(id, { data("GET", it) }, { raw("POST", it, Json.obj()) }) { job ->
-                            choices.getOrPut(job.str("sessionID")!!) { backgroundServices.read(job.str("sessionID")!!) }.bool(job.str("shellID")!!) == true
-                        }
+                        val cancelledShells = cancelJobs()
                         backgroundWork.shellIDs(id).filterNot { it in cancelledShells }.forEach { raw("DELETE", scoped("/api/shell/${encode(it)}")) }
                         backgroundWork.clearSession(id)
                     }

@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `adeb27b85310`, version 0.40.0. Tested baselines are V1 1.19.6 and V2 2.5.1. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `931c3fd4aa79`, version 1.0.0. Tested baselines are V1 1.19.6 and V2 2.5.1. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -55,7 +55,16 @@ The default CLI search prefers `opencode2` over `opencode`. An explicit command 
 - `OpenCodeV2BackgroundServices.kt` persists service choices under `background-services/` in the shared V2 state directory. Services remain visible without keeping a session busy, and ordinary abort does not stop them. `BackgroundProcessJudge.kt` uses the permission reviewer's chat model and stateless generation to classify lifetime, with a 20-second deadline and at most four concurrent reviews per adapter. Invalid verdicts preserve the current choice. Reviews run again after 5, 10, 20 and 30 minutes, then every 30 minutes; manual choices always win.
 - `OpenCodeV2SessionState.kt` persists Varro metadata and fallback timestamps for older servers. Capable servers use native archive state without migrating or deleting old annotations. These files are compatible with Varro's annotations.
 
-Background-process list, stop, service-choice and output routes check session ownership before exposing or mutating a shell. List responses exclude private metadata and log paths. Initial log reads probe size and return only the last 64 KiB; subsequent reads use byte cursors with the same chunk limit. Saved choices use Varro-compatible owner-directory locks and atomic writes. The process dialog stops directly through `DELETE /api/shell/:id`, without submitting a chat prompt or interrupting unrelated work. Released 2.2.6 has no cancellation-reason or silent-stop option. Stopping an agent-owned shell can emit a synthetic `Shell.NotFoundError` completion notice and resume the assistant through OpenCode's normal completion flow. Hiding that notice would not prevent backend execution; silent cancellation needs an upstream shell/job notification change.
+Background-process list, stop, service-choice and output routes check session ownership before exposing or mutating a shell. List responses exclude private metadata and log paths. Initial log reads probe size and return only the last 64 KiB; subsequent reads use byte cursors with the same chunk limit. Saved choices use Varro-compatible owner-directory locks and atomic writes.
+
+On V2 2.4.0 and later, **Stop process** cancels the running job with the selected
+session and shell IDs through `POST /api/experimental/job/{id}/cancel`. This includes
+explicitly selected services. Older servers, missing job routes (404) and shells
+without a running job use `DELETE /api/shell/{id}`. Other errors leave the process
+tracked. OpenCode can wake the agent with a cancellation or, on the fallback path,
+`Shell.NotFoundError`. V2 prompt guidance tells the agent to leave the process
+stopped unless asked. Stopping a waiting session instead cancels non-service jobs
+including descendants, then interrupts the session.
 
 History reads include admitted user inputs still in the inbox, marked with their queue or steer delivery mode. Pagination filters control records and reads preceding context to recover assistant parent IDs. Aggregate response budgets and repeated-cursor checks bound those reads.
 
@@ -4519,6 +4528,38 @@ hook. No isolated server remained after cleanup.
 No required backend gap remains in this delta. The VS Code demo and Marketplace
 keywords are platform-specific. Native notification delivery, Windows and Linux
 GUI behavior and live provider traffic were not exercised.
+
+## Varro 1.0.0 sync
+
+Reviewed `adeb27b85310..931c3fd4aa79` across the extension, shared protocol,
+configuration, native notification helper and webview. The V1 SDK stays at
+1.19.6 and the V2 client at 2.5.1. There are no new settings or dependencies.
+
+| Upstream change | OpenJet behavior |
+| --- | --- |
+| `shared/file-reference.ts`, `util/webview-message.ts`, `context-provider.ts` | `FileReferences.kt` validates decoded HTML and Markdown fragments separately from paths. `EditorIntegration.kt` opens HTML anchors in the IDE browser and falls back to the registered editor. |
+| `opencode-v2-adapter.ts`, `rest-proxy.ts` | `OpenCodeV2Adapter.kt` checks both IDs. `OpenCodeV2BackgroundJobs.kt` limits explicit cancellation to the matching running shell job. `RestProxy.kt` adds V2 stop guidance to chat and scheduled Continue. |
+| `schedules-view.ts` | `SchedulesDialog.kt` places Location beside Name and shows Last run separately from Status. A failed run does not disable an active schedule. |
+| `sidebar-provider.ts`, `notification-click-relay.ts`, `native/macos-notifications/main.m`, `about-view.ts` | The VS Code window callback relay and About HTML layout are platform-specific. `ProjectNotifications.kt` already binds the IDE's Open chat action to the sending project and session. The OS banner itself has no Varro callback on JetBrains. |
+| Composer, settings, session deletion, model picker and transcript | The vendored UI handles these changes with the existing bridge. Deleting a session while browsing the list keeps the composer there. |
+
+The local provider fixture exercised an agent-owned shell on published OpenCode
+2.5.1. After Stop process, the provider received `state="cancelled"` and
+`Cancelled` without `Shell.NotFoundError`. The separate management-shell case
+still verifies deletion without a provider call.
+
+The isolated IntelliJ 2026.2.2 sandbox on macOS opened a file containing `#` in
+its name at the requested HTML anchor. It also verified the composer schedule
+link, location, last result, Run now and Pause. Another 834 focused upstream
+tests and 45 Chromium scenarios passed, including slow scrollbar drags.
+
+The 0.15.1 build passed 1,168 Kotlin tests, including all seven released V2
+cases, and 134 browser host tests. The optional database benchmark and V1
+integration fixture were skipped. The packaged ZIP excludes the sandbox hook.
+No isolated server remained after cleanup.
+
+No required backend gap remains in this delta. Native notification delivery,
+Windows and Linux IDE behavior and live provider traffic were not exercised.
 
 ## Verification
 
