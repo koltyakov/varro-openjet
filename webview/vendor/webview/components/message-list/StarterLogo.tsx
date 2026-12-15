@@ -1,11 +1,11 @@
-import { createSignal, onSettled } from 'solid-js';
+import { createEffect, createSignal } from 'solid-js';
 import chatLogoUri from '../../../../assets/icon.png?inline';
 import { toCssUrl } from '../UiIcon';
 import { TileWaves } from './TileWaves';
 
 const WAVE_SIZE = 64;
 
-export function StarterLogo(props: { contained?: boolean } = {}) {
+export function StarterLogo(props: { contained?: boolean; sweepKey?: number } = {}) {
   // oxlint-disable-next-line no-unassigned-vars
   let logoRef: HTMLImageElement | undefined;
   // oxlint-disable-next-line no-unassigned-vars
@@ -13,66 +13,33 @@ export function StarterLogo(props: { contained?: boolean } = {}) {
   let waves: TileWaves | undefined;
   const [position, setPosition] = createSignal<{ top: string; left: string }>();
 
-  onSettled(() => {
-    const cleanups: Array<() => void> = [];
-
-    if (props.contained && canvasRef) {
+  createEffect(
+    () => props.sweepKey,
+    (sweepKey) => {
+      if (!canvasRef) return;
       waves = new TileWaves(canvasRef);
-      cleanups.push(() => waves?.dispose());
+      const area = !props.contained && logoRef?.closest<HTMLElement>('.interactive-list-shell');
+      if (!area) return () => waves?.dispose();
+
+      const updatePosition = () => {
+        waves?.stop();
+        const box = area.getBoundingClientRect();
+        setPosition({
+          top: `${box.top + box.height / 2}px`,
+          left: `${box.left + box.width / 2}px`,
+        });
+      };
+
+      // Capture the initial message area, not its later composer-driven resizing.
+      updatePosition();
+      if (sweepKey !== undefined) waves.sweep();
+      window.addEventListener('resize', updatePosition);
       return () => {
-        for (const cleanup of cleanups.toReversed()) cleanup();
+        waves?.dispose();
+        window.removeEventListener('resize', updatePosition);
       };
     }
-    const logo = logoRef;
-    const area = logo?.closest<HTMLElement>('.interactive-list-shell');
-    const hints = logo
-      ?.closest('.chat-empty-state')
-      ?.querySelector<HTMLElement>('.chat-empty-hints');
-    if (!logo || !area || !hints || !canvasRef)
-      return () => {
-        for (const cleanup of cleanups.toReversed()) cleanup();
-      };
-    waves = new TileWaves(canvasRef);
-
-    const updateOverlap = () => {
-      const logoBox = logo.getBoundingClientRect();
-      const hintsBox = hints.getBoundingClientRect();
-      const overlaps =
-        logoBox.left < hintsBox.right &&
-        logoBox.right > hintsBox.left &&
-        logoBox.top < hintsBox.bottom &&
-        logoBox.bottom > hintsBox.top;
-      hints.classList.toggle('is-logo-overlapping', overlaps);
-    };
-
-    const updatePosition = () => {
-      waves?.stop();
-      const box = area.getBoundingClientRect();
-      setPosition({
-        top: `${box.top + box.height / 2}px`,
-        left: `${box.left + box.width / 2}px`,
-      });
-      updateOverlap();
-    };
-
-    // Capture the initial message area, not its later composer-driven resizing.
-    updatePosition();
-    const observer = new ResizeObserver(updateOverlap);
-    observer.observe(area);
-    observer.observe(logo);
-    observer.observe(hints);
-    window.addEventListener('resize', updatePosition);
-    cleanups.push(() => {
-      waves?.dispose();
-      observer.disconnect();
-      window.removeEventListener('resize', updatePosition);
-      hints.classList.remove('is-logo-overlapping');
-    });
-
-    return () => {
-      for (const cleanup of cleanups.toReversed()) cleanup();
-    };
-  });
+  );
 
   return (
     <span

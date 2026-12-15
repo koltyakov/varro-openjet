@@ -43,9 +43,11 @@ data class ServerErrorDetail(
     val required: String? = null,
     val cause: String? = null,
     val retrying: Boolean? = null,
+    val installHost: JsonObject? = null,
 ) {
     fun toJson(): JsonObject = JsonObject().apply {
         addProperty("kind", kind.id)
+        installHost?.let { add("installHost", it) }
         installMethod?.let { addProperty("installMethod", it.id) }
         suggestedCommand?.let { addProperty("suggestedCommand", it) }
         blockedBy?.let { addProperty("blockedBy", it.id) }

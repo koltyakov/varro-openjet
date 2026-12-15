@@ -26,6 +26,8 @@ import varro.protocol.str
 import varro.protocol.strings
 import varro.protocol.text
 import varro.server.OpenCodeServer
+import varro.server.OpenCodeCli
+import varro.server.ServerErrorKind
 import varro.server.ServerEvents
 import varro.server.ServerStatus
 import varro.server.WorkspacePaths
@@ -81,6 +83,7 @@ class VarroProjectService(private val project: Project) : Disposable {
     @Volatile private var permissionLease = 0L
 
     private val started = AtomicBoolean(false)
+    private val checkingInstall = AtomicBoolean(false)
     private val lastStatus = AtomicReference<ServerStatus>(ServerStatus.Stopped)
     private val streamingToolContent = StreamingToolContent()
 
@@ -538,9 +541,8 @@ class VarroProjectService(private val project: Project) : Disposable {
             addProperty("expandThinking", settings.chatExpandThinking)
             addProperty("groupActiveEdits", settings.chatGroupActiveEdits)
             addProperty("showChangedFiles", settings.chatShowChangedFiles)
-            addProperty("showTurnTimer", settings.chatShowTurnTimer)
+            addProperty("showAutoApproveDots", settings.permissionsShowAutoApproveDots)
             addProperty("busySendMode", settings.chatBusySendMode)
-            addProperty("groupComposerBlocks", settings.chatGroupComposerBlocks)
             addProperty("remoteImages", settings.remoteImageMode())
             addProperty("promptCompletionModel", settings.chatPromptCompletionModel)
             addProperty("followupsEnabled", settings.chatFollowupsEnabled)
@@ -584,9 +586,8 @@ class VarroProjectService(private val project: Project) : Disposable {
                 "expandThinking" to settings.chatExpandThinking,
                 "groupActiveEdits" to settings.chatGroupActiveEdits,
                 "showChangedFiles" to settings.chatShowChangedFiles,
-                "showTurnTimer" to settings.chatShowTurnTimer,
+                "showAutoApproveDots" to settings.permissionsShowAutoApproveDots,
                 "busySendMode" to settings.chatBusySendMode,
-                "groupComposerBlocks" to settings.chatGroupComposerBlocks,
                 "remoteImages" to settings.remoteImageMode(),
                 "promptCompletionModel" to settings.chatPromptCompletionModel,
                 "followupsEnabled" to settings.chatFollowupsEnabled,
@@ -740,10 +741,18 @@ class VarroProjectService(private val project: Project) : Disposable {
     private fun reportStatusFailure(status: ServerStatus) {
         if (status !is ServerStatus.Error) return
         if (isToolWindowVisible()) return
-        NotificationGroupManager.getInstance()
+        val missing = status.detail?.kind == ServerErrorKind.CLI_MISSING
+        if (missing && panels.any { it.component.isShowing }) return
+        val notification = NotificationGroupManager.getInstance()
             .getNotificationGroup(NOTIFICATION_GROUP)
             .createNotification("Varro: OpenCode unavailable", status.message, NotificationType.WARNING)
-            .notify(project)
+        if (missing) {
+            notification.addAction(com.intellij.notification.NotificationAction.createSimple("Set up OpenCode") { showToolWindow() })
+            notification.addAction(com.intellij.notification.NotificationAction.createSimple("Install instructions") {
+                openExternal("https://opencode.ai/v2/docs/")
+            })
+        }
+        notification.notify(project)
     }
 
     private fun isToolWindowVisible(): Boolean = runCatching {
@@ -775,6 +784,9 @@ class VarroProjectService(private val project: Project) : Disposable {
 
         try {
             when (type) {
+                "starters/watch" -> host?.starters?.watch(payload) {
+                    context.context.arr("workspaceFolders")?.mapNotNull { it.asObjectOrNull().text("path") }.orEmpty()
+                }
                 "dictation/request" -> {
                     val target = host ?: return
                     dictationIntegration.handleRequest(payload, target::post)
@@ -941,6 +953,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 "terminal-selection/clear" -> broadcast("terminal-selection/update", null)
 
                 // --- Server -----------------------------------------------------
+                "server/setup" -> setupServer(payload.str("action"), isCancelled)
                 "server/restart" -> restartServer(payload.bool("force") == true)
                 "server/restart/check" -> if (server.isAttachOnly()) restartServer(false) else broadcast(
                     "server/restart-blocked",
@@ -1178,9 +1191,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         payload.bool("expandThinking")?.let { settings.chatExpandThinking = it }
         payload.bool("groupActiveEdits")?.let { settings.chatGroupActiveEdits = it }
         payload.bool("showChangedFiles")?.let { settings.chatShowChangedFiles = it }
-        payload.bool("showTurnTimer")?.let { settings.chatShowTurnTimer = it }
         payload.str("busySendMode")?.takeIf { it == "queue" || it == "steer" }?.let { settings.chatBusySendMode = it }
-        payload.bool("groupComposerBlocks")?.let { settings.chatGroupComposerBlocks = it }
         payload.bool("followupsEnabled")?.let { settings.chatFollowupsEnabled = it }
         payload.str("followupModel")?.let { settings.chatFollowupModel = it.trim() }
         if (payload?.has("followupsEnabled") == true || payload?.has("followupModel") == true) {
@@ -1238,6 +1249,61 @@ class VarroProjectService(private val project: Project) : Disposable {
     }
 
     // --- Commands the IDE side triggers ---------------------------------------
+
+    private fun setupServer(action: String?, cancelled: () -> Boolean) {
+        val status = server.currentStatus() as? ServerStatus.Error ?: return
+        val kind = status.detail?.kind
+        if (kind != ServerErrorKind.CLI_MISSING && kind != ServerErrorKind.CLI_PATH_INVALID) return
+        val original = settings.serverCommand
+        fun current() = !cancelled() && !project.isDisposed && !server.isAttachOnly() && server.currentStatus() === status
+        if (!current()) return
+        try {
+            when (action) {
+                "show-terminal" -> return terminal.showInstallTerminal {
+                    notify("The OpenCode Install terminal is closed. Check again or return to the install instructions.", NotificationType.INFORMATION)
+                }
+                "choose", "automatic" -> {
+                    if (action == "automatic" && kind != ServerErrorKind.CLI_PATH_INVALID) return
+                    var command: String? = null
+                    ApplicationManager.getApplication().invokeAndWait {
+                        if (!current()) return@invokeAndWait
+                        if (action == "choose") {
+                            val descriptor = com.intellij.openapi.fileChooser.FileChooserDescriptorFactory.createSingleFileDescriptor()
+                                .withTitle("Choose the OpenCode Executable on This Host")
+                            val file = com.intellij.openapi.fileChooser.FileChooser.chooseFile(descriptor, project, null)
+                            if (file?.isInLocalFileSystem == true) command = file.toNioPath().toString()
+                        } else if (com.intellij.openapi.ui.Messages.showYesNoDialog(project,
+                            "Clear the saved OpenCode path and search for OpenCode automatically?", "OpenCode Setup",
+                            "Clear Path", "Cancel", com.intellij.openapi.ui.Messages.getWarningIcon()) == com.intellij.openapi.ui.Messages.YES) {
+                            command = ""
+                        }
+                    }
+                    val selected = command ?: return
+                    if (selected.isNotEmpty()) OpenCodeCli.validateSelection(java.nio.file.Path.of(selected))
+                    if (!current() || settings.serverCommand != original) return
+                    settings.serverCommand = selected
+                    ApplicationManager.getApplication().messageBus.syncPublisher(VarroSettings.TOPIC).settingsChanged()
+                }
+                "detect", "check" -> {
+                    if (!checkingInstall.compareAndSet(false, true)) return
+                    try {
+                        server.cli.clearCache()
+                        val found = server.cli.resolve().found
+                        if (!found || server.cli.readInstalledVersion() == null) {
+                            if (action == "check" && current()) notify(
+                                if (found) "OpenCode is not ready yet. Check the install terminal for errors."
+                                else "OpenCode was not found. Check the terminal or choose the installed file.", NotificationType.INFORMATION)
+                            return
+                        }
+                    } finally { checkingInstall.set(false) }
+                }
+                else -> return
+            }
+            if (current()) restartServer(false)
+        } catch (failure: Exception) {
+            if (current()) notify("OpenCode setup failed: ${failure.message}", NotificationType.ERROR)
+        }
+    }
 
     fun restartServer(force: Boolean) {
         if (server.isAttachOnly() && server.currentStatus() is ServerStatus.Running) {
@@ -1754,7 +1820,7 @@ class VarroProjectService(private val project: Project) : Disposable {
     companion object {
         private val SLOW_MESSAGES = setOf(
             "files/pick", "files/drop", "files/drop-content", "pdfs/store", "images/store", "files/search",
-            "database/attach", "file/read", "vscode/open", "server/restart/check",
+            "database/attach", "file/read", "vscode/open", "server/restart/check", "server/setup",
             "permission-mode/update", "session-model/update", "session-plan-state/update",
             "quota-continuation/update",
         )

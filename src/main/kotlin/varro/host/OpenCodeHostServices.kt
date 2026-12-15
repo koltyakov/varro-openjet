@@ -88,7 +88,8 @@ class OpenCodeHostServices(
 
     // --- OpenCode configuration -----------------------------------------------
 
-    private val followups = FollowupService({ server.transport.apiVersion }, server.transport::request)
+    private val followups = FollowupService({ server.transport.apiVersion }, server.transport::request,
+        baseDirectory = { globalConfigDirectory().toString() }, serverIdentity = { server.requestGeneration() to server.url() })
     private fun followupConfiguration() = Triple(settings.chatFollowupsEnabled, settings.chatFollowupModel.trim(),
         server.requestGeneration() to server.url())
     private var followupPreferences = followupConfiguration()
@@ -417,7 +418,7 @@ class OpenCodeHostServices(
         jev = JevDecisions(JevClient(decisionProviders::apiKey), decisionProviders::directModel, decisionProviders::hasApiKey),
         native = nativeDecisions,
         apiVersion = { server.transport.apiVersion },
-        readShellConfig = { id ->
+        permissionReader = { id ->
             val generation = server.requestGeneration() to server.url()
             val options = RequestOptions(timeoutMs = 2000, maxResponseBytes = 4 * 1024 * 1024,
                 deadlineNanos = System.nanoTime() + 2_000_000_000L,
@@ -425,7 +426,9 @@ class OpenCodeHostServices(
             val session = server.transport.request("GET", "/session/${varro.server.OpenCodeV2Adapter.encode(id)}", options = options).data.asObjectOrNull()
             val directory = session.text("directory") ?: error("Cannot verify permission workspace")
             require(session.str("id") == id) { "Cannot verify permission session" }
-            server.transport.request("GET", "/config", options = options.copy(directory = directory)).data
+            fun read(path: String, limit: Int) = server.transport.request("GET", path,
+                options = options.copy(directory = directory, maxResponseBytes = limit.toLong())).data
+            ::read
         },
     )
 

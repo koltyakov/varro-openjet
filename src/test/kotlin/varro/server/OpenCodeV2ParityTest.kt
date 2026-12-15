@@ -158,7 +158,8 @@ class OpenCodeV2ParityTest {
             }
             val adapter = OpenCodeV2Adapter({ _, path, _, _ -> OpenCodeResponse(when (path) {
                 "/api/model", "/api/provider" -> Json.obj("data" to emptyList<Any>())
-                "/api/integration" -> Json.obj("data" to listOf(Json.obj("id" to "cloud", "name" to "Cloud")))
+                "/api/integration" -> Json.obj("data" to listOf(Json.obj("id" to "cloud", "name" to "Cloud",
+                    "connections" to listOf(Json.obj("type" to "credential")))))
                 "/api/config" -> Json.obj("data" to listOf(Json.obj("info" to config)))
                 else -> error("Unexpected $path")
             }) }, OpenCodeV2SessionState(temporary.newFolder().toPath()))

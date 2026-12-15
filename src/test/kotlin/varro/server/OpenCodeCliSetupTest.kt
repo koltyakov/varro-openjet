@@ -4,9 +4,21 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class OpenCodeCliSetupTest {
-    @Test fun `missing CLI notification focuses on installing V2 without restart or legacy guidance`() {
+    @org.junit.Rule @JvmField val temporary = org.junit.rules.TemporaryFolder()
+
+    @Test fun `native setup accepts only executable OpenCode files`() {
+        val file = temporary.newFile("opencode2")
+        file.setExecutable(true)
+        OpenCodeCli.validateSelection(file.toPath(), false)
+        val other = temporary.newFile("another").apply { setExecutable(true) }
+        assertThrows(IllegalArgumentException::class.java) { OpenCodeCli.validateSelection(other.toPath(), false) }
+        assertThrows(IllegalArgumentException::class.java) { OpenCodeCli.validateSelection(temporary.newFolder("opencode").toPath(), false) }
+        assertThrows(IllegalArgumentException::class.java) { OpenCodeCli.validateSelection(file.toPath().fileName, false) }
+    }
+
+    @Test fun `missing CLI notification points to host specific setup`() {
         val message = OpenCodeCli.MISSING_CLI_MESSAGE
-        assertEquals("OpenCode CLI not found. Install OpenCode v2 with: npm i -g @opencode/cli.", message)
+        assertTrue(message.contains("set up OpenCode or choose an installed copy"))
         assertFalse(Regex("\\bv1\\b|restart", RegexOption.IGNORE_CASE).containsMatchIn(message))
         val info = OpenCodeCommandInfo("opencode", false, "", OpenCodeInstallMethod.UNKNOWN, emptyList())
         assertEquals(message, OpenCodeCliMissingException(info).message)

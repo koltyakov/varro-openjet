@@ -42,6 +42,7 @@ import {
 } from '../../shared/database-context';
 import { isSameWorkspacePath, normalizeWorkspaceIdentity } from '../../shared/workspace-path';
 import { requestWorkspaceSelection } from '../lib/workspace-selection';
+import { traceQueue } from '../lib/queue-trace';
 import { toggleIssuesEnabled } from '../lib/state-attachments';
 import { prepareForComposerCollapse } from '../lib/message-list-layout';
 import { STORAGE_KEYS, writeStored } from '../lib/state-storage';
@@ -151,8 +152,6 @@ import {
   setErrorRetry,
   loadingLastActivityAt,
   loadingStartedAt,
-  showTurnTimer,
-  groupComposerBlocks,
   getModelRouteNames,
   getReviewerModelNames,
   getMessageLookup,
@@ -258,7 +257,9 @@ import { recordSessionPause } from '../lib/session-pauses';
 import { isSessionResumeMessage } from '../../shared/session-pauses';
 import { setError } from '../lib/app-state';
 import {
+  beginFirstSend,
   detachDiscardableActiveBlankSession,
+  getComposerWorkspacePath,
   getDiscardableActiveBlankSessionId,
   getNewChatDraftGeneration,
 } from '../lib/new-chat-draft';
@@ -290,6 +291,7 @@ import {
 } from './chat-input/RichComposerArea';
 import { DropOverlay } from './chat-input/DropOverlay';
 import {
+  PendingSteers,
   QUEUED_MESSAGE_DRAG_TYPE,
   QueuedMessages,
   type QueuedMessageItem,
@@ -1009,19 +1011,7 @@ export function ChatInput(
       (!state.messagesLoading &&
         !getMessageLookup().bySessionId.get(composerSessionId() ?? '')?.length)
   );
-  const selectedWorkspacePath = createMemo(() => {
-    const session = state.sessions.find((item) => item.id === state.activeSessionId);
-    if (
-      props.newSession ||
-      !session ||
-      (getDiscardableActiveBlankSessionId() && manualWorkspaceSelection())
-    ) {
-      return manualWorkspaceSelection()
-        ? (pendingWorkspacePath() ?? state.editorContext.workspacePath)
-        : null;
-    }
-    return session?.workspaceScope === 'workspace' ? null : (session?.directory ?? null);
-  });
+  const selectedWorkspacePath = createMemo(() => getComposerWorkspacePath(props.newSession));
 
   let previousDraftNonempty = untrack(
     () =>
@@ -3066,10 +3056,6 @@ export function ChatInput(
       e.preventDefault();
       e.stopPropagation();
       if (e.isComposing || e.repeat) return;
-      if (getSendBlockedReason()) {
-        reportBlockedSend();
-        return;
-      }
       sendFromUi('queue-paused');
       return;
     }
@@ -3593,6 +3579,7 @@ export function ChatInput(
         : undefined;
     const serverCommandName = fallbackCommand?.serverCommand ?? skillCommand?.name;
     if (builtInCommand === null && !fallbackCommand && !serverCommandName) return false;
+    const finishFirstSend = serverCommandName ? beginFirstSend(composerSessionId()) : undefined;
     setHistoryIndex(null);
     setHistoryDraft('');
     invalidatePendingPdfAttachments();
@@ -3622,6 +3609,7 @@ export function ChatInput(
         ) {
           setInputText(raw);
         }
+        finishFirstSend?.();
         setWorkspaceSendPending(false);
       }
       // A failed recognized command must not fall through to a normal prompt send.
@@ -3685,8 +3673,9 @@ export function ChatInput(
     const sendDraftKey = currentDraftKey();
     const savePaused = mode === 'queue-paused';
     if (savePaused) {
-      if (!composerSessionId()) {
-        showSessionActionFeedback('Open a conversation', 'warning');
+      if (!composerSessionId()) return;
+      if (getSendBlockedReason()) {
+        reportBlockedSend();
         return;
       }
       if (composerEditingMessage()) {
@@ -3732,6 +3721,7 @@ export function ChatInput(
     }
     const sendSessionId = composerSessionId();
     const sendSessionWasBusy = isComposerBusy();
+    traceQueue('send.intent', sendSessionId, { mode: mode ?? 'default', busy: sendSessionWasBusy });
     const queuedEdit = queuedMessageEdit();
     const pendingApproval = hasPendingApproval();
     if (
@@ -4024,6 +4014,7 @@ export function ChatInput(
         queuedEdit?.sessionId === sessionId && replaceQueuedMessage(queuedEdit.id, message);
       holdComposerHeightUntilMessageAppend(sessionId);
       if (!replaced) enqueueMessage(message);
+      traceQueue('send.queued', sessionId, { itemId: message.id });
       if (currentDraftKey() !== sendDraftKey) {
         writeOwnedDraft(sendDraftKey, '');
         releaseHeldComposerHeight(true);
@@ -4057,6 +4048,7 @@ export function ChatInput(
     invalidatePendingPdfAttachments();
     animateSubmittedContent();
     hideSubmittedAttachments(sendSessionId);
+    const finishFirstSend = beginFirstSend(sendSessionId);
     writeOwnedDraft(sendDraftKey, '');
     const clearedInputVersion = inputTextMutationVersion();
     resetPastedImageIndex();
@@ -4089,10 +4081,13 @@ export function ChatInput(
             ? captureExtensionContexts(composerExtensionContexts())
             : [],
         };
+      traceQueue('send.direct', sendSessionId, { mode: mode ?? 'default' });
       const pendingSend = sendMessage(sendableText, sendOptions);
       sent = await pendingSend;
     } catch {
       sent = false;
+    } finally {
+      finishFirstSend?.();
     }
     if (sent) {
       if (queuedEdit) removeQueuedMessage(queuedEdit.id);
@@ -4220,11 +4215,13 @@ export function ChatInput(
           options.omitContext = true;
         }
         if (selectedModel) options.selectedModel = selectedModel;
+        traceQueue('dispatch.send', item.sessionId, { itemId: item.id, messageId });
         return sendMessage(item.text, options);
       });
     } catch {
       sent = false;
     } finally {
+      traceQueue('dispatch.finish', item.sessionId, { itemId: item.id, sent });
       if (!sent && dispatchLease !== null) {
         releaseQueuedMessageDispatch(item, dispatchLease);
         if (queuedSessionDispatchPhases.get(item.sessionId)?.itemId === item.id) {
@@ -4426,6 +4423,11 @@ export function ChatInput(
         status,
         observedAt: Date.now(),
         revision: ++authoritativeQueuedStatusRevision,
+        snapshotStartedAt,
+      });
+      traceQueue('queue.status', sessionId, {
+        incoming: status,
+        revision: authoritativeQueuedStatusRevision,
         snapshotStartedAt,
       });
     } else {
@@ -6283,7 +6285,7 @@ export function ChatInput(
     composerSessionId() ? messagesBySession().get(composerSessionId()!) || [] : []
   );
   const activeTurnStartedAt = createMemo(() => {
-    if (props.newSession || !showTurnTimer()) return null;
+    if (props.newSession) return null;
     const entries = currentSessionMessageEntries();
     let latestAssistant: ReturnType<typeof getLatestAssistantMessageInfo> = null;
     let startedAt: number | null = null;
@@ -6855,6 +6857,7 @@ export function ChatInput(
   const [resolvedAutoApproveJudgeModel, setResolvedAutoApproveJudgeModel] =
     createSignal<Awaited<ReturnType<typeof client.varro.resolveJudgeModel>>>(null);
   const autoPermissionActivity = createMemo(() => {
+    if (!state.showAutoApproveDots || activePermissionMode() !== 'auto') return undefined;
     const sessionId = composerSessionId();
     if (!sessionId) return undefined;
     const sessionIds = getSessionTreeIdsForSession(sessionId);
@@ -7321,10 +7324,8 @@ export function ChatInput(
   const visibleQueuedItems = createMemo(() =>
     queuedForSession().filter((item) => !steeringQueuedMessageIds().has(item.id))
   );
-  const showQueuedMessages = () =>
-    !hasExpandedDiffOverlay() &&
-    (queuedForSession().length > 0 || pendingSteersForSession().length > 0) &&
-    !composerEditingMessage();
+  const showMessagePanels = () => !hasExpandedDiffOverlay() && !composerEditingMessage();
+  const queueCount = () => (showMessagePanels() && visibleQueuedItems().length) || null;
   // Todos already present when a session is shown, including a startup restore that mounts
   // the composer with them, are existing state. Only todos that appear after this session was
   // shown settled without any are new progress that animates in.
@@ -7384,12 +7385,9 @@ export function ChatInput(
     </Show>
   );
   const queuedMessagesBlock = () => (
-    <Show when={showQueuedMessages()}>
+    <Show when={queueCount()}>
       <QueuedMessages
         items={visibleQueuedItems()}
-        pendingSteers={pendingSteersForSession()}
-        canResumeSteering={canResumeSteering()}
-        onResumeSteering={() => void resumePendingSteering()}
         dispatchingItemId={dispatchingQueuedMessageId()}
         failedDispatchItemIds={failedQueuedMessageIds()}
         steeringItemIds={steeringQueuedMessageIds()}
@@ -7423,10 +7421,7 @@ export function ChatInput(
   const composerBlocks: ComposerBlock[] = [
     {
       kind: 'queue',
-      count: () =>
-        showQueuedMessages()
-          ? visibleQueuedItems().length + pendingSteersForSession().length || null
-          : null,
+      count: queueCount,
       render: queuedMessagesBlock,
     },
     {
@@ -7596,21 +7591,14 @@ export function ChatInput(
           directory={composerBackgroundServiceDirectory()}
         />
       </Show>
-      <Show
-        when={groupComposerBlocks()}
-        fallback={
-          <>
-            {sessionGoalBlock()}
-            {backgroundServicesBlock()}
-            {subagentWaitingBlock()}
-            {queuedMessagesBlock()}
-            {todoListBlock()}
-            {changedFilesBlock()}
-          </>
-        }
-      >
-        <ComposerBlockGroup blocks={composerBlocks} />
+      {/* Steers have already been sent. Keep them visible above the panels until delivery. */}
+      <Show when={showMessagePanels() && pendingSteersForSession().length > 0}>
+        <PendingSteers
+          items={pendingSteersForSession()}
+          onResume={canResumeSteering() ? () => void resumePendingSteering() : undefined}
+        />
       </Show>
+      <ComposerBlockGroup blocks={composerBlocks} />
 
       <Show when={!hasExpandedDiffOverlay() && composerEditingMessage()}>
         <div class="composer-edit-banner" inert={editReconciliationPending()}>

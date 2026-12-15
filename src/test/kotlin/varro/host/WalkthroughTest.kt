@@ -301,12 +301,6 @@ class WalkthroughTest {
         assertEquals("Changes", Walkthrough.normalize(Json.parse("""{"stops":[{"title":"t","hunks":["h1"]}]}"""), files, digest.hunkByAlias).title)
     }
 
-    @Test fun `parses model JSON with or without a code fence`() {
-        assertEquals(Json.parse("""{"a":1}"""), Walkthrough.parseJsonObject("```json\n{\"a\":1}\n```"))
-        assertEquals(Json.parse("""{"a":1}"""), Walkthrough.parseJsonObject("  {\"a\":1}  "))
-        assertNull(Walkthrough.parseJsonObject("{not json"))
-    }
-
     // --- Rendering -------------------------------------------------------------
 
     @Test fun `renders a Markdown report with anchors exact hunks and escaped model prose`() {

@@ -95,6 +95,7 @@ class WebviewHost(
         Thread(task, "Varro messages $viewId").apply { isDaemon = true }
     }
     private val tasks = ViewTasks()
+    internal val starters = StarterWatch(project) { post("starters/update", it) }
 
     fun runTask(latest: Boolean = false, work: (() -> Boolean) -> Unit) = tasks.submit(latest, work)
 
@@ -333,6 +334,7 @@ class WebviewHost(
     /** Rebuilds the document from current state. Used after a theme or config change. */
     fun reload() {
         if (disposed.get()) return
+        starters.reset()
         metrics?.loading()
         if (ready.getAndSet(false)) onReadinessChanged()
         outbound.reset()
@@ -429,6 +431,7 @@ class WebviewHost(
 
     override fun dispose() {
         if (!disposed.compareAndSet(false, true)) return
+        starters.close()
         outbound.close()
         messages.shutdownNow()
         tasks.close()

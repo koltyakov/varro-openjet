@@ -122,15 +122,6 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                 checkBox("Show the changed-files panel above the composer")
                     .bindSelected(settings::chatShowChangedFiles)
             }
-            row {
-                checkBox("Show the elapsed turn duration")
-                    .bindSelected(settings::chatShowTurnTimer)
-            }
-            row {
-                checkBox("Group composer panels into tabs")
-                    .bindSelected(settings::chatGroupComposerBlocks)
-                    .comment("Shows three or more panels as tabs. Turn off to stack them.")
-            }
             row("Chat font size:") {
                 intTextField(0..100)
                     .bindIntText(settings::chatFontSize)
@@ -172,6 +163,11 @@ class VarroConfigurable : BoundConfigurable("Varro") {
         }
 
         group("Permissions") {
+            row {
+                checkBox("Show review dots next to Auto approve")
+                    .bindSelected(settings::permissionsShowAutoApproveDots)
+                    .comment("Hover over a dot to see the request and its status in the current turn.")
+            }
             row("Default permission mode:") {
                 comboBox(listOf("default", "auto", "full"))
                     .bindItem(settings::chatDefaultPermissionMode.toNullableProperty())

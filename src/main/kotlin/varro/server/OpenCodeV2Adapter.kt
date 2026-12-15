@@ -655,7 +655,7 @@ internal class OpenCodeV2Adapter(
                 val page = raw("$endpoint/message?limit=200&cursor=${encode(contextCursor)}").asObjectOrNull() ?: error("Invalid context page")
                 val entries = objects(page.get("data"))
                 val preceding = entries.takeWhile { !OpenCodeV2Projection.userPrompt(it) }
-                assistantFailed = assistantFailed || preceding.any { it.str("type") == "assistant" && it.hasNonNull("error") }
+                assistantFailed = assistantFailed || preceding.any(::hasVisibleAssistantFailure)
                 val user = entries.firstOrNull(OpenCodeV2Projection::userPrompt)
                 if (user != null) { parent = user.str("id").orEmpty(); break }
                 if (entries.isEmpty()) break
@@ -697,7 +697,7 @@ internal class OpenCodeV2Adapter(
             val projected = OpenCodeV2Projection.message(message, id, placements[message.str("id")]?.directory.orEmpty(), parent, details)
             if (needsStepFiles && stepFiles.session(id) != null) stepFiles.add(projected, message, id, placements[message.str("id")])
             if (OpenCodeV2Projection.userPrompt(message)) { parent = message.str("id").orEmpty(); assistantFailed = false }
-            if (message.str("type") == "assistant" && message.hasNonNull("error")) assistantFailed = true
+            if (hasVisibleAssistantFailure(message)) assistantFailed = true
             if (projected.obj("info").str("role") == "assistant" && parent.isNotEmpty()) parents[message.str("id")!!] = parent
             messages.add(projected)
         }
@@ -717,6 +717,30 @@ internal class OpenCodeV2Adapter(
                 })
         }
         return OpenCodeResponse(Json.array(messages), if (options.captureNextCursor) cursor else null)
+    }
+
+    private fun hasVisibleAssistantFailure(message: JsonObject): Boolean {
+        if (message.str("type") != "assistant" || !message.hasNonNull("error")) return false
+        val error = message.obj("error")
+        return error.str("type")?.trim()?.lowercase() !in setOf("aborted", "aborterror", "messageabortederror") &&
+            !error.str("message")?.trim().equals("aborted", true)
+    }
+
+    // Projection fills missing prices with zero. Only native prices prove a model is free.
+    private fun freeChatModel(model: JsonObject): Boolean {
+        if (model.str("providerID") != "opencode" || model.bool("enabled") != true ||
+            (model.str("type") ?: "chat") != "chat" || model.str("status") == "deprecated") return false
+        for (direction in listOf("input", "output")) {
+            val types = model.obj("capabilities").arr(direction) ?: return false
+            if (!types.isEmpty && types.strings().none { it.startsWith("text") }) return false
+        }
+        val costs = model.arr("cost") ?: return false
+        return !costs.isEmpty && costs.all {
+            val cost = it.asObjectOrNull()
+            val cache = cost.obj("cache")
+            cost.num("input") == 0.0 && cost.num("output") == 0.0 &&
+                listOf("read", "write").all { key -> cache?.hasNonNull(key) != true || cache.num(key) == 0.0 }
+        }
     }
 
     private fun providers(route: String, directory: String?, options: RequestOptions): JsonObject {
@@ -790,9 +814,28 @@ internal class OpenCodeV2Adapter(
             val models = provider.obj("models") ?: return@forEach
             models.entrySet().removeIf { isUnsupportedSubscriptionModel(provider, it.value.asJsonObject) }
         }
+        val connected = all.filter { provider ->
+            integrations.any { it.str("id") == (provider.str("integrationID") ?: provider.str("id")) &&
+                it.arr("connections")?.isEmpty == false }
+        }.mapNotNull { it.str("id") }
+        if (route == "/config/providers") {
+            val configured = config.obj("providers")
+            all.removeIf { provider ->
+                provider.str("id") !in connected && configured?.has(provider.str("id")) != true &&
+                    provider.str("activation") != "enabled" &&
+                    provider.obj("models")?.entrySet()?.none { it.value.asObjectOrNull().bool("enabled") != false } == true
+            }
+            val public = all.firstOrNull { it.str("id") == "opencode" }
+            if (public != null && public.str("activation") == "enabled" &&
+                "opencode" !in connected && configured?.has("opencode") != true) {
+                val free = models.filter(::freeChatModel).mapNotNull { it.text("id") }
+                    .filter { public.obj("models").obj(it).bool("enabled") == true }
+                if (free.isNotEmpty()) public.add("freeModelIDs", Json.array(free))
+            }
+        }
         val defaults = Json.obj().apply { all.forEach { provider -> addProperty(provider.str("id"), provider.obj("models")?.entrySet()?.firstOrNull { it.value.asObjectOrNull().bool("enabled") != false }?.key.orEmpty()) } }
         return if (route == "/config/providers") Json.obj("providers" to all, "default" to defaults)
-        else Json.obj("all" to all, "default" to defaults, "connected" to all.filter { it.obj("models")?.entrySet()?.any { it.value.asObjectOrNull().bool("enabled") != false } == true }.map { it.str("id") })
+        else Json.obj("all" to all, "default" to defaults, "connected" to connected)
     }
 
     private fun isUnsupportedSubscriptionModel(provider: JsonObject, model: JsonObject): Boolean {

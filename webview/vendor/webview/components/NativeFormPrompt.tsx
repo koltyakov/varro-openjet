@@ -9,6 +9,7 @@ import {
   createSignal,
   createUniqueId,
   untrack,
+  onCleanup,
   onSettled,
 } from 'solid-js';
 import {
@@ -27,8 +28,10 @@ import type {
 } from '../../shared/protocol';
 import { rejectQuestion, respondQuestion } from '../hooks/useOpenCode';
 import { postMessage } from '../lib/bridge';
+import { prepareForMessageBlockRemoval } from '../lib/message-list-layout';
 import { nativeFormDrafts } from '../lib/native-form-drafts';
 import type { NativeMultiSelectDraftRow } from '../lib/native-form-drafts';
+import { MarkdownRenderer } from './MarkdownRenderer';
 import { NativeFormSelect } from './NativeFormSelect';
 import { NativeQuestionChoices } from './NativeQuestionChoices';
 import { NativeMultiSelect } from './NativeMultiSelect';
@@ -127,6 +130,10 @@ export function NativeFormPrompt(props: { form: NativeForm }) {
   const answerValue = (key: string) => (Object.hasOwn(answers(), key) ? answers()[key] : undefined);
   const unsupported = () => props.form.fields.some((field) => field.type === 'unsupported');
   let element: HTMLFormElement | undefined;
+  onCleanup(() => {
+    const card = element?.parentElement;
+    if (card?.isConnected) prepareForMessageBlockRemoval(card);
+  });
 
   createEffect(
     () => ({
@@ -300,9 +307,16 @@ export function NativeFormPrompt(props: { form: NativeForm }) {
                   </Show>
                 </div>
                 <Show when={field.description}>
-                  <p id={`${fieldID}-description`} class="question-prompt-hint">
-                    {field.description}
-                  </p>
+                  <div id={`${fieldID}-description`} class="question-prompt-hint">
+                    <Show when={isQuestion()} fallback={field.description}>
+                      <MarkdownRenderer
+                        content={field.description!}
+                        sessionID={props.form.sessionID}
+                        cacheByContent
+                        escapeHtml
+                      />
+                    </Show>
+                  </div>
                 </Show>
                 <div class="native-form-answer">
                   <NativeFieldControl

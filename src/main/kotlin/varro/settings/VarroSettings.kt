@@ -48,10 +48,9 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
     var chatExpandThinking: Boolean = false
     var chatGroupActiveEdits: Boolean = false
     var chatShowChangedFiles: Boolean = false
-    var chatShowTurnTimer: Boolean = true
+    var permissionsShowAutoApproveDots: Boolean = false
     var chatBusySendMode: String = "queue"
         set(value) { field = if (value == "steer") "steer" else "queue" }
-    var chatGroupComposerBlocks: Boolean = true
     /** Application-only consent. Repository configuration must never enable network requests. */
     var chatRemoteImages: String = "ask"
     /** Restored by new editor/window chats; each open chat keeps its own toggle. */

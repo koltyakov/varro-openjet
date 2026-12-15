@@ -777,6 +777,43 @@ class OpenCodeV2Test {
         assertEquals(1, calls.count { it.contains("cursor=older") })
     }
 
+    @Test fun `setup requires explicit free text pricing without configuration or credentials`() {
+        val free = Json.obj("id" to "free", "providerID" to "opencode", "enabled" to true,
+            "capabilities" to Json.obj("input" to listOf("text"), "output" to listOf("text/plain")),
+            "cost" to listOf(Json.obj("input" to 0, "output" to 0)))
+        val models = listOf(free, free.deepCopy().apply { addProperty("id", "unknown"); remove("cost") },
+            free.deepCopy().apply { addProperty("id", "paid"); arr("cost")!![0].asJsonObject.add("cache", Json.obj("read" to 1)) },
+            free.deepCopy().apply { addProperty("id", "disabled"); addProperty("enabled", false) },
+            free.deepCopy().apply { addProperty("id", "images"); obj("capabilities")!!.add("output", Json.array(listOf("image"))) })
+        for (mode in listOf("public", "connected", "configured")) {
+            val config = Json.obj().apply { if (mode == "configured") add("providers", Json.obj("opencode" to Json.obj())) }
+            val native = adapter { _, path, _ -> Json.obj("data" to when (path) {
+                "/api/config" -> listOf(Json.obj("info" to config))
+                "/api/model" -> models
+                "/api/provider" -> listOf(Json.obj("id" to "opencode", "activation" to "enabled"))
+                "/api/integration" -> if (mode == "connected") listOf(Json.obj("id" to "opencode",
+                    "connections" to listOf(Json.obj("type" to "credential")))) else emptyList()
+                else -> error(path)
+            }) }
+            val catalog = native.request("GET", "/config/providers", null, RequestOptions()).data.asObjectOrNull()
+            val provider = catalog.arr("providers")!!.single().asJsonObject
+            assertEquals(if (mode == "public") listOf("free") else null, provider.arr("freeModelIDs")?.strings())
+            val connected = native.request("GET", "/provider", null, RequestOptions()).data.asObjectOrNull().arr("connected")!!
+            assertEquals(mode == "connected", "opencode" in connected.strings())
+        }
+    }
+
+    @Test fun `aborted assistant keeps the failed idle explanation after restart recovery expires`() {
+        val native = adapter { _, path, _ ->
+            if (path.endsWith("inbox")) Json.obj("data" to emptyList<Any>()) else Json.obj("data" to listOf(
+                Json.obj("id" to "failure", "type" to "idle", "outcome" to "failed", "time" to Json.obj("created" to 3)),
+                Json.obj("id" to "step", "type" to "assistant", "error" to Json.obj("type" to "MessageAbortedError"), "time" to Json.obj("created" to 2)),
+                Json.obj("id" to "prompt", "type" to "user", "text" to "Prompt", "time" to Json.obj("created" to 1))))
+        }
+        val messages = native.request("GET", "/session/ses_test/message", null, RequestOptions()).data!!.asJsonArray
+        assertEquals(listOf("prompt", "step", "failure"), messages.map { it.asJsonObject.obj("info").str("id") })
+    }
+
     @Test fun `interruption markers are not suppressed by preceding assistant failure`() {
         val native = adapter { _, path, _ ->
             if (path.endsWith("inbox")) Json.obj("data" to emptyList<Any>()) else Json.obj("data" to listOf(

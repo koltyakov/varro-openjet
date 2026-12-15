@@ -18,7 +18,7 @@ import java.util.concurrent.TimeUnit
  */
 enum class OpenCodeInstallMethod(val id: String, val upgradeCommand: String?) {
     CURL("curl", "curl -fsSL https://opencode.ai/install | bash"),
-    NPM("npm", "npm install -g opencode-ai@latest"),
+    NPM("npm", "npm install -g --allow-scripts=opencode-ai opencode-ai@latest"),
     PNPM("pnpm", "pnpm add -g opencode-ai@latest"),
     BUN("bun", "bun add -g opencode-ai@latest"),
     YARN("yarn", "yarn global add opencode-ai@latest"),
@@ -266,6 +266,7 @@ class OpenCodeCli(
                 process.destroyForcibly()
                 return null
             }
+            if (process.exitValue() != 0) return null
             val output = process.inputStream.bufferedReader().readText()
             VERSION_PATTERN.find(output)?.value
         }.onFailure { log.warn("Failed to read OpenCode CLI version", it) }.getOrNull()
@@ -283,7 +284,7 @@ class OpenCodeCli(
             OpenCodeInstallMethod.PNPM -> "pnpm add -g --allow-build=@opencode/cli @opencode/cli@latest"
             OpenCodeInstallMethod.BUN -> "bun add -g --trust @opencode/cli@latest"
             OpenCodeInstallMethod.HOMEBREW -> "brew upgrade anomalyco/tap/opencode-v2"
-            else -> command.replace("opencode-ai@latest", "@opencode/cli@latest")
+            else -> command.replace("opencode-ai", "@opencode/cli")
         }
     }
 
@@ -319,7 +320,16 @@ class OpenCodeCli(
     companion object {
         /** Message shown when the CLI cannot be found anywhere. */
         const val MISSING_CLI_MESSAGE: String =
-            "OpenCode CLI not found. Install OpenCode v2 with: npm i -g @opencode/cli."
+            "OpenCode CLI not found. Open Varro to set up OpenCode or choose an installed copy."
+
+        internal fun validateSelection(path: Path, windows: Boolean = SystemInfo.isWindows) {
+            val name = if (windows) Regex("""opencode2?\.(exe|cmd|bat)""", RegexOption.IGNORE_CASE) else Regex("opencode2?")
+            require(path.isAbsolute && name.matches(path.fileName?.toString().orEmpty()) &&
+                Files.isRegularFile(path) && Files.isExecutable(path)) {
+                "Choose the opencode or opencode2 executable on the machine running Varro."
+            }
+            if (windows) validateWindowsCommand(path.toString())
+        }
 
         private val VERSION_PATTERN = Regex("""\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?""")
 

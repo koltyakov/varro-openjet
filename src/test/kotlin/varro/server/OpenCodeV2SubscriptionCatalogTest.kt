@@ -11,7 +11,8 @@ class OpenCodeV2SubscriptionCatalogTest {
     @JvmField @Rule val temporary = TemporaryFolder()
 
     private inner class Fixture {
-        var providers = listOf(Json.obj("id" to "openai", "settings" to Json.obj("baseURL" to "https://chatgpt.com/backend-api/codex")))
+        var providers = listOf(Json.obj("id" to "openai", "activation" to "enabled",
+            "settings" to Json.obj("baseURL" to "https://chatgpt.com/backend-api/codex")))
         var models = emptyList<JsonObject>()
         var config = Json.obj()
         val adapter = OpenCodeV2Adapter({ method, path, body, options ->
@@ -83,6 +84,18 @@ class OpenCodeV2SubscriptionCatalogTest {
             assertEquals(originalProviders, Json.array(f.providers))
             assertEquals(originalConfig, f.config)
         }
+    }
+
+    @Test fun `a provider with only filtered models needs activation to appear in setup`() {
+        val f = Fixture()
+        f.providers.single().remove("activation")
+        f.models = listOf(Json.obj("id" to "gpt-6-cyber", "providerID" to "openai", "enabled" to true))
+        val setup = f.catalog("/config/providers")
+        assertTrue(f.entries(setup).isEmpty())
+        assertFalse(setup.obj("default")!!.has("openai"))
+        val catalog = f.catalog("/provider")
+        assertEquals("openai", f.entries(catalog).single().str("id"))
+        assertTrue(catalog.arr("connected")!!.isEmpty)
     }
 
     @Test fun `endpoint changes restore filtered models and empty catalogs have no unsupported default`() {

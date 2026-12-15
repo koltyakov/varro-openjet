@@ -36,9 +36,8 @@
                 Detached chat window commands require IDE 2026.1 or newer.</li>
             <li>OpenCode CLI V2 2.0.6 or newer, or V1 1.16.0 or newer, on <code>PATH</code> or
                 configured in <em>Settings | Tools | Varro</em>. Install V2 with
-                <code>npm install -g @opencode/cli</code>.</li>
-            <li>A configured provider. Run <code>opencode auth login</code>, or use
-                <code>/connect</code> in the chat.</li>
+                <code>npm install -g --allow-scripts=@opencode/cli @opencode/cli</code>.</li>
+            <li>Choose an available free model or connect a provider with <code>/connect</code> in chat.</li>
         </ul>
 
         <h3>Network and credential disclosure</h3>
@@ -57,24 +56,30 @@
     ]]></description>
 
     <change-notes><![CDATA[
-        <h3>0.15.1</h3>
+        <h3>0.16.x</h3>
         <ul>
-            <li>Sync Varro 1.0.0. Composer tabs now show icons and highlight the selected tab.</li>
+            <li>Set up OpenCode from chat, choose an installed copy, or try an available free model.</li>
+            <li>Start a chat with suggestions based on the current file, project and Git changes.</li>
+            <li>Keep your place while streaming, resizing the chat or expanding file previews.</li>
+            <li>Keep the reasoning summary visible after Stop, even if more progress arrives.</li>
+            <li>Check the requesting agent's permissions before Auto approve applies a saved shell or tool grant.
+                Turn on review dots in Permissions to see each decision.</li>
+            <li>Generate more specific titles for chats that start with screenshots.</li>
+        </ul>
+        <h3>0.15.x</h3>
+        <ul>
+            <li>Composer tabs now show icons and highlight the selected tab.</li>
             <li>Open HTML links at the cited section in an IDE preview.</li>
             <li>Stop individual background jobs without reporting a missing shell to the agent on OpenCode 2.4.0 and later.</li>
             <li>Show each schedule's location and last result in the list.</li>
             <li>Keep the transcript steady during slow scrollbar drags and the model picker beside its button.</li>
-        </ul>
-        <h3>0.15.0</h3>
-        <ul>
-            <li>Sync Varro 0.40.0. Choose whether Enter queues a follow-up or steers a running turn.</li>
+            <li>Choose whether Enter queues a follow-up or steers a running turn.</li>
             <li>Prevent duplicate text after reconnects, stabilize long transcripts and count failed tools separately.</li>
             <li>Keep paused steering messages separate from automatic sends. A failed quota journal write no longer delays other sessions.</li>
             <li>Keep schedule controls and outdated-service stops tied to the server you selected.</li>
         </ul>
-        <h3>0.14.14</h3>
+        <h3>0.14.x</h3>
         <ul>
-            <li>Sync Varro 0.39.10 and verify the Kotlin adapter against OpenCode V2 2.5.1.</li>
             <li>Inspect and control existing OpenCode schedules from a native dialog or the composer count.</li>
             <li>Opt into one automatic Continue after a quota reset, with durable no-replay admission.</li>
             <li>Show Claude Agent reset grants and warn about outdated shared OpenCode services.</li>

@@ -80,7 +80,7 @@ class WalkthroughService(
                 else "This OpenCode server has no one-shot generation API. Update OpenCode to use walkthroughs.",
             )
         }
-        val walkthrough = Walkthrough.normalize(Walkthrough.parseJsonObject(generated), files, digest.hunkByAlias)
+        val walkthrough = Walkthrough.normalize(OneShotGeneration.parseJsonObject(generated), files, digest.hunkByAlias)
         val content = Walkthrough.renderMarkdown(walkthrough, files, WalkthroughReportContext(
             scopeLabel = scopeLabel,
             modelLabel = model?.label,

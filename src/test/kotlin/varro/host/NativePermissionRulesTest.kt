@@ -80,6 +80,7 @@ class NativePermissionRulesTest {
         var config = rules()
         var reads = 0
         val judge = PermissionJudge({ error("No model lookup") }, { method, path, _, timeout ->
+            if (path == "/api/agent") return@PermissionJudge Json.obj("data" to listOf(Json.obj("id" to "build", "permissions" to config)))
             assertEquals("GET", method); assertEquals("/config", path); assertEquals(2000L, timeout)
             reads++
             Json.obj("permissions" to config)
@@ -92,6 +93,40 @@ class NativePermissionRulesTest {
         config = config.deepCopy().apply { add(rule("git *", "ask")) }
         assertEquals("ask", judge.judge(permission()).str("decision"))
         assertEquals(4, reads)
+    }
+
+    @Test fun `only scoped grants bypass review and an agent restriction wins over a matching tool grant`() {
+        for (action in listOf("*", "*_*", "?*_*")) {
+            assertNull(NativePermissionRules.resolve(Json.array(listOf(rule("*", action = action))), "docs_read", "*"))
+        }
+        assertNull(NativePermissionRules.resolve(Json.array(listOf(rule("*"))), "shell", "git push"))
+        val grant = rule("*", action = "docs_*")
+        var agent: String? = "build"
+        var required = false
+        val judge = PermissionJudge({ error("No inference") }, { _, path, _, _ ->
+            assertFalse(required)
+            when (path) {
+                "/config" -> Json.obj("permissions" to listOf(grant))
+                "/api/agent" -> Json.obj("data" to listOf(
+                    Json.obj("id" to "build", "permissions" to listOf(grant)),
+                    Json.obj("id" to "plan", "permissions" to listOf(grant, rule("*", "deny", "docs_read")))))
+                "/api/session/child/message/msg%201" -> Json.obj("data" to Json.obj("type" to "assistant", "agent" to agent))
+                else -> fail("Unexpected request $path").let { null }
+            }
+        }, {}, apiVersion = { 2 })
+        val input = permission(listOf("*"))
+        val request = input.obj("permission")!!
+        request.addProperty("type", "docs_read")
+        request.addProperty("messageID", "msg 1")
+        assertEquals("allow", judge.judge(input).str("decision"))
+        agent = "plan"
+        assertEquals("reject", judge.judge(input).str("decision"))
+        agent = null
+        assertEquals("ask", judge.judge(input).str("decision"))
+        agent = "build"
+        required = true
+        request.obj("metadata")!!.addProperty("required", true)
+        assertEquals("ask", judge.judge(input).str("decision"))
     }
 
     @Test fun `unverified config asks and missing malformed or partially configured resources never auto allow`() {

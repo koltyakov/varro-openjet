@@ -37,10 +37,10 @@ it('accepts the host todo-mark and learned prompt-cache snapshots', () => {
   }
 });
 
-it('preserves busy send preferences and the composer tab opt-out in host config updates', () => {
+it('preserves busy send preferences and opt-in Auto approve dots in host config updates', () => {
   const message = { type: 'config/update', payload: {
     desktopSessionPaneSide: 'right', defaultPermissionMode: 'auto',
-    chatFontSize: 13, chatEditorFontSize: 12, chatFontFamily: 'default', groupComposerBlocks: false,
+    chatFontSize: 13, chatEditorFontSize: 12, chatFontFamily: 'default', showAutoApproveDots: true,
     groupActiveEdits: true,
   } };
   for (const busySendMode of ['queue', 'steer', 'interrupt']) {

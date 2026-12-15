@@ -12,6 +12,12 @@ class OneShotGenerationTest {
     private val specification = Json.parse("""{"paths":{"/api/experimental/generate":{"post":{}}}}""")
     private val model = Json.obj("providerID" to "test", "modelID" to "small", "variant" to "none")
 
+    @Test fun `parses model JSON with or without a code fence`() {
+        assertEquals(Json.parse("""{"a":1}"""), OneShotGeneration.parseJsonObject("```json\n{\"a\":1}\n```"))
+        assertEquals(Json.parse("""{"a":1}"""), OneShotGeneration.parseJsonObject("  {\"a\":1}  "))
+        assertNull(OneShotGeneration.parseJsonObject("{not json"))
+    }
+
     @Test fun `generation preserves model directory and cancellation without sessions`() {
         val calls = mutableListOf<String>()
         val cancelled = { false }
@@ -61,6 +67,33 @@ class OneShotGenerationTest {
                 helper.generate(2, "prompt", model, RequestOptions())
             }.message)
             assertEquals(2, requests)
+        }
+    }
+
+    @Test fun `followups retry one unadmitted lookup only after base model readiness and ownership checks`() {
+        for (current in listOf(false, true)) {
+            var attempts = 0
+            var probes = 0
+            val helper = OneShotGeneration { _, path, body, options ->
+                OpenCodeResponse(when (path) {
+                    "/openapi.json" -> specification
+                    "/api/model?types=chat" -> {
+                        assertEquals("/base", options.directory)
+                        assertEquals(4 * 1024 * 1024L, options.maxResponseBytes)
+                        Json.obj("data" to listOf(Json.obj("id" to "small", "providerID" to "test", "enabled" to (++probes == 2))))
+                    }
+                    else -> {
+                        assertEquals("/repo", options.directory)
+                        assertEquals("follow up", body.asObjectOrNull().str("prompt"))
+                        if (++attempts == 1) throw OpenCodeRequestException("404 Model not found: test/small")
+                        Json.obj("data" to Json.obj("text" to "ready"))
+                    }
+                })
+            }
+            val result = helper.generate(2, "follow up", model, RequestOptions(directory = "/repo"), retryDirectory = "/base") { current }
+            assertEquals(if (current) "ready" else null, result)
+            assertEquals(if (current) 2 else 1, attempts)
+            assertEquals(2, probes)
         }
     }
 

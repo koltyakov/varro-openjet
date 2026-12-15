@@ -24,10 +24,35 @@ internal object NativePermissionRules {
     }
 
     fun resolve(rules: JsonArray, action: String, resource: String): String? {
-        var effect: String? = null
+        var last: Rule? = null
+        var matchedAllow = false
         for (value in rules) {
             val rule = parse(value) ?: return null
-            if (matches(action, rule.action) && matches(resource, rule.resource)) effect = rule.effect
+            if (matches(action, rule.action) && matches(resource, rule.resource)) {
+                last = rule
+                if (rule.effect == "allow") matchedAllow = true
+            }
+        }
+        val rule = last ?: return null
+        // Ask-by-default leaves the decision to Auto. An exception to a grant is manual.
+        if (rule.effect == "ask" && !matchedAllow) return null
+        if (rule.effect == "allow") {
+            if (rule.action.none(Char::isLetterOrDigit)) return null
+            if (action == "shell" && rule.resource.all { it.isWhitespace() || it in "*?" }) return null
+        }
+        return rule.effect
+    }
+
+    /** The server already merged configured and agent rules. Every resource must be granted. */
+    fun resolveAgent(rules: JsonArray, action: String, resources: List<String>): String? {
+        val parsed = rules.map { parse(it) ?: return null }
+        var effect = "allow"
+        for (resource in resources) {
+            when (parsed.lastOrNull { matches(action, it.action) && matches(resource, it.resource) }?.effect) {
+                "deny" -> return "deny"
+                "allow" -> Unit
+                else -> effect = "ask"
+            }
         }
         return effect
     }

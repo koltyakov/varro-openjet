@@ -25,6 +25,20 @@ export interface WorkspaceFolderContext {
   path: string;
 }
 
+/** Workspace metadata for empty chats. Never attach it to the user's messages. */
+export interface StarterContext {
+  path: string;
+  watchId?: number;
+  fileStatus?: 'changed' | 'conflict';
+  discovery?: boolean;
+  empty: boolean;
+  manifests?: string[];
+  branch: string | null;
+  defaultBranch: string | null;
+  changed: boolean;
+  changeKind?: 'conflicts' | 'staged' | 'mixed';
+}
+
 export interface EditorTextContext {
   kind: 'selection' | 'dirty-buffer';
   path: string | null;
@@ -550,8 +564,18 @@ export type ServerErrorBlockedBy =
   | 'foreign-owner'
   | 'verify-failed';
 
+export type SetupAction = 'choose' | 'automatic' | 'detect' | 'check' | 'show-terminal';
+
 export type ServerErrorDetail = {
   kind: ServerErrorKind;
+  installHost?: {
+    platform: string;
+    arch: string;
+    remote?: string;
+    distribution?: string;
+    hasNpm: boolean;
+    attachOnly: boolean;
+  };
   installMethod?: OpenCodeInstallMethod;
   /** Command that repairs this specific install; never `opencode upgrade` after a failure. */
   suggestedCommand?: string;
@@ -1092,9 +1116,8 @@ export type InitialWebviewState = {
   expandThinking?: boolean;
   groupActiveEdits?: boolean;
   showChangedFiles?: boolean;
-  showTurnTimer?: boolean;
+  showAutoApproveDots?: boolean;
   busySendMode?: BusySendMode;
-  groupComposerBlocks?: boolean;
   remoteImages?: RemoteImageMode;
   promptCompletionModel?: string;
   followupsEnabled?: boolean;
@@ -1176,6 +1199,7 @@ export type ExtensionMessage =
   | { type: 'provider-limit/updated'; payload: ProviderLimitUpdate }
   | { type: 'providers/status'; payload: { pending: boolean } }
   | { type: 'context/update'; payload: EditorContext }
+  | { type: 'starters/update'; payload: StarterContext }
   | {
       type: 'workspace/select-failed';
       payload: { requestId: number; path: string; error: string };
@@ -1328,6 +1352,10 @@ export type WebviewMessage =
   | { type: 'context/request' }
   | { type: 'workspace/select'; payload: { path: string; requestId: number } }
   | {
+      type: 'starters/watch';
+      payload: { path: string | null; watchId?: number; filePath?: string };
+    }
+  | {
       type: 'commands/state';
       payload: {
         canAbort: boolean;
@@ -1410,6 +1438,7 @@ export type WebviewMessage =
   | { type: 'quota-continuation/update'; payload: QuotaContinuationUpdate }
   | { type: 'vscode/mermaid-preview'; payload: { open: boolean } }
   | { type: 'server/restart'; payload?: { force: true } }
+  | { type: 'server/setup'; payload: { action: SetupAction } }
   | { type: 'server/restart/check'; payload: { checkId: number } }
   | { type: 'files/drop'; payload: { paths: string[] } }
   | {

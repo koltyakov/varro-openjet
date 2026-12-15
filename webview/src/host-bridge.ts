@@ -38,7 +38,7 @@ import { installReceiveChannel as installNativeReceiveChannel } from './receive-
 type HostWindow = Window & {
   __varroHostSend?: (json: string) => void;
   __varroInitialViewState?: Record<string, unknown>;
-  __initialWebviewState?: { theme?: unknown; browserStorage?: Record<string, string> };
+  __initialWebviewState?: { theme?: unknown; serverStatus?: unknown; browserStorage?: Record<string, string> };
   __initialTheme?: unknown;
   __sendToExtension?: (message: unknown) => void;
   __vscodeWebviewState?: {
@@ -90,8 +90,30 @@ function adaptOrPassThrough<T>(value: T): T {
   }
 }
 
+// The setup view still names the upstream IDE in its instructions. Scope the
+// adaptation to that view and disconnect before chat starts streaming.
+const setupCopy = new MutationObserver(() => {
+  for (const paragraph of document.querySelectorAll('.server-status-surface p')) {
+    const text = paragraph.firstChild;
+    if (text instanceof Text && text.data.includes('VS Code')) {
+      text.data = text.data.replace('in VS Code', 'in the IDE').replace('VS Code', 'IDE');
+    }
+  }
+});
+
+function adaptSetup(status: unknown) {
+  setupCopy.disconnect();
+  if (status && typeof status === 'object' && 'state' in status &&
+      (status.state === 'starting' || status.state === 'error')) {
+    setupCopy.observe(document.body, { childList: true, subtree: true });
+  }
+}
+
 function installReceiveChannel() {
+  adaptSetup(hostWindow.__initialWebviewState?.serverStatus);
   installNativeReceiveChannel(hostWindow, (payload: unknown) => {
+    if (payload && typeof payload === 'object' && 'type' in payload &&
+        payload.type === 'server/status' && 'payload' in payload) adaptSetup(payload.payload);
     window.dispatchEvent(new MessageEvent('message', { data: adaptOrPassThrough(payload) }));
   });
 }

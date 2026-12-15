@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `931c3fd4aa79`, version 1.0.0. Tested baselines are V1 1.19.6 and V2 2.5.1. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `b47a579a7f2b`, version 1.0.0. Tested baselines are V1 1.19.6 and V2 2.5.1. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4560,6 +4560,51 @@ No isolated server remained after cleanup.
 
 No required backend gap remains in this delta. Native notification delivery,
 Windows and Linux IDE behavior and live provider traffic were not exercised.
+
+## OpenJet 0.16.x sync
+
+Reviewed `931c3fd4aa79..930e122012ca` across Varro's host, shared messages,
+settings and webview. The SDK and client baselines remain V1 1.19.6 and V2
+2.5.1. The final dependency update changes highlight.js, marked and Vite.
+
+| Upstream change | OpenJet behavior |
+| --- | --- |
+| `server.ts`, `sidebar-provider-actions.ts`, `opencode-install.ts` | `OpenCodeServer.kt` reports local install options. `VarroProjectService.kt` handles `server/setup` with a native file picker, automatic detection and terminal recovery. npm permits only the selected CLI package's installer. |
+| `starter-context.ts`, `webview-session.ts` | `StarterContext.kt` sends per-view `starters/update` snapshots for known workspace roots. Git status and remote HEAD come from local Git in trusted projects. Suggestions insert drafts. |
+| `auto-approve-judge.ts`, `native-permission-rules.ts` | `PermissionJudge.kt` checks scoped shell and custom tool grants against `/api/agent` and the requesting assistant message. Explicit confirmation takes precedence. Review dots are opt-in. The timer and tab layout settings have been removed. |
+| `opencode-v2-adapter.ts` | `OpenCodeV2Adapter.kt` distinguishes connected integrations from enabled models, limits setup to active providers, and checks native text capabilities and prices before offering free models. Failed idle records remain visible after aborted steps. |
+| `rest-proxy.ts`, `session-title-fallback.ts` | `SessionTitleFallback.kt` uses `/api/session/:id/generate` for opening images on V2 and a hidden session with the original model on V1. An explicit rename cancels the fallback. |
+| `followup-service.ts`, `one-shot-generation.ts` | `OneShotGeneration.kt` retries an exact model lookup rejection once after checking the base catalog. `FollowupService.kt` rechecks the server, model and turn before retrying. |
+
+VS Code Remote Settings and its notification-click relay are specific to that
+host. OpenJet saves the executable in IDE settings and routes notification
+actions through the originating project.
+
+The build at `930e122012ca` passed 1,180 Kotlin tests and 134 webview host tests. All eight
+integration cases ran against published OpenCode 1.19.6 and 2.5.1. Only the
+opt-in usage database benchmark was skipped. The ZIP contains the current
+webview and grouped release notes, with no sandbox startup hook.
+
+Before the final dependency update, an isolated IntelliJ 2026.2.2 sandbox on
+macOS verified invalid-path recovery, installation instructions, CLI detection,
+V2 startup, Git and build marker updates, and draft insertion. Cleanup left no
+test servers running. No required backend gap remains in the reviewed changes.
+Windows and Linux IDEs, live providers, and running an installer were not tested.
+
+The follow-up sync `930e122012ca..b47a579a7f2b` keeps the reasoning summary
+visible after Stop when late progress arrives. Queue tracing runs in memory in
+the selected webview. It uses the existing `queued-messages/claim` and
+`queued-messages/claim-result` messages without adding host traffic. The Vite
+build groups Mermaid's parser grammars into one lazy chunk. The extension,
+shared protocol, settings and OpenCode dependencies did not change.
+
+OpenJet 0.16.0 passed 135 webview host tests and 1,180 Kotlin tests, including
+all eight cases against published OpenCode V1 1.19.6 and V2 2.5.1. The Git
+failure test passed separately outside the repository. Only the opt-in usage
+benchmark was skipped. In IntelliJ 2026.2.2 on macOS, a synthetic turn kept
+the same summary element after Stop, late progress and partial text. The ZIP
+matches the production webview byte for byte and excludes the test hooks.
+No backend gaps remain in this delta. No isolated servers remained after cleanup.
 
 ## Verification
 

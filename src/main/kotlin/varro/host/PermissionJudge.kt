@@ -12,7 +12,9 @@ class PermissionJudge(
     private val jev: JevDecisions? = null,
     private val native: NativeDecisions? = null,
     private val apiVersion: () -> Int = { 1 },
-    private val readShellConfig: (String) -> JsonElement? = { request("GET", "/config", null, 2000) },
+    private val permissionReader: (String) -> (String, Int) -> JsonElement? = {
+        { path, _ -> request("GET", path, null, 2000) }
+    },
     private val chatReviewer: ((JsonObject?) -> JsonObject?)? = null,
 ) {
     /** Display the configured reviewer even when its experimental Models section is hidden. */
@@ -35,13 +37,13 @@ class PermissionJudge(
         val input = body.asObjectOrNull()
         val permission = input.obj("permission") ?: return ask("Missing permission context.")
         if (permission.obj("metadata").bool("required") == true) return ask("OpenCode requires a manual decision.")
-        val type = (permission.text("type") ?: permission.text("permission") ?: "").lowercase()
+        val type = permission.text("type") ?: permission.text("permission") ?: ""
         if (permission.text("sessionID") == null || type.isEmpty()) return ask("Missing permission context.")
-        if (apiVersion() == 2 && type in setOf("bash", "shell")) {
-            configuredShellDecision(permission)?.let { return it }
+        if (apiVersion() == 2 && (type in setOf("bash", "shell") || type.lowercase() !in BUILT_INS)) {
+            configuredDecision(permission, if (type == "bash") "shell" else type)?.let { return it }
         }
-        if (type in SAFE) return Json.obj("decision" to "allow", "reason" to "Known read-only or session-local tool.")
-        if (type == "external_directory") return ask("External directory access requires approval.")
+        if (type.lowercase() in SAFE) return Json.obj("decision" to "allow", "reason" to "Known read-only or session-local tool.")
+        if (type.equals("external_directory", true)) return ask("External directory access requires approval.")
         val references = PermissionReviewPolicy.references(input.arr("approvedReferences"))
         // One budget covers the selected decision reviewer and chat fallback.
         val deadline = System.nanoTime() + 19_000_000_000L
@@ -105,8 +107,8 @@ class PermissionJudge(
         }
     }
 
-    private fun configuredShellDecision(permission: JsonObject): JsonObject? {
-        val pattern = permission.get("patterns") ?: permission.get("pattern")
+    private fun configuredDecision(permission: JsonObject, action: String): JsonObject? {
+        val pattern = permission.get("pattern")?.takeUnless { it.isJsonNull } ?: permission.get("patterns")
         val resources = when {
             pattern == null -> return null
             pattern.isJsonPrimitive && pattern.asJsonPrimitive.isString -> listOf(pattern.asString)
@@ -117,29 +119,59 @@ class PermissionJudge(
             else -> return null
         }
         if (resources.isEmpty() || resources.any { it.isBlank() }) return null
+        val scope = if (action == "shell") "shell" else "tool"
         return try {
-            val config = readShellConfig(permission.str("sessionID")!!).asObjectOrNull()
-                ?: return ask("Cannot verify configured shell permissions.")
+            val read = permissionReader(permission.str("sessionID")!!)
+            val config = read("/config", 4 * 1024 * 1024).asObjectOrNull()
+                ?: return ask("Cannot verify configured $scope permissions.")
             val rules = config.arr("permissions") ?: return null
-            val effects = resources.map { NativePermissionRules.resolve(rules, "shell", it) }
+            val effects = resources.map { NativePermissionRules.resolve(rules, action, it) }
             when {
-                "deny" in effects -> Json.obj("decision" to "reject", "reason" to "Denied by configured shell permissions.")
-                resources.withIndex().any { (index, resource) ->
-                    effects[index] == "ask" && rules.any {
-                        NativePermissionRules.resolve(Json.array(listOf(it)), "shell", resource) == "allow"
-                    }
-                } -> ask("Configured shell permissions require confirmation.")
-                effects.all { it == "allow" } -> Json.obj("decision" to "allow", "reason" to "Allowed by configured shell permissions.")
+                "deny" in effects -> Json.obj("decision" to "reject", "reason" to "Denied by configured $scope permissions.")
+                "ask" in effects -> ask("Configured $scope permissions require confirmation.")
+                effects.all { it == "allow" } -> confirmAgent(permission, action, resources, scope, read)
                 else -> null
             }
         } catch (_: Exception) {
-            ask("Cannot verify configured shell permissions.")
+            ask("Cannot verify configured $scope permissions.")
+        }
+    }
+
+    private fun confirmAgent(permission: JsonObject, action: String, resources: List<String>, scope: String,
+                             read: (String, Int) -> JsonElement?): JsonObject {
+        val list = requireNotNull(read("/api/agent", 1024 * 1024).asObjectOrNull().arr("data"))
+        require(list.size() > 0)
+        val agents = list.associate {
+            val agent = it.asObjectOrNull()
+            requireNotNull(agent.text("id")) to requireNotNull(agent.arr("permissions"))
+        }
+        val message = permission.text("messageID") ?: permission.obj("tool").text("messageID")
+        val agent = message?.let {
+            fun encode(value: String) = varro.server.OpenCodeV2Adapter.encode(value)
+            val path = "/api/session/${encode(permission.str("sessionID")!!)}/message/${encode(it)}"
+            runCatching { read(path, 4 * 1024 * 1024).asObjectOrNull().obj("data") }.getOrNull()
+                ?.takeIf { row -> row.str("type") == "assistant" }.text("agent")
+        }
+        val allowed = Json.obj("decision" to "allow", "reason" to "Allowed by configured $scope permissions.")
+        if (agent == null) {
+            if (agents.values.all { NativePermissionRules.resolveAgent(it, action, resources) == "allow" }) return allowed
+            return ask("Cannot identify the requesting agent and another agent restricts this request.")
+        }
+        return when (agents[agent]?.let { NativePermissionRules.resolveAgent(it, action, resources) }) {
+            "allow" -> allowed
+            "deny" -> Json.obj("decision" to "reject", "reason" to "Denied by the $agent agent's configured $scope permissions.")
+            "ask" -> ask("The $agent agent's configured $scope permissions require confirmation.")
+            else -> ask("Cannot verify configured $scope permissions for the $agent agent.")
         }
     }
 
     companion object {
         private val log = Logger.getInstance(PermissionJudge::class.java)
         private val SAFE = setOf("read", "list", "glob", "grep", "codesearch", "lsp", "todoread", "todowrite", "question")
+        private val BUILT_INS = SAFE + setOf("edit", "bash", "shell", "task", "external_directory", "webfetch",
+            "websearch", "doom_loop", "skill", "apply_patch", "patch", "write", "subagent", "execute",
+            "generate_image", "generate_video", "artifact_publish", "browser", "machine_forward", "request_secret",
+            "opencode_list_mcp_events", "opencode_list_mcp_resources", "opencode_read_mcp_resource", "opencode_watch_mcp_event")
         fun ask(reason: String) = Json.obj("decision" to "ask", "reason" to reason)
         fun parseDecision(response: JsonElement?): JsonObject {
             val record = response.asObjectOrNull()

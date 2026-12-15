@@ -22,6 +22,8 @@ internal class FollowupService(
     private val cache: FollowupCache = FollowupCache(),
     private val generationTimeoutMs: Long = 30_000,
     private val idleTimeoutMs: Long = 2_000,
+    private val baseDirectory: () -> String? = { null },
+    private val serverIdentity: () -> Pair<Int, String>? = { null },
 ) : AutoCloseable {
     private val log = logger<FollowupService>()
     private val executor = Executors.newVirtualThreadPerTaskExecutor()
@@ -152,7 +154,11 @@ internal class FollowupService(
         var completed = false
         try {
             options.checkCancelled()
-            val generated = OneShotGeneration(request).generate(apiVersion(), trace + prompt(source), model, options.copy(maxResponseBytes = 16 * 1024))
+            val server = serverIdentity()
+            val generated = OneShotGeneration(request).generate(apiVersion(), trace + prompt(source), model,
+                options.copy(maxResponseBytes = 16 * 1024), retryDirectory = baseDirectory()) {
+                sourceIsCurrent(sessionId, source, options) && apiVersion() == 2 && serverIdentity() == server && isModelCurrent()
+            }
                 ?: return Followups.empty()
             val suggestions = Followups.suggestions(generated)
             options.checkCancelled()

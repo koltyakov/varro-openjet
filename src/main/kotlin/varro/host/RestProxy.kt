@@ -482,8 +482,15 @@ class RestProxy internal constructor(
             val directory = transferDirectory ?: request.query["directory"]?.firstOrNull() ?: sessionDirectory ?: backend.workspaceDirectory()
             withPromptGuidance(body, sessionId, directory)
         } else body
+        if (method == "PATCH" && sessionId != null && request.segments.size == 2 && body.asObjectOrNull().str("title") != null) {
+            titleFallback.onExplicitRename(sessionId)
+        }
         val result = backend.request(method = method, path = path, body = outgoing, options = RequestOptions(isCancelled = isCancelled,
             directory = sessionDirectory)).data
+        if (method == "POST" && request?.pathname == "/session" && body.asObjectOrNull().str("title").isNullOrEmpty()) {
+            val session = result.asObjectOrNull()
+            if (session.text("parentID") == null) session.text("id")?.let(titleFallback::trackUntitledCreation)
+        }
         if (method == "POST" && sessionId != null && request.segments.size == 3 && request.segments[2] in setOf("prompt_async", "message", "command")) {
             runCatching { services.clearFollowups(sessionId, transferDirectory ?: request.query["directory"]?.firstOrNull()
                 ?: backend.workspaceDirectory(), body.asObjectOrNull().str("messageID")) }

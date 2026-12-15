@@ -1,4 +1,5 @@
 import { storePath } from '@solidjs/signals';
+import { createSignal } from 'solid-js';
 import type { SessionSetupGuide } from '../../shared/session-setup';
 import { getDefaultPrimaryAgentName } from '../hooks/routing-state';
 import {
@@ -9,6 +10,7 @@ import {
   getSelectedAgentForSession,
   readLatestDraftText,
   isSessionAwaitingInput,
+  manualWorkspaceSelection,
   persistActiveSessionId,
   requestComposerFocus,
   restoreSelectedModelForComposer,
@@ -27,6 +29,30 @@ import { resetMessageEditState } from './message-edit-state';
 import { resetToolCallExpansionState } from './tool-call-expansion-state';
 
 let newChatDraftGeneration = 0;
+// New Chat can reuse the already mounted blank draft.
+const [newChatOpened, setNewChatOpened] = createSignal(0);
+export { newChatOpened };
+// Clearing a submitted draft precedes lazy session creation and the first
+// optimistic message. Keep that interval distinct from an intentional clear.
+const [firstSends, setFirstSends] = createSignal<{ id: symbol; sessionId: string | null }[]>([]);
+
+export function beginFirstSend(sessionId: string | null) {
+  if (sessionId && (sessionId !== state.activeSessionId || state.messages.length)) return;
+  const id = Symbol();
+  setFirstSends((pending) => [...pending, { id, sessionId }]);
+  return () => setFirstSends((pending) => pending.filter((send) => send.id !== id));
+}
+
+export function adoptFirstSend(sessionId: string) {
+  setFirstSends((pending) =>
+    pending.map((send) => (send.sessionId === null ? { ...send, sessionId } : send))
+  );
+}
+
+export function firstSendPending() {
+  return firstSends().some((send) => send.sessionId === state.activeSessionId);
+}
+
 let newChatDraftSetup: { guide: SessionSetupGuide; generation: number } | null = null;
 
 export function getNewChatDraftGeneration() {
@@ -54,6 +80,21 @@ export function getDiscardableActiveBlankSessionId(): string | false {
   if (isSessionAwaitingInput(sessionId)) return false;
   const statusType = state.sessionStatus[sessionId]?.type;
   return statusType !== 'busy' && statusType !== 'retry' ? sessionId : false;
+}
+
+/** A null selection means the whole workspace in a multi-root window. */
+export function getComposerWorkspacePath(newSession = false): string | null {
+  const session = state.sessions.find((item) => item.id === state.activeSessionId);
+  if (
+    newSession ||
+    !session ||
+    (getDiscardableActiveBlankSessionId() && manualWorkspaceSelection())
+  ) {
+    return manualWorkspaceSelection()
+      ? (state.pendingWorkspaceSelectionPath ?? state.editorContext.workspacePath)
+      : null;
+  }
+  return session.workspaceScope === 'workspace' ? null : (session.directory ?? null);
 }
 
 export function detachDiscardableActiveBlankSession(): string | false {
@@ -94,8 +135,10 @@ export function restoreComposerSelectionForView(
  * An untouched blank active session is reused instead of being abandoned.
  */
 export function startNewChatDraft() {
+  setFirstSends([]);
   newChatDraftGeneration += 1;
   const draftGeneration = newChatDraftGeneration;
+  setNewChatOpened(draftGeneration);
   const blankSessionId = getDiscardableActiveBlankSessionId();
   const deferTranscriptClear = !blankSessionId && state.messages.length > 0;
   const craftedText = readLatestDraftText();

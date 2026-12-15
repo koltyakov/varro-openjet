@@ -56,6 +56,14 @@ export default defineConfig({
       output: {
         entryFileNames: 'webview.mjs',
         chunkFileNames: 'chunks/[name]-[hash].js',
+        // Group Mermaid's grammars without pulling the shared preload helper into the lazy parser.
+        codeSplitting: {
+          groups: [{
+            name: 'diagram-parser',
+            test: /node_modules[\\/]@mermaid-js[\\/]parser[\\/]/,
+            includeDependenciesRecursively: false,
+          }],
+        },
         // The stylesheet keeps a stable name so the Kotlin page shell can
         // reference it without scanning the output directory for a hash;
         // `webview.version` already busts the cache on every rebuild.

@@ -721,11 +721,30 @@ class OpenCodeServer(
                 detail = ServerErrorDetail(
                     kind = ServerErrorKind.CLI_MISSING,
                     installMethod = info.installMethod,
-                    suggestedCommand = "npm install -g @opencode/cli",
+                    installHost = installHost(info),
+                    settingId = "varro.server.command",
                     searchedPaths = info.searchedPaths,
                 ),
             )
         }
+
+    private fun installHost(info: OpenCodeCommandInfo): com.google.gson.JsonObject {
+        val platform = when {
+            com.intellij.openapi.util.SystemInfo.isWindows -> "win32"
+            com.intellij.openapi.util.SystemInfo.isMac -> "darwin"
+            else -> "linux"
+        }
+        val native = if (platform == "win32") System.getenv("PROCESSOR_ARCHITEW6432") ?: System.getenv("PROCESSOR_ARCHITECTURE") else null
+        val arch = when (val name = (native ?: System.getProperty("os.arch")).lowercase()) {
+            "aarch64", "arm64" -> "arm64"
+            "amd64", "x86_64" -> "x64"
+            else -> name
+        }
+        return varro.protocol.Json.obj("platform" to platform, "arch" to arch, "attachOnly" to isAttachOnly(),
+            "hasNpm" to (platform != "win32" && info.searchedPaths.any { java.io.File(it, "npm").canExecute() })).apply {
+            System.getenv("WSL_DISTRO_NAME")?.let { addProperty("distribution", it) }
+        }
+    }
 
     private fun checkCompatibility(version: String?): ServerStatus.Error? {
         if (version == null) return null

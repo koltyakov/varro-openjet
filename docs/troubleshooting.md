@@ -10,13 +10,13 @@ Check that OpenCode runs in your terminal:
 opencode --version
 ```
 
-If it is not installed, follow the [OpenCode installation guide](https://opencode.ai/docs) or install through npm:
+If it is not installed, choose **Set up OpenCode** in chat or install V2 through npm:
 
 ```bash
-npm install -g opencode-ai
+npm install -g --allow-scripts=@opencode/cli @opencode/cli
 ```
 
-If the terminal finds OpenCode but Varro does not, open **Settings > Tools > Varro** and set **CLI path** to the executable's absolute path. Use `command -v opencode` on macOS or Linux, or `where.exe opencode` on Windows, to locate it. The setting accepts a command name or executable path, not a shell command with arguments.
+The flag lets npm 12 run OpenCode's installer. After installation, choose **Check again**. If your terminal finds OpenCode but Varro does not, choose **I already have OpenCode** or set **Settings > Tools > Varro > CLI path**. Use `command -v opencode` on macOS or Linux, or `where.exe opencode` on Windows, to locate it. The setting accepts a command name or executable path, not a shell command with arguments.
 
 On Windows, enter the path without quotes, even if it contains spaces. If startup rejects a path containing `^`, `%`, a line break, or a trailing dot or whitespace, choose an OpenCode installation whose full path avoids those characters. The same check applies to shims found on `PATH`.
 
@@ -26,10 +26,11 @@ After correcting the path, use **Restart OpenCode Server** from Find Action. If 
 
 ## OpenCode update required
 
-The current minimum CLI version is 1.16.0. Use the upgrade command suggested by the error, or update with the package manager used to install OpenCode. For an npm installation:
+The minimum versions are V2 2.0.6 and V1 1.16.0. Use the suggested upgrade command or the original package manager. For npm, run the command for the installed version:
 
 ```bash
-npm install -g opencode-ai@latest
+npm install -g --allow-scripts=@opencode/cli @opencode/cli@latest  # V2
+npm install -g --allow-scripts=opencode-ai opencode-ai@latest      # V1
 opencode --version
 ```
 
@@ -130,6 +131,8 @@ still fills the disk, free that space or increase Docker Desktop's disk allocati
 then retry `./scripts/build.sh`.
 
 ## Logs and bug reports
+
+To diagnose a queued message, open **Open Varro Developer Tools** from Find Action. In the affected chat's Console, run `window.varroQueueTrace = []` before reproducing the issue. Inspect `window.varroQueueTrace` for status changes, queue claims and dispatch results. The trace holds up to 4,096 events in memory and records IDs, not prompt or attachment contents. Run `delete window.varroQueueTrace` to stop tracing and discard it.
 
 Use the IDE's Help menu or Find Action to locate **Show Log in Finder** on macOS or **Show Log in Explorer** on Windows. On Linux, look for **Show Log in Files**. Inspect `idea.log` near the time of the failure for `varro`, OpenCode startup, or JCEF messages.
 

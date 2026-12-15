@@ -17,6 +17,7 @@ const PREVIEW_MS = 1_200;
 const INITIAL_PREVIEW_MS = 2_000;
 const TEXT_INTERVAL_MS = 32;
 const TEXT_CATCHUP_MS = 256;
+const OVERLAPPING_TEXT_QUIET_MS = 500;
 const MAX_WAIT_MS = 2_000;
 const ACTIVITY_EXIT_MS = 420;
 const ACTIVITY_EXIT_GRACE_MS = 250;
@@ -24,7 +25,7 @@ const ACTIVITY_EXIT_GRACE_MS = 250;
 type ItemIdentity = { key: string; partId: string };
 export type PresentationItem = ItemIdentity &
   (
-    | { kind: 'text'; text: string }
+    | { kind: 'text'; text: string; streamingMessageId?: string }
     | {
         kind: 'activity';
         running: boolean;
@@ -61,6 +62,7 @@ type Entry = {
   pending: Accessor<boolean>;
   setPending(value: boolean): void;
   target: string;
+  textChangedAt: number;
   catchupAt: number | null;
   nextTextAt: number;
   showAt: number;
@@ -250,6 +252,7 @@ export class StreamingPresentation {
       awaitingTextAdmission?: (part: Part, scope: string | null) => boolean;
       beforeExit: (keys: ReadonlySet<string>) => void;
       beforeGroup: (keys: ReadonlySet<string>) => void;
+      beforeTrayChange?: (following: ItemIdentity, waiting: boolean) => void;
       beforeReplaceActivity?: (key: string) => void;
       afterExit: (key: string, complete: () => void) => void;
       afterShow?: (painted: () => void) => void;
@@ -287,10 +290,19 @@ export class StreamingPresentation {
     return entry?.pending() ?? false;
   };
 
+  isGroupedActivity(key: string): boolean {
+    // The group projection already tracks hidden and visible previews. Track membership
+    // here to distinguish a settled slot from a part the queue hasn't received yet.
+    this.membership[0]();
+    const entry = this.entries.get(key);
+    return entry?.item.kind === 'activity' && entry.phase === 'grouped';
+  }
+
   update(input: {
     scope: string | null;
     turn: string | null;
     items: readonly PresentationItem[];
+    historyItemCount?: number;
     live: boolean;
     immediate: boolean;
     keepRunningVisible?: boolean;
@@ -330,16 +342,17 @@ export class StreamingPresentation {
         if (entry && entry.item.kind !== item.kind) entry = undefined;
         if (!entry) {
           const settled = item.kind === 'activity' && !item.running && !!item.settled;
-          const paced = !initial && input.live && !input.immediate && !settled;
+          const snapshot = initial || itemIndex < (input.historyItemCount ?? 0);
+          const paced = !snapshot && input.live && !input.immediate && !settled;
           const activity = item.kind === 'activity' && (paced || (item.running && item.active));
           const text = item.kind === 'text' && !paced ? item.text : '';
           const [displayed, setDisplayed, currentText] = createPresentationState(text);
           const [pending, setPending] = createPresentationState<boolean>(false);
           const burst: Burst | null = activity
             ? (previousBurst ?? {
-                showAt: now + (initial ? INITIAL_ACTIVITY_DELAY_MS : COLLECT_MS),
+                showAt: now + (snapshot ? INITIAL_ACTIVITY_DELAY_MS : COLLECT_MS),
                 visibleAt: null,
-                duration: initial ? INITIAL_PREVIEW_MS : PREVIEW_MS,
+                duration: snapshot ? INITIAL_PREVIEW_MS : PREVIEW_MS,
                 nextAdmissionAt: 0,
                 pendingPaintKey: null,
                 paintDeadline: 0,
@@ -355,6 +368,7 @@ export class StreamingPresentation {
             pending,
             setPending,
             target: text,
+            textChangedAt: Number.NEGATIVE_INFINITY,
             catchupAt: null,
             nextTextAt: now,
             showAt:
@@ -389,6 +403,7 @@ export class StreamingPresentation {
           };
         }
         if (item.kind === 'text') {
+          if (item.text !== entry.target) entry.textChangedAt = now;
           if (!item.text.startsWith(entry.target)) {
             // Canonical corrections supersede any queued suffix, including shorter snapshots.
             entry.setText(item.text);
@@ -749,14 +764,33 @@ export class StreamingPresentation {
         let blocked = false;
         let blockingBurst: Burst | null = null;
         let pending = false;
+        let trayChanged = false;
+        let queuedSegment: ActivitySegment | undefined;
         for (const [index, entry] of this.scheduled.entries()) {
           const { item } = entry;
-          const expired = now >= entry.arrivedAt + MAX_WAIT_MS;
+          // Two open text parts can receive alternating deltas. Catching up to the
+          // current prefix is not the end of the first part. Let it go quiet before
+          // painting its sibling, so later lines never open a gap inside visible prose.
+          const preceding = this.scheduled[index - 1];
+          const overlapping =
+            item.kind === 'text' &&
+            item.streamingMessageId !== undefined &&
+            preceding?.item.kind === 'text' &&
+            preceding.item.streamingMessageId === item.streamingMessageId;
+          const quietAt = overlapping ? preceding.textChangedAt + OVERLAPPING_TEXT_QUIET_MS : 0;
+          const deadline =
+            (overlapping ? Math.max(entry.arrivedAt, entry.textChangedAt) : entry.arrivedAt) +
+            MAX_WAIT_MS;
           const sharesBurst =
             item.kind === 'activity' && entry.burst !== null && entry.burst === blockingBurst;
-          const wait = !entry.admitted && blocked && !sharesBurst && !expired && !this.immediate;
-          if (wait) nextAt = Math.min(nextAt, entry.arrivedAt + MAX_WAIT_MS);
-          if (!wait) entry.admitted = true;
+          const wait =
+            !entry.admitted &&
+            !this.immediate &&
+            now < deadline &&
+            ((blocked && !sharesBurst) || now < quietAt);
+          if (wait) nextAt = Math.min(nextAt, deadline, now < quietAt ? quietAt : Infinity);
+          // An empty placeholder hasn't taken its place in the flow yet.
+          if (!wait && (item.kind !== 'text' || item.text.trim())) entry.admitted = true;
 
           const segment = segments.get(entry);
           if (item.kind === 'activity' && segment) {
@@ -863,6 +897,12 @@ export class StreamingPresentation {
             if (blocksContent && !blocked) blockingBurst = entry.burst;
             blocked ||= blocksContent;
             pending ||= needsMoment && (!item.running || entry.phase === 'delayed');
+            if (
+              visible.has(item.key) !== this.visibleState[2]().has(item.key) ||
+              retained.has(item.key) !== this.retainedState[2]().has(item.key)
+            )
+              trayChanged = true;
+            if (item.running && hidden.has(item.key)) queuedSegment = segment;
             continue;
           }
 
@@ -873,6 +913,12 @@ export class StreamingPresentation {
           }
 
           const displayed = entry.currentText();
+          if (displayed.trim()) {
+            if (trayChanged && !this.immediate)
+              this.callbacks.beforeTrayChange?.(item, queuedSegment?.slots === 0);
+            trayChanged = false;
+            queuedSegment = undefined;
+          }
           if (displayed !== entry.target && !wait) {
             // Start the catch-up window when text can first be released. Time spent waiting for
             // a paint or preview would otherwise compress the reveal into a few large jumps.

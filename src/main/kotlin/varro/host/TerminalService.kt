@@ -37,6 +37,19 @@ class TerminalService(private val project: Project) {
 
     fun clearSelection() = selection.set(null)
 
+    fun showInstallTerminal(onClosed: () -> Unit) {
+        ApplicationManager.getApplication().invokeLater {
+            if (project.isDisposed) return@invokeLater
+            val terminal = com.intellij.openapi.wm.ToolWindowManager.getInstance(project).getToolWindow("Terminal")
+            val manager = terminal?.contentManager
+            val tab = manager?.contents?.lastOrNull { it.displayName == "OpenCode Install" }
+            if (tab == null) onClosed() else {
+                manager.setSelectedContent(tab)
+                terminal.activate(null)
+            }
+        }
+    }
+
     /** Read open terminal buffers on the EDT. Unsupported terminal engines leave the paste as text. */
     fun matchCopiedText(text: String): JsonObject? = runCatching {
         val manager = org.jetbrains.plugins.terminal.TerminalToolWindowManager.getInstance(project)
@@ -119,15 +132,14 @@ class TerminalService(private val project: Project) {
          * install and upgrade paths surfaced by the server-status recovery UI.
          */
         val ALLOWED_COMMANDS: Set<String> = setOf(
-            "npm i -g @opencode/cli",
-            "npm i -g opencode-ai",
+            "npm i -g --allow-scripts=@opencode/cli @opencode/cli",
+            "npm i -g --allow-scripts=opencode-ai opencode-ai",
             "pnpm add -g --allow-build=@opencode/cli @opencode/cli@latest",
             "bun add -g --trust @opencode/cli@latest",
             "brew upgrade anomalyco/tap/opencode-v2",
             "brew upgrade opencode",
             "curl -fsSL https://opencode.ai/v2/install | bash",
-            "npm install -g @opencode/cli",
-            "npm install -g @opencode/cli@latest",
+            "npm install -g --allow-scripts=@opencode/cli @opencode/cli@latest",
             "pnpm add -g @opencode/cli@latest",
             "bun add -g @opencode/cli@latest",
             "yarn global add @opencode/cli@latest",
@@ -136,8 +148,7 @@ class TerminalService(private val project: Project) {
             "opencode auth",
             "opencode providers logout",
             "opencode upgrade",
-            "npm install -g opencode-ai",
-            "npm install -g opencode-ai@latest",
+            "npm install -g --allow-scripts=opencode-ai opencode-ai@latest",
             "pnpm add -g opencode-ai@latest",
             "bun add -g opencode-ai@latest",
             "yarn global add opencode-ai@latest",

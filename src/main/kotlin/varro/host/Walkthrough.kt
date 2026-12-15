@@ -514,14 +514,6 @@ object Walkthrough {
         return WalkthroughModel(match.groupValues[1], match.groupValues[2], match.groupValues[3].ifEmpty { null })
     }
 
-    /** Parses model output as JSON, tolerating a surrounding Markdown code fence (upstream `parseJsonObject`). */
-    fun parseJsonObject(text: String): JsonElement? {
-        val trimmed = text.trim()
-            .replaceFirst(Regex("""^```(?:json)?\s*""", RegexOption.IGNORE_CASE), "")
-            .replaceFirst(Regex("""```$""", RegexOption.IGNORE_CASE), "")
-            .trim()
-        return try { Json.parse(trimmed) } catch (_: Exception) { null }
-    }
 }
 
 private fun JsonObject.stringValue(name: String): String? {

@@ -41,6 +41,7 @@ import {
   getStepFileChanges,
   getToolFileChanges,
   getToolReadPath,
+  isSameChangePath,
   isToolFileRead,
 } from '../lib/tool-file-change';
 import {
@@ -529,7 +530,8 @@ export function ToolCall(props: {
         getToolFileChanges(props.part.tool, props.part.state).length > 0) ||
       // Recorded step files have no counts until their snapshots are compared.
       (isStepFilesTool(props.part.tool) &&
-        getToolFileChanges(props.part.tool, props.part.state).length > 0)
+        getToolFileChanges(props.part.tool, props.part.state).length > 0),
+    () => props.lightweight
   );
   // Overscan rows keep their diff geometry. Dropping details outside the core collapses
   // their height, which can move them back into the core and repeatedly reload the diff.
@@ -613,29 +615,38 @@ export function ToolCall(props: {
   };
 
   const fileChangePreview = createMemo<{ key: string; changes: FileChange[] }>((previous) => {
-    const key = expansionKey();
+    // A deduplicated edit stack passes the run's preview key while it displays each newer
+    // same-file edit, so that edit keeps the painted preview until its own details arrive.
+    const key = props.diffPreviewStateKey ?? expansionKey();
     const changes = getToolFileChanges(tool().tool, state());
     const previewEnabled = !props.compactFileChanges && showFileDiffs();
-    // Completion replaces the streamed patch with a deferred summary. Keep the
-    // mounted preview until its replacement arrives, while using the latest status.
+    // A deferred completion can contain the first few lines of a patch, with
+    // workspace-relative paths instead of the running call's absolute paths.
+    // Keep the painted body until the full response arrives, not the shorter excerpt.
     const retained =
       previewEnabled && detail.loading() && previous?.key === key ? previous.changes : [];
     return {
       key: previewEnabled ? key : '',
       changes: changes.map((change) => {
-        if (
-          change.patch !== undefined ||
-          change.before !== undefined ||
-          change.after !== undefined ||
-          change.previewStatus !== undefined
-        )
+        if (!retained.length || change.isSummary || change.previewStatus !== undefined)
           return change;
+        const hasBody =
+          change.patch !== undefined || change.before !== undefined || change.after !== undefined;
+        if (hasBody && state().status !== 'completed') return change;
         const prior = retained.find(
           (item) =>
-            item.path === change.path &&
+            isSameChangePath(item.path, change.path) &&
             item.fromPath === change.fromPath &&
             item.toPath === change.toPath &&
-            item.kind === change.kind
+            // A write is only known to be a creation once the result arrives.
+            (item.kind === change.kind ||
+              (item.written &&
+                change.written?.existed === false &&
+                item.dedupeKey === change.dedupeKey)) &&
+            (item.patch !== undefined ||
+              item.before !== undefined ||
+              item.after !== undefined ||
+              (!hasBody && item.previewStatus !== undefined))
         );
         return prior
           ? {
@@ -678,14 +689,23 @@ export function ToolCall(props: {
     return formatToolTitle(tool().tool, state());
   };
 
-  const inputEntries = createMemo(() => {
-    const input = asRecord(state().input) ?? {};
-    const normalizedTitle = normalizedComparableText(title());
-    return getVisibleInputEntries(input).filter(([key, value]) => {
-      if (key !== 'description') return true;
-      return normalizedComparableText(value) !== normalizedTitle;
-    });
-  });
+  const inputEntries = createMemo(
+    () => {
+      const input = asRecord(state().input) ?? {};
+      const normalizedTitle = normalizedComparableText(title());
+      return getVisibleInputEntries(input).filter(([key, value]) => {
+        if (key !== 'description') return true;
+        return normalizedComparableText(value) !== normalizedTitle;
+      });
+    },
+    {
+      // A progress update creates fresh entry tuples. Remounting an unchanged
+      // code block briefly collapses the expanded card and clamps the viewport.
+      equals: (a, b) =>
+        a.length === b.length &&
+        a.every(([key, value], index) => key === b[index]![0] && value === b[index]![1]),
+    }
+  );
 
   const questionSummaryItems = createMemo(() =>
     isQuestionToolName(tool().tool) ? getQuestionSummaryItems(state()) : []
@@ -1133,6 +1153,7 @@ function FileChangeCard(props: {
 }) {
   let moreButtonRef: HTMLButtonElement | undefined;
   let moreMenuRef: HTMLDivElement | undefined;
+  let inlinePreviewRef: HTMLDivElement | undefined;
   const [moreMenuOpen, setMoreMenuOpen] = createSignal(false);
   const [moreMenuPosition, setMoreMenuPosition] = createSignal({
     left: 8,
@@ -1381,11 +1402,28 @@ function FileChangeCard(props: {
   const reservePreviewBeforeRemoval = () => {
     let element: HTMLDivElement | undefined;
     onCleanup(() => {
-      if (element?.isConnected && isCompleted() && showInlinePreview())
+      // Removing a running card above an existing preview shrinks the row. Replacing
+      // a deferred summary with its first preview grows it instead, so let the diff
+      // position the new bottom without a competing collapse reserve.
+      if (
+        element?.isConnected &&
+        inlinePreviewRef?.isConnected &&
+        isCompleted() &&
+        showInlinePreview()
+      )
         prepareForMessageBlockRemoval(element);
     });
     return (target: HTMLDivElement) => {
       element = target;
+    };
+  };
+  const trackInlinePreview = () => {
+    onCleanup(() => {
+      inlinePreviewRef = undefined;
+    });
+    return (element: HTMLDivElement) => {
+      inlinePreviewRef = element;
+      untrack(() => notifyInlineDiffMount(element, props.messageID));
     };
   };
   const fileContent = () => (
@@ -1676,7 +1714,7 @@ function FileChangeCard(props: {
       <Show when={showInlinePreview()}>
         <div
           class="file-change-inline-diffs file-change-inline-diffs-unwrapped"
-          ref={(element) => untrack(() => notifyInlineDiffMount(element, props.messageID))}
+          ref={trackInlinePreview()}
         >
           <DiffView diffs={inlineDiffs()} showChanges stateKey={props.previewStateKey} />
         </div>

@@ -10,10 +10,10 @@ Run [OpenCode](https://opencode.ai) in JetBrains IDEs with [Varro](https://githu
 
 Requires a JetBrains IDE from 2025.2 onward with a JCEF-enabled runtime, plus OpenCode v2 2.0.6+ or v1 1.16.0+.
 
-Install OpenCode using its [installation guide](https://opencode.ai/v2/docs/cli), or npm:
+You can set up OpenCode in chat, follow its [installation guide](https://opencode.ai/v2/docs/cli), or use npm:
 
 ```bash
-npm install -g @opencode/cli
+npm install -g --allow-scripts=@opencode/cli @opencode/cli
 ```
 
 Download the plugin ZIP from [GitHub Releases](https://github.com/koltyakov/varro-openjet/releases). In the IDE:
@@ -23,7 +23,7 @@ Download the plugin ZIP from [GitHub Releases](https://github.com/koltyakov/varr
 
 Varro finds OpenCode on `PATH`, reuses a local service or starts one when needed. Set an explicit CLI path, server port or startup policy in **Settings > Tools > Varro**.
 
-If no providers are configured, Varro opens Models and the provider connection dialog after connecting to OpenCode. You can sign in there without running a terminal command.
+If Varro cannot find OpenCode, choose an installed copy or follow the installation steps in chat. On first use, connect a provider or try a free model if OpenCode offers one.
 
 Automatic CLI updates are enabled by default for Varro-managed servers. You can disable them in settings.
 
@@ -35,6 +35,7 @@ Varro warns when a separate terminal or desktop OpenCode service sharing its def
 
 Chat in the tool window, an editor tab or a detached window. **Open in Window** requires IDE 2026.1+; on older IDEs, drag an editor tab into a separate window. Unsent text follows session navigation within each view and workspace. Other views and workspaces keep separate drafts.
 
+- Select a suggestion in an empty chat to insert a draft. Suggestions use the current file, project markers and local Git status. You can edit the draft before sending.
 - Add context by dropping files into the composer or choosing **Add to Varro Context** in the editor or Project view.
 - While a task runs, **Enter** and **Send** queue a follow-up. **Ctrl+Enter** steers the current turn. **Cmd+Enter** also works on macOS. To swap these actions, set **Settings > Tools > Varro > Chat > Enter while working** to `steer`. Both shortcuts queue while approval is pending or if you change the agent, model or reasoning level.
 - On v2, `/btw` asks a side question without interrupting the current turn. The question can use up to 8,000 characters. Captured file context and previous answers share a separate 128,000-character limit with the question.
@@ -52,7 +53,7 @@ Chat in the tool window, an editor tab or a detached window. **Open in Window** 
 Open **Settings > Tools > Varro** for server startup, models, fonts and chat options.
 
 - The active file or selection is attached automatically. IDE problems are off by default. Both have separate toggles under **Chat**.
-- The composer groups panels into tabs when at least three are visible. Turn off **Chat > Group composer panels into tabs** to keep them stacked.
+- Enable **Permissions > Show review dots next to Auto approve** to see which requests were reviewed this turn. Hover over a dot for details.
 - To fold finished file edits into **Explored** while a turn is running, enable **Chat > Group finished edits in Explored during the running turn**.
 - In V2 Claude Agent chats, shell steps list the changed files named in the command separately from other files changed during the same step. Expand a file to see its diff when local OpenCode snapshots are available. An attached server shows paths only.
 - Permission mode starts at `auto`. `default` follows OpenCode's rules; `full` allows actions without confirmation. Use **Permissions > Rejected-permission guidance** to keep the built-in instructions, write your own, or omit them.
@@ -102,6 +103,8 @@ Tools > Varro also provides all-time usage CSV export, confirmed cleanup of old 
 OpenCode handles model requests. Attached context goes to the selected provider. Quota polling contacts providers directly; credentials stay in the IDE host, not the chat webview.
 
 Remote Markdown images ask before loading by default. Loading one contacts the image server from the IDE host. Change this under **Remote Markdown images** in settings.
+
+If OpenCode leaves a chat untitled or gives a new screenshot chat a generic name like "Check this", Varro can ask the model for a more specific title. For screenshots, this extra request uses the chat model and the opening images. To turn it off, clear **Settings > Tools > Varro > Agents > Generate a fallback title for untitled sessions**.
 
 Enable prompt completion with **Use for prompt completion** in the Models menu. It requires v2 and an API-key model, not an OAuth subscription, and sends your unfinished draft and recent chat directly to the provider. Tab accepts a suggestion; Escape dismisses it.
 

@@ -20,7 +20,7 @@ import { DEFAULT_PROVIDER_LIMIT_POLL_INTERVAL_SECONDS } from '../../../shared/pr
 import { normalizeModelVariant } from '../../../shared/model-variant';
 import { getFollowupActionTitle } from '../../../shared/followups';
 import { getResolvedAgentPermissionRules } from '../../../shared/permission-rules';
-import { isPlaceholderSessionTitle } from '../../../shared/session-title';
+import { isSessionTitleFallbackCandidate } from '../../../shared/session-title';
 import { isSameWorkspacePath } from '../../../shared/workspace-path';
 import { onMessage, postMessage } from '../../lib/bridge';
 import * as clientModule from '../../lib/client';
@@ -90,6 +90,7 @@ import {
   takeCachedSessionHistoryPage,
 } from '../../lib/message-window';
 import {
+  adoptFirstSend,
   getNewChatDraftGeneration,
   startNewChatDraft,
   takeNewChatDraftSetup,
@@ -915,7 +916,10 @@ async function fetchSessionMessages(
   return messages;
 }
 
-const promptHistoryLoads = new Map<string, { revision: number; promise: Promise<boolean> }>();
+const promptHistoryLoads = new Map<
+  string,
+  { revision: number; isCurrent: () => boolean; promise: Promise<boolean> }
+>();
 const promptHistoryPageLoads = new Map<
   string,
   { revision: number; cursor: string; promise: ReturnType<typeof client.session.messages> }
@@ -963,7 +967,9 @@ function loadOlderSessionPrompts(
 ): Promise<boolean> {
   const revision = getSessionMessageWindowRevision(sessionId);
   const existing = promptHistoryLoads.get(sessionId);
-  if (shareTraversal && existing?.revision === revision) return existing.promise;
+  if (shareTraversal && existing?.revision === revision && existing.isCurrent()) {
+    return existing.promise;
+  }
 
   const load = (async () => {
     let cursor = initialCursor ?? getSessionHistoryPromptCursor(sessionId);
@@ -1032,7 +1038,7 @@ function loadOlderSessionPrompts(
         promptHistoryLoads.delete(sessionId);
       }
     });
-  if (shareTraversal) promptHistoryLoads.set(sessionId, { revision, promise: load });
+  if (shareTraversal) promptHistoryLoads.set(sessionId, { revision, isCurrent, promise: load });
   return load;
 }
 
@@ -1046,7 +1052,9 @@ function loadSessionBoundaryPrompts(
   if (getSessionHistoryPromptCursor(sessionId) !== initialCursor) return Promise.resolve();
   const revision = getSessionMessageWindowRevision(sessionId);
   const existing = promptHistoryLoads.get(sessionId);
-  if (!existing || existing.revision !== revision) {
+  // Reopening a session can reuse the page request, but not a traversal that will
+  // stop when it sees the old selection. Initial fill may consume that page meanwhile.
+  if (!existing || existing.revision !== revision || !existing.isCurrent()) {
     return loadOlderSessionPrompts(sessionId, initialCursor, isCurrent, knownLoadedMessageIds).then(
       () => {}
     );
@@ -1474,7 +1482,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     const inFlight = sessionTitleFallbacks.get(sessionId);
     if (inFlight) return inFlight;
     const existing = appStore.state.sessions.find((session) => session.id === sessionId);
-    if (existing && !isPlaceholderSessionTitle(existing.title)) return Promise.resolve();
+    if (existing && !isSessionTitleFallbackCandidate(existing.title)) return Promise.resolve();
 
     const fallback = (async () => {
       const renamed = await client.varro.session.renameIfUntitled(sessionId, {
@@ -1483,6 +1491,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       if (!renamed) return;
       const current = appStore.state.sessions.find((session) => session.id === sessionId);
       if (current) {
+        if (!isSessionTitleFallbackCandidate(current.title)) return;
         upsertSession({ ...current, title: renamed.title });
         return;
       }
@@ -3319,7 +3328,10 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     resetToolCallExpansionState,
     setActiveSessionId: sessionStore.setActiveSessionId,
     clearDraftCurrentDocumentState: composerStore.clearDraftCurrentDocumentState,
-    adoptDraftCurrentDocumentState: composerStore.adoptDraftCurrentDocumentState,
+    adoptDraftCurrentDocumentState: (sessionId) => {
+      adoptFirstSend(sessionId);
+      composerStore.adoptDraftCurrentDocumentState(sessionId);
+    },
     setSessionStatusEntry,
     setSessionUsageLimit: sessionStore.setSessionUsageLimit,
     persistActiveSessionId: sessionStore.persistActiveSessionId,

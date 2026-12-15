@@ -359,7 +359,9 @@ class OpenCodeV2IntegrationTest {
                 catch (failure: OpenCodeRequestException) { generationCalls += failure.message.orEmpty(); throw failure }
             }
             val generated = oneShot.generate(2, "Return a short summary",
-                Json.obj("providerID" to "fixture", "modelID" to "fixture"), RequestOptions(directory = workspace.toString()))
+                Json.obj("providerID" to "fixture", "modelID" to "fixture"), RequestOptions(directory = workspace.toString()),
+                retryDirectory = root.resolve("config/opencode").toString().takeIf { OpenCodeCli.compareVersions(version, "2.0.27") >= 0 },
+                isCurrent = { transport.apiVersion == 2 })
             if (OpenCodeCli.compareVersions(version, "2.0.27") >= 0) {
                 assertEquals("One-shot requests: $generationCalls", "OpenJet stream verified.", generated)
                 assertEquals(1, providerRequests.get())
