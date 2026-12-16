@@ -4610,10 +4610,8 @@ No backend gaps remain in this delta. No isolated servers remained after cleanup
 
 `OpenCodeV2Adapter` reads `/api/experimental/session/:id/context/usage` with
 `includeText=false`. `ContextInspection` strips chat and reasoning snippets
-and returns up to eight items per category to the context meter. The native
-`ContextInspectorDialog` checks the session's current location and server
-connection before reading `/context/raw`. Only Preview requests prompt text,
-and only the selected system instruction or tool definition is displayed.
+and returns up to eight items per category to the context meter. OpenJet
+shows the largest categories in the popup and hides the Inspect row.
 Older servers without these routes keep the local estimate.
 
 For Redo, the adapter removes a lone parked fork notice, clears the revert,

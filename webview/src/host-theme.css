@@ -2,3 +2,8 @@
 .chat-context-usage:not(.warning):not(.error) .progress-arc {
   stroke: var(--color-vscode-accent);
 }
+
+/* Hide the Inspect row in OpenJet. Retry shares the button class but has no label span. */
+.context-popup-row:has(> span + button.context-inspect) {
+  display: none;
+}
