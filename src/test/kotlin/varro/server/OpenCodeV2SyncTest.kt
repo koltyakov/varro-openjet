@@ -21,6 +21,47 @@ class OpenCodeV2SyncTest {
             Json.obj("key" to "choice", "type" to "string", "when" to listOf(Json.obj("key" to "enabled", "op" to "eq", "value" to true)),
                 "options" to listOf(Json.obj("label" to "Same", "value" to "a"), Json.obj("label" to "Same", "value" to "b")))))
 
+    @Test fun `redo parks a lone fork notice across the runner wake even on cancellation or failure`() {
+        val notice = Json.obj("id" to "msg_fork_notice_ses", "type" to "synthetic", "delivery" to "queue",
+            "payload" to Json.obj("text" to "Fork", "metadata" to Json.obj("origin" to "parent")))
+        for (mode in listOf("normal", "cancel", "failure", "mixed")) {
+            val calls = mutableListOf<String>()
+            var cancelled = false
+            val native = adapter { verb, path, body ->
+                calls += "$verb $path"
+                when (path) {
+                    "/api/session/ses/inbox" -> Json.obj("data" to if (mode == "mixed") listOf(notice, Json.obj("type" to "user")) else listOf(notice))
+                    "/api/session/ses/inbox/msg_fork_notice_ses" -> { cancelled = mode == "cancel"; null }
+                    "/api/session/ses/revert" -> if (mode == "failure") error("revert failed") else null
+                    "/api/experimental/session/ses/wait" -> null
+                    "/api/session/ses/synthetic" -> {
+                        assertEquals(Json.obj("id" to "msg_fork_notice_ses", "delivery" to "queue", "resume" to false,
+                            "text" to "Fork", "metadata" to Json.obj("origin" to "parent")), body)
+                        null
+                    }
+                    "/api/session/ses" -> Json.obj("data" to Json.obj("id" to "ses"))
+                    else -> error(path)
+                }
+            }
+            val result = runCatching { native.request("POST", "/session/ses/unrevert", null, RequestOptions(isCancelled = { cancelled })) }
+            when (mode) {
+                "cancel" -> assertTrue(result.exceptionOrNull() is java.util.concurrent.CancellationException)
+                "failure" -> assertEquals("revert failed", result.exceptionOrNull()?.message)
+                else -> assertEquals("ses", result.getOrThrow().data.asObjectOrNull().str("id"))
+            }
+            assertEquals(buildList {
+                add("GET /api/session/ses/inbox")
+                if (mode != "mixed") add("DELETE /api/session/ses/inbox/msg_fork_notice_ses")
+                add("DELETE /api/session/ses/revert")
+                if (mode != "mixed") {
+                    if (mode != "failure") add("POST /api/experimental/session/ses/wait")
+                    add("POST /api/session/ses/synthetic")
+                }
+                if (mode == "mixed" || mode == "normal") add("GET /api/session/ses")
+            }, calls)
+        }
+    }
+
     @Test fun `native parent identity overrides stale compatibility annotations`() {
         val state = OpenCodeV2SessionState(temporary.newFolder().toPath())
         state.update("child", Json.obj("parentID" to "stale-parent"))

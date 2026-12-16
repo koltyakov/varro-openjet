@@ -1,6 +1,7 @@
 import { apiCall, onMessage, postMessage } from './bridge';
 import { parseSessionGoal } from '../../shared/session-goal';
 import type { SessionGoal } from '../../shared/session-goal';
+import type { ContextSnapshot } from '../../shared/context-inspector';
 import type { FollowupAction, FollowupSuggestionSet, FollowupSource } from '../../shared/followups';
 import { FOLLOWUP_REQUEST_TIMEOUT_MS } from '../../shared/followups';
 import type {
@@ -21,6 +22,7 @@ import type {
   McpDefaults,
   McpStatus,
   ModelPricing,
+  PendingAttentionSnapshot,
   PermissionMode,
   ProviderLimitStatus,
   RecycleBinEntry,
@@ -119,6 +121,20 @@ export const client = {
   },
 
   session: {
+    contextUsage(id: string, directory: string | undefined, signal: AbortSignal) {
+      return apiCall<ContextSnapshot>(
+        'GET',
+        withDirectory(`/session/${encodeURIComponent(id)}/context-usage`, directory),
+        undefined,
+        { signal }
+      );
+    },
+    inspectContext(id: string, directory?: string) {
+      return apiCall<boolean>(
+        'POST',
+        withDirectory(`/session/${encodeURIComponent(id)}/context-inspector`, directory)
+      );
+    },
     async goal(
       id: string,
       options?: { directory?: string; signal?: AbortSignal }
@@ -1200,6 +1216,12 @@ export const client = {
   },
 
   mcp: {
+    prepareEditor(id: string, directory?: string) {
+      return apiCall<boolean>(
+        'POST',
+        withDirectory(`/session/${encodeURIComponent(id)}/editor-mcp`, directory)
+      );
+    },
     async openConfig(scope: McpConfigScope): Promise<void> {
       await apiCall('POST', VARRO_API_ENDPOINTS.mcpConfigOpen, { scope });
     },
@@ -1291,11 +1313,9 @@ export const client = {
   },
 
   question: {
-    async list(): Promise<QuestionRequest[]> {
+    async list(): Promise<PendingAttentionSnapshot<QuestionRequest>> {
       // Each reconciliation captures its own baseline and needs a fresh snapshot.
-      return apiCall('GET', '/question').then((response) =>
-        requireArray<QuestionRequest>(response, '/question')
-      );
+      return readPendingSnapshot<QuestionRequest>('/question');
     },
     async reply(requestID: string, answers: QuestionAnswer): Promise<boolean> {
       return apiCall(
@@ -1310,14 +1330,29 @@ export const client = {
   },
 
   permission: {
-    async list(): Promise<unknown[]> {
+    async list(): Promise<PendingAttentionSnapshot<unknown>> {
       // Do not share an older snapshot with a caller that captured a newer baseline.
-      return apiCall('GET', '/permission').then((response) =>
-        requireArray<Permission>(response, '/permission')
-      );
+      return readPendingSnapshot<Permission>('/permission');
     },
   },
 };
+
+async function readPendingSnapshot<T>(
+  path: '/question' | '/permission'
+): Promise<PendingAttentionSnapshot<T>> {
+  const response = await apiCall<unknown>('GET', path);
+  if (Array.isArray(response)) return requireArray<T>(response, path);
+  const partial = asRecord(response);
+  if (
+    !Array.isArray(partial?.unavailableSessionIDs) ||
+    !partial.unavailableSessionIDs.every(isString)
+  )
+    throw malformedResponse(path, 'an array or a pending snapshot with unavailable session IDs');
+  return {
+    items: requireArray<T>(partial.items, path),
+    unavailableSessionIDs: partial.unavailableSessionIDs,
+  };
+}
 
 function withDirectory(path: string, directory: string | undefined): string {
   if (!directory) return path;

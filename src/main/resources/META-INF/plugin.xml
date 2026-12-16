@@ -60,6 +60,9 @@
         <ul>
             <li>Set up OpenCode from chat, choose an installed copy, or try an available free model.</li>
             <li>Start a chat with suggestions based on the current file, project and Git changes.</li>
+            <li>Open the context meter and choose Inspect to see token usage, prompt order and tool definitions on OpenCode V2.</li>
+            <li>Keep pending permissions and questions visible when a Git worktree disappears.</li>
+            <li>Redo in a forked chat without starting a turn for the fork notice.</li>
             <li>Keep your place while streaming, resizing the chat or expanding file previews.</li>
             <li>Keep the reasoning summary visible after Stop, even if more progress arrives.</li>
             <li>Check the requesting agent's permissions before Auto approve applies a saved shell or tool grant.

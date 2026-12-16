@@ -243,6 +243,13 @@ class AttentionNotificationsTest {
         assertNull(f.deliver(10_000))
     }
 
+    @Test fun `an unavailable question owner keeps its pending notification until a complete snapshot`() {
+        val f = Fixture()
+        f.state.reconcile(Kind.QUESTION, Json.array(listOf(Json.obj("id" to "q", "sessionID" to "root"))), f.state.snapshotRevision())
+        f.state.reconcile(Kind.QUESTION, Json.array(emptyList<String>()), f.state.snapshotRevision(), setOf("root"))
+        assertNotNull(f.deliver())
+    }
+
     @Test fun `snapshot omissions clear pending requests and duplicate snapshots do not alert twice`() {
         val f = Fixture()
         val requests = Json.array(listOf(Json.obj("id" to "q", "sessionID" to "root")))

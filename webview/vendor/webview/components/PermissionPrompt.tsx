@@ -9,6 +9,7 @@ import {
   respondPermission,
 } from '../hooks/useOpenCode';
 import { getPermissionModeForSession } from '../lib/state-permission-modes';
+import { getPermissionGroupMembers } from '../lib/permission-grouping';
 import { state } from '../lib/app-state';
 import { getToolKind } from '../lib/tool-normalization';
 import { cardShieldIcon, messageTextIcon } from '../lib/ui-icons';
@@ -23,6 +24,60 @@ function formatMetadataValue<T>(value: T): string {
   if (isString(value)) return value;
   if (isNumber(value) || isBoolean(value)) return String(value);
   return JSON.stringify(value);
+}
+
+function PermissionCommand(props: { text: string; expanded: boolean; onToggle: () => void }) {
+  const id = createUniqueId();
+  const [overflow, setOverflow] = createSignal(globalThis.ResizeObserver === undefined);
+  let value: HTMLSpanElement | undefined;
+
+  createEffect(
+    () => [props.text, props.expanded] as const,
+    ([, expanded]) => {
+      const element = value;
+      if (expanded || !element || globalThis.ResizeObserver === undefined) return;
+      const measure = () => setOverflow(element.scrollHeight > element.clientHeight + 1);
+      measure();
+      const observer = new ResizeObserver(measure);
+      observer.observe(element);
+      return () => observer.disconnect();
+    }
+  );
+
+  return (
+    <div
+      class={[
+        'permission-meta-entry permission-command',
+        { 'permission-command-expanded': props.expanded },
+      ]}
+    >
+      <div class="permission-meta-value-shell">
+        <span id={id} class="permission-meta-value" ref={(el) => (value = el)}>
+          {/* Prevent Chromium from wrapping between the dashes of a flag or just after them. */}
+          {props.text
+            .split(/(--?\w?)/)
+            .map((part, index) =>
+              index % 2 === 1 ? <span class="permission-command-prefix">{part}</span> : part
+            )}
+        </span>
+        <CopyIconButton text={props.text} label="command" />
+      </div>
+      <Show when={props.expanded || overflow()}>
+        <button
+          type="button"
+          class="permission-command-toggle"
+          aria-controls={id}
+          aria-expanded={ariaBoolean(props.expanded)}
+          onClick={() => {
+            if (props.expanded && value) value.scrollTop = 0;
+            props.onToggle();
+          }}
+        >
+          {props.expanded ? 'Collapse command' : 'Expand command'}
+        </button>
+      </Show>
+    </div>
+  );
 }
 
 export function PermissionPrompt(props: {
@@ -129,16 +184,23 @@ export function PermissionPrompt(props: {
   const isAutoApproveMode = () => getPermissionModeForSession(sessionId()) === 'auto';
   const responding = () => {
     respondingPermissionVersion();
-    return respondingPermissionIds.has(props.permission.id);
+    return getPermissionGroupMembers(props.permission).some((member) =>
+      respondingPermissionIds.has(member.id)
+    );
   };
   const duplicateCount = () =>
     props.permission.groupMembers?.length || props.permission.duplicateIDs?.length || 0;
 
   const handleRespond = async (response: 'once' | 'always' | 'reject', message?: string) => {
     const permissionId = props.permission.id;
-    if (respondingPermissionIds.has(permissionId)) return;
+    if (responding()) return;
     setResponseError(undefined);
-    respondingPermissionIds.add(permissionId);
+    // A reply event can promote any peer to leader before the POSTs finish.
+    const submittedIds =
+      response === 'reject'
+        ? getPermissionGroupMembers(props.permission).map((member) => member.id)
+        : [permissionId];
+    for (const id of submittedIds) respondingPermissionIds.add(id);
     setRespondingPermissionVersion((version) => version + 1);
     try {
       await (message
@@ -147,7 +209,7 @@ export function PermissionPrompt(props: {
     } catch (error) {
       setResponseError(error instanceof Error ? error.message : 'Failed to respond to permission');
     } finally {
-      respondingPermissionIds.delete(permissionId);
+      for (const id of submittedIds) respondingPermissionIds.delete(id);
       setRespondingPermissionVersion((version) => version + 1);
     }
   };
@@ -176,7 +238,7 @@ export function PermissionPrompt(props: {
     patterns?: string[]
   ) => {
     const permissionId = props.permission.id;
-    if (!canSave() || respondingPermissionIds.has(permissionId)) return;
+    if (!canSave() || responding()) return;
     setResponseError(undefined);
     setAlwaysMenuOpen(false);
     respondingPermissionIds.add(permissionId);
@@ -308,30 +370,22 @@ export function PermissionPrompt(props: {
               <div class="permission-prompt-meta">
                 {metadataEntries().map(([key, value]) => {
                   const text = formatMetadataValue(value);
+                  if (key === 'command') {
+                    return (
+                      <PermissionCommand
+                        text={text}
+                        expanded={commandExpanded()}
+                        onToggle={() => setCommandExpanded((expanded) => !expanded)}
+                      />
+                    );
+                  }
                   return (
-                    <div
-                      class={[
-                        'permission-meta-entry',
-                        {
-                          'permission-command-expanded': key === 'command' && commandExpanded(),
-                        },
-                      ]}
-                    >
+                    <div class="permission-meta-entry">
                       <span class="permission-meta-key">{key}</span>
                       <div class="permission-meta-value-shell">
                         <span class="permission-meta-value">{text}</span>
                         <CopyIconButton text={text} label={key} />
                       </div>
-                      <Show when={key === 'command'}>
-                        <button
-                          type="button"
-                          class="permission-command-toggle"
-                          aria-expanded={ariaBoolean(commandExpanded())}
-                          onClick={() => setCommandExpanded((expanded) => !expanded)}
-                        >
-                          {commandExpanded() ? 'Collapse command' : 'Expand command'}
-                        </button>
-                      </Show>
                     </div>
                   );
                 })}

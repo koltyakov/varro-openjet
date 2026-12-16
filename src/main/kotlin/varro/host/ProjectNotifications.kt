@@ -34,6 +34,7 @@ internal class ProjectNotifications(
     private val store: VarroStore,
     /** A conversation retained outside the project, or a subagent inheriting its grant. */
     private val isGranted: (String) -> Boolean = { false },
+    private val pendingSnapshot: (String, () -> Boolean) -> PendingRequests.Snapshot,
     private val openChat: (String) -> Unit,
 ) : Disposable {
     private val log = logger<ProjectNotifications>()
@@ -174,13 +175,13 @@ internal class ProjectNotifications(
         val requestGeneration = ++reconciliation
         for ((path, kind) in listOf("/permission" to AttentionNotifications.Kind.PERMISSION, "/question" to AttentionNotifications.Kind.QUESTION)) {
             app.executeOnPooledThread {
-                val entries = runCatching {
-                    server.transport.request("GET", path, options = RequestOptions(isCancelled = { disposed })).data.asArrayOrNull()
+                val snapshot = runCatching {
+                    pendingSnapshot(path) { disposed }
                 }.getOrElse { log.debug("Could not reconcile notification requests", it); null }
-                if (entries != null) onEdt {
+                if (snapshot != null) onEdt {
                     if (startedGeneration != generation || requestGeneration != reconciliation) return@onEdt
-                    state.reconcile(kind, entries, startedAt)
-                    entries.forEach { it.asObjectOrNull().text("sessionID")?.let(::loadSession) }
+                    state.reconcile(kind, snapshot.items, startedAt, snapshot.unavailable)
+                    snapshot.items.forEach { it.asObjectOrNull().text("sessionID")?.let(::loadSession) }
                 }
             }
         }

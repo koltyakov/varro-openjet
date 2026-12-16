@@ -66,7 +66,7 @@ object ApiRoutes {
 
     /** Session sub-resources that accept a POST action. */
     private val SESSION_ACTIONS = setOf(
-        "abort", "interrupt-child", "background-parent", "fork", "prompt_async", "resume-steering", "revert", "revert-commit", "summarize", "unrevert", "init", "command", "side-question",
+        "abort", "interrupt-child", "background-parent", "fork", "prompt_async", "resume-steering", "revert", "revert-commit", "summarize", "unrevert", "init", "command", "side-question", "context-inspector", "editor-mcp",
     )
 
     /**
@@ -403,6 +403,9 @@ object ApiRoutes {
             request.method == "GET" && request.optionalDirectory()
         },
         route("/session/:id/goal") { request, _ ->
+            request.method == "GET" && request.optionalDirectory()
+        },
+        route("/session/:id/context-usage") { request, _ ->
             request.method == "GET" && request.optionalDirectory()
         },
         route("/session/:id/child-task-controls") { request, _ ->

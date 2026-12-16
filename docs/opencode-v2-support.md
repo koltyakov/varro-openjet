@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `b47a579a7f2b`, version 1.0.0. Tested baselines are V1 1.19.6 and V2 2.5.1. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `369f88d988b1`, version 1.0.0. Tested baselines are V1 1.19.6 and V2 2.5.1. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4605,6 +4605,37 @@ benchmark was skipped. In IntelliJ 2026.2.2 on macOS, a synthetic turn kept
 the same summary element after Stop, late progress and partial text. The ZIP
 matches the production webview byte for byte and excludes the test hooks.
 No backend gaps remain in this delta. No isolated servers remained after cleanup.
+
+### Varro `b47a579a7f2b..369f88d988b1`
+
+`OpenCodeV2Adapter` reads `/api/experimental/session/:id/context/usage` with
+`includeText=false`. `ContextInspection` strips chat and reasoning snippets
+and returns up to eight items per category to the context meter. The native
+`ContextInspectorDialog` checks the session's current location and server
+connection before reading `/context/raw`. Only Preview requests prompt text,
+and only the selected system instruction or tool definition is displayed.
+Older servers without these routes keep the local estimate.
+
+For Redo, the adapter removes a lone parked fork notice, clears the revert,
+waits for the runner and restores the notice with `resume=false`. Other inbox
+entries keep their normal delivery behavior. `RestProxy` and desktop alerts
+share permission and question snapshots. A missing secondary worktree returns
+`unavailableSessionIDs` so an omitted request stays pending. A missing open
+root or an unrelated error still fails the snapshot.
+
+Upstream split its server, proxy and webview validation code into modules.
+The optional `varro.vscodeMcp.enableIntegration` setting and `editor-tools.ts`
+depend on VS Code language providers. OpenJet does not register a VS Code
+client MCP, request its ticket or treat a server-supplied `editorBridge` flag
+as proof of a trusted editor lookup. An `editorOnly` decision returns `ask`.
+
+OpenJet 0.16.0 passed 1,187 Kotlin tests and 135 webview host tests. Only
+the opt-in usage benchmark was skipped. All eight integration cases passed
+on published V1 1.19.6 and V2 2.5.1, including the new V2 context reads and
+fork Redo checks. In an isolated IntelliJ 2026.2.2 sandbox on macOS, a local
+provider verified the context popup, prompt order, preview and automatic
+close on session deletion. The empty-chat typing splash toggle also worked.
+Windows, Linux and live providers were not tested.
 
 ## Verification
 

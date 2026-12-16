@@ -31,6 +31,7 @@ class RestProxyRoutingTest {
         val responses = mutableListOf<JsonObject>()
         val store = varro.store.VarroStore().apply { sessionHistoryScope = scope }
         val setupGuides = SessionSetupGuides()
+        var inspector: ContextInspection? = null
 
         private val backend = object : RestProxy.Backend {
             override val apiVersion = version
@@ -81,7 +82,8 @@ class RestProxyRoutingTest {
         } as RestProxy.HostServices
 
         val proxy = RestProxy(backend, workspace, store, services, { responses += it },
-            transfers = transfers, grants = grants, catalog = catalog, rejectionGuidance = { rejectionGuidance }, setupGuides = setupGuides)
+            transfers = transfers, grants = grants, catalog = catalog, rejectionGuidance = { rejectionGuidance },
+            setupGuides = setupGuides, openContextInspector = { inspector = it }, isPermissionAutomationLeaseCurrent = { it == 7L })
 
         private var nextId = 1
 
@@ -109,6 +111,50 @@ class RestProxyRoutingTest {
         }
 
         fun last(method: String, prefix: String) = calls.last { it.method == method && it.path.startsWith(prefix) }
+    }
+
+    @Test fun `context popup is bounded and only the native inspector reads prompt order after reauthorization`() {
+        val f = Fixture()
+        f.moved()
+        val path = "/session/ses_conv"
+        val usage = Json.obj("sessionID" to "ses_conv", "throughSeq" to 5, "estimatedTotal" to 120,
+            "window" to Json.obj("limit" to 200, "measured" to 90), "prompt" to "private instructions",
+            "buckets" to listOf("chat", "reasoning", "files").mapIndexed { index, key ->
+                Json.obj("id" to key, "tokens" to (index + 1) * 20, "count" to 10,
+                    "items" to List(10) { Json.obj("label" to if (key == "files") "file.kt" else "private $key", "tokens" to 1) })
+            })
+        f.responder = { _, route, dir ->
+            assertEquals("/dest", dir)
+            when (route) {
+                path -> f.records.getValue("ses_conv")
+                "$path/context-usage" -> usage
+                else -> error("unexpected: $route")
+            }
+        }
+        val data = f.send("GET", "$path/context-usage?directory=/origin")!!.asJsonObject
+        assertFalse(data.toString().contains("private"))
+        assertEquals(90, data.int("measured"))
+        assertEquals(120, data.int("estimatedTotal"))
+        assertEquals("Files", data.arr("buckets")!!.first().asJsonObject.str("label"))
+        assertEquals(8, data.arr("buckets")!!.last().asJsonObject.arr("items")!!.size())
+        assertTrue(f.send("POST", "$path/context-inspector")!!.asBoolean)
+        f.records["ses_conv"] = f.session("ses_conv", "/other")
+        assertThrows(IllegalArgumentException::class.java) { f.inspector!!.parts(5, null) { false } }
+        assertFalse(f.calls.any { "context-raw" in it.path })
+        assertFalse(ApiRoutes.isAllowed("GET", "$path/context-raw?includePrompt=true"))
+        assertFalse(ApiRoutes.isAllowed("GET", "$path/context-usage?includeText=true"))
+        assertFalse(ApiRoutes.isAllowed("GET", "$path/context-inspector"))
+        assertThrows(IllegalStateException::class.java) { Fixture(version = 1).send("GET", "$path/context-usage") }
+    }
+
+    @Test fun `an MCP status supplied by the server cannot opt into editor permission automation`() {
+        val f = Fixture()
+        f.responder = { _, _, _ -> Json.obj("vscode" to Json.obj("status" to "connected", "editorBridge" to true)) }
+        assertFalse(f.send("GET", "/mcp").asObjectOrNull().obj("vscode")!!.has("editorBridge"))
+        f.proxy.handleRequest(Json.obj("id" to 2, "method" to "POST", "path" to ApiRoutes.Endpoints.PERMISSION_JUDGE,
+            "permissionAutomationLease" to 7, "body" to Json.obj("editorOnly" to true)))
+        assertEquals("ask", f.responses.last().obj("payload").obj("data").str("decision"))
+        assertFalse(ApiRoutes.isAllowed("POST", "/api/experimental/client-mcp/token?name=vscode"))
     }
 
     @Test fun `quota continuation verifies current error idle state model and directory before one send`() {
@@ -463,6 +509,34 @@ class RestProxyRoutingTest {
         val reads = fixture.calls.count { it.path.startsWith("/session/ses_") }
         fixture.send("GET", "/permission")
         assertEquals(reads, fixture.calls.count { it.path.startsWith("/session/ses_") })
+    }
+
+    @Test fun `removed worktrees preserve pending ownership and do not suppress healthy locations`() {
+        val f = Fixture(scope = "project")
+        f.moved()
+        f.catalog.observe(f.session("ses_tree", "/tree"))
+        f.catalog.observe(f.session("ses_hidden", "/tree"))
+        f.store.hideSession("ses_hidden")
+        val local = Json.obj("id" to "req", "sessionID" to "ses_local")
+        var failure = "404 Location not found"
+        f.responder = { _, path, dir ->
+            when {
+                dir in listOf("/tree", "/dest") -> error(failure)
+                path == "/session/status" -> Json.obj("ses_local" to Json.obj("type" to "busy"))
+                path == "/api/session/active" -> Json.obj("data" to Json.obj())
+                else -> Json.array(listOf(local))
+            }
+        }
+        for (route in listOf("/permission", "/question")) {
+            val response = f.send("GET", route)!!.asJsonObject
+            assertEquals(local, response.arr("items")!!.single())
+            assertEquals(setOf("ses_conv", "ses_child", "ses_tree"), response.arr("unavailableSessionIDs")!!.strings().toSet())
+        }
+        assertTrue(f.send("GET", "/session/status")!!.asJsonObject.has("ses_local"))
+        failure = "404 Unknown endpoint"
+        assertThrows(IllegalStateException::class.java) { f.send("GET", "/permission") }
+        f.responder = { _, _, _ -> error("404 Location not found") }
+        assertThrows(IllegalStateException::class.java) { f.send("GET", "/question") }
     }
 
     @Test fun `an active session that cannot be located rejects the pending snapshot`() {

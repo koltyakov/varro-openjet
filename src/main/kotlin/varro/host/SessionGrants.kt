@@ -3,6 +3,7 @@ package varro.host
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
+import varro.protocol.Json
 import varro.protocol.asObjectOrNull
 import varro.protocol.bool
 import varro.protocol.obj
@@ -190,6 +191,16 @@ class SessionGrants(
         return verifiedLinks().values.distinctBy(WorkspacePaths::normalizeIdentity)
     }
 
+    fun grantedSessionsIn(missing: Set<String>, pending: Collection<String>): List<String> {
+        val links = visibleLinks()
+        val candidates = links.keys + pending + synchronized(this) {
+            directories.filterValues { WorkspacePaths.normalizeIdentity(it) in missing }.keys
+        }
+        return candidates.filter { id ->
+            grant(id, links)?.let { WorkspacePaths.normalizeIdentity(it.directory) in missing } == true
+        }
+    }
+
     /**
      * Resolves whether every session is granted `directory`, learning missing ancestry first.
      * Concurrent callers share one walk per session and directory, and an unrelated result is
@@ -358,6 +369,11 @@ class GrantedEventRouter<E>(
 
 /** Pending permission and question records from a retained conversation's destination. */
 object PendingRequests {
+    data class Snapshot(val items: JsonArray, val unavailable: Set<String> = emptySet()) {
+        fun response(): JsonElement = if (unavailable.isEmpty()) items
+            else Json.obj("items" to items, "unavailableSessionIDs" to unavailable)
+    }
+
     fun id(value: JsonElement?): String? {
         val record = value.asObjectOrNull() ?: return null
         val props = record.obj("properties").obj("info") ?: record.obj("info") ?: record

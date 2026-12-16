@@ -1,15 +1,15 @@
 import { createSignal } from 'solid-js';
-import { getSideQuestionLimitError, getSideQuestionText } from '../../shared/side-question';
-import type { SideQuestionContextSource } from '../../shared/side-question';
-import { readPastedTextDataUrl } from '../../shared/pasted-text';
-import { getSkillReferences } from '../../shared/skill-reference';
-import { EXTENSION_CONTEXT_MARKER } from '../../shared/extension-context';
-import { buildSessionSendBody } from '../hooks/session/session-send';
-import type { SessionSendBody } from '../hooks/session/session-send';
-import { showSessionActionFeedback } from '../components/chat/SessionActionFeedback';
-import { getCurrentDocumentEnabled, inputText, state } from './state';
-import { PROBLEMS_REFERENCE, problemReferenceMarker } from './editor-problems';
-import { stripClipboardImagePlaceholders } from './clipboard-images';
+import { getSideQuestionLimitError, getSideQuestionText } from '../../../shared/side-question';
+import type { SideQuestionContextSource } from '../../../shared/side-question';
+import { readPastedTextDataUrl } from '../../../shared/pasted-text';
+import { getSkillReferences } from '../../../shared/skill-reference';
+import { EXTENSION_CONTEXT_MARKER } from '../../../shared/extension-context';
+import { buildSessionSendBody } from '../../hooks/session/session-send';
+import type { SessionSendBody } from '../../hooks/session/session-send';
+import { showSessionActionFeedback } from './SessionActionFeedback';
+import { getCurrentDocumentEnabled, inputText, state } from '../../lib/state';
+import { PROBLEMS_REFERENCE, problemReferenceMarker } from '../../lib/editor-problems';
+import { stripClipboardImagePlaceholders } from '../../lib/clipboard-images';
 
 export const SIDE_QUESTION_IMAGE_HINT =
   'Images are not included in side questions. Kept attached for your next regular message.';

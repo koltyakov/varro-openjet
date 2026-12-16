@@ -177,7 +177,8 @@ class VarroProjectService(private val project: Project) : Disposable {
 
     private val eventRouting = HostEventRouting(::transferRoots, sessionGrants, sessionCatalog, eventRouter)
 
-    private val notifications = ProjectNotifications(project, server, settings, store, isGranted = { id ->
+    private val notifications = ProjectNotifications(project, server, settings, store,
+        pendingSnapshot = { path, cancelled -> projectProxyDelegate.value.pendingSnapshot(path, cancelled) }, isGranted = { id ->
         (sessionGrants.grant(id) != null || sessionCatalog.ownsSession(id)) && !sessionGrants.isHiddenLineage(listOf(id), ::isHiddenOrRecycled)
     }) { sessionId ->
         revealSession(sessionId, null) { directory ->
@@ -262,7 +263,7 @@ class VarroProjectService(private val project: Project) : Disposable {
     }
     private val quotaJournal = varro.store.JsonJournal(java.nio.file.Path.of(
         com.intellij.openapi.application.PathManager.getConfigPath(), "varro", project.locationHash, "quota-continuations.json"))
-    private val quotaProxyDelegate = lazy {
+    private val projectProxyDelegate = lazy {
         RestProxy(project, server, store, context, hostServices, {}, selections = selections,
             transfers = transfers, grants = sessionGrants, catalog = sessionCatalog,
             titleFallback = titleFallback, setupGuides = setupGuides)
@@ -271,12 +272,29 @@ class VarroProjectService(private val project: Project) : Disposable {
         quotaJournal.read(Json.obj()).arr("entries") ?: JsonArray(),
         save = { quotaJournal.write(Json.obj("entries" to it)) },
         connected = { (lastStatus.get() as? ServerStatus.Running)?.eventStream == varro.server.EventStreamState.HEALTHY },
-        prepare = { entry, cancelled -> quotaProxyDelegate.value.prepareQuotaContinuation(entry, cancelled) },
+        prepare = { entry, cancelled -> projectProxyDelegate.value.prepareQuotaContinuation(entry, cancelled) },
         changed = { broadcast("quota-continuations/sync", it) },
         report = { notify("Scheduled Continue: $it", NotificationType.WARNING) },
         executor = auxiliaryExecutor,
     )
     private var schedulesDialog: SchedulesDialog? = null
+    @Volatile private var inspector: ContextInspectorDialog? = null
+
+    private fun openContextInspector(inspection: ContextInspection) {
+        ApplicationManager.getApplication().invokeLater {
+            if (!project.isDisposed && inspection.current()) {
+                inspector?.close(0)
+                val dialog = ContextInspectorDialog(project, inspection)
+                inspector = dialog
+                Disposer.register(dialog.disposable, Disposable { if (inspector === dialog) inspector = null })
+                dialog.show()
+            }
+        }
+    }
+
+    private fun closeInspector() {
+        inspector?.let { dialog -> ApplicationManager.getApplication().invokeLater { if (!dialog.isDisposed) dialog.close(0) } }
+    }
     private val schedules = Schedules(server.transport::request, { lastStatus.get() is ServerStatus.Running },
         { server.transport.apiVersion }, { server.requestGeneration() to server.url() },
         { panels.any { it.isReady && it.component.isShowing } }, auxiliaryExecutor, ::schedulesChanged)
@@ -358,6 +376,7 @@ class VarroProjectService(private val project: Project) : Disposable {
 
         server.onStatus { status ->
             val previous = lastStatus.getAndSet(status)
+            if (status !is ServerStatus.Running || previous is ServerStatus.Running && previous.url != status.url) closeInspector()
             if (previous::class != status::class ||
                 (previous is ServerStatus.Running && status is ServerStatus.Running && previous.url != status.url) ||
                 (previous is ServerStatus.Error && status is ServerStatus.Error && previous.message != status.message)
@@ -439,6 +458,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             transfers = transfers,
             grants = sessionGrants,
             catalog = sessionCatalog,
+            openContextInspector = ::openContextInspector,
             onPromptRequested = quotaContinuations::cancelSession,
         )
         panels.add(host)
@@ -617,6 +637,7 @@ class VarroProjectService(private val project: Project) : Disposable {
      */
     private fun forwardServerEvent(event: JsonElement) {
         val parsed = ServerEvents.parse(event) ?: return
+        if (!parsed.sequenceOnly) inspector?.event(parsed)
         val info = parsed.properties.obj("info")
         if (info != null && InternalHelperSessions.isHidden(info)) {
             info.text("id")?.let(store::hideSession)
@@ -1802,7 +1823,8 @@ class VarroProjectService(private val project: Project) : Disposable {
 
     override fun dispose() {
         quotaContinuations.close()
-        if (quotaProxyDelegate.isInitialized()) quotaProxyDelegate.value.dispose()
+        if (projectProxyDelegate.isInitialized()) projectProxyDelegate.value.dispose()
+        closeInspector()
         schedules.close()
         outdatedServices.close()
         schedulesDialog?.let { dialog -> ApplicationManager.getApplication().invokeLater { dialog.close(0) } }

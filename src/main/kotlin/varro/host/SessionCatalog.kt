@@ -168,6 +168,13 @@ class SessionCatalog(
     /** A known session's recorded directory. */
     fun knownDirectory(id: String): String? = synchronized(this) { sessions[id]?.first }
 
+    fun ownedSessionsIn(directories: Set<String>): List<String> {
+        val candidates = synchronized(this) {
+            sessions.filterValues { (directory, _) -> WorkspacePaths.normalizeIdentity(directory) in directories }.keys
+        }
+        return candidates.filter(::ownsSession)
+    }
+
     /** A known, owned session's directory when it is not an open root itself. */
     fun ownedDirectory(id: String): String? {
         val (directory, projectID) = synchronized(this) { sessions[id] } ?: return null

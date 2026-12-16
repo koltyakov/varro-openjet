@@ -1,9 +1,9 @@
-import { sendMessage } from '../hooks/useOpenCode';
-import { isSameWorkspacePath } from '../../shared/workspace-path';
-import { client } from './client';
-import { setError } from './state';
-import { writeClipboard } from './write-clipboard';
-import { showSessionActionFeedback } from '../components/chat/SessionActionFeedback';
+import { sendMessage } from '../../hooks/useOpenCode';
+import { isSameWorkspacePath } from '../../../shared/workspace-path';
+import { client } from '../../lib/client';
+import { setError } from '../../lib/state';
+import { writeClipboard } from '../../lib/write-clipboard';
+import { showSessionActionFeedback } from './SessionActionFeedback';
 
 export async function copySessionFolderPath(directory: string): Promise<void> {
   if (!(await writeClipboard(directory))) {

@@ -201,10 +201,11 @@ internal class AttentionNotifications(
     /** Captured before the GET so a late snapshot cannot undo a newer ask/reply/deletion. */
     fun snapshotRevision(): Long = revision
 
-    fun reconcile(kind: Kind, values: JsonArray, startedAt: Long) {
+    fun reconcile(kind: Kind, values: JsonArray, startedAt: Long, unavailable: Set<String> = emptySet()) {
         if (startedAt < mutationFloor) return
         val ids = values.mapNotNull { requestId(it.asObjectOrNull()) }.toSet()
-        pending.filter { (id, request) -> request.kind == kind && id.substringAfter(':') !in ids && (mutations[id] ?: 0) <= startedAt }
+        pending.filter { (id, request) -> request.kind == kind && request.sessionId !in unavailable &&
+            id.substringAfter(':') !in ids && (mutations[id] ?: 0) <= startedAt }
             .keys.toList().forEach { resolve(kind, it.substringAfter(':')) }
         values.forEach { value ->
             val info = value.asObjectOrNull() ?: return@forEach

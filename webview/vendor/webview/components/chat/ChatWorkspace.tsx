@@ -5,10 +5,13 @@ import { ChatInput, type QuotaResetSection } from '../ChatInput';
 import { ActiveChatHeader, SessionPickerHeader } from './ChatHeader';
 import { WindowChatThemeToggle } from './WindowChatThemeToggle';
 import { SessionListView } from './SessionListView';
-import type { SessionIndicatorSets, SessionListFilter } from './SessionListView';
+import type { SessionIndicatorSets } from './SessionListView';
+import type { SessionListFilter } from '../../lib/session-history';
 import type { SlowApiRequest } from '../../lib/bridge';
 import { onMessage } from '../../lib/bridge';
 import { editingMessage, inlineEditMount } from '../../lib/message-edit-state';
+import { MessageSnapshotsContext } from '../../lib/message-snapshots';
+import { createRecordSnapshots } from '../../lib/record-snapshots';
 import { ralphStore } from '../../lib/stores/ralph-store';
 import {
   setShowMcpSettings,
@@ -83,8 +86,9 @@ function Conversation(props: {
   onReturnToParent(): void;
 }) {
   const [quotaResetSection, setQuotaResetSection] = createSignal<QuotaResetSection | null>(null);
+  const snapshots = createRecordSnapshots(() => state.messages);
   return (
-    <>
+    <MessageSnapshotsContext value={snapshots}>
       <MessageList quotaResetSection={quotaResetSection()} />
       <Show
         when={props.managedParentId}
@@ -95,7 +99,7 @@ function Conversation(props: {
           onReturnToParent={props.onReturnToParent}
         />
       </Show>
-    </>
+    </MessageSnapshotsContext>
   );
 }
 

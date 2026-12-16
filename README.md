@@ -37,6 +37,7 @@ Chat in the tool window, an editor tab or a detached window. **Open in Window** 
 
 - Select a suggestion in an empty chat to insert a draft. Suggestions use the current file, project markers and local Git status. You can edit the draft before sending.
 - Add context by dropping files into the composer or choosing **Add to Varro Context** in the editor or Project view.
+- On OpenCode V2, click the context meter and choose **Inspect** to see what uses the context window. **Prompt order** lists the parts in the order sent to the model. Select an instruction or tool definition and click **Preview** to read it. Message and reasoning text stay hidden.
 - While a task runs, **Enter** and **Send** queue a follow-up. **Ctrl+Enter** steers the current turn. **Cmd+Enter** also works on macOS. To swap these actions, set **Settings > Tools > Varro > Chat > Enter while working** to `steer`. Both shortcuts queue while approval is pending or if you change the agent, model or reasoning level.
 - On v2, `/btw` asks a side question without interrupting the current turn. The question can use up to 8,000 characters. Captured file context and previous answers share a separate 128,000-character limit with the question.
 - Choose models and agents in chat. With five or more visible primary or `all` agents, the picker groups them by folder and lets you search by name, description, provider or model. Pin an agent to keep it at the top across chat views.

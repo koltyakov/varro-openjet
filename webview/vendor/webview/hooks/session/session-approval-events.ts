@@ -5,12 +5,12 @@ import { normalizeInitialQuestions } from '../../lib/permission-grouping';
 import type { Permission } from '../../types';
 import { getPermissionReplyId, getQuestionReplyId } from './session-event-utils';
 import { isSharedDirectPermission } from '../../../shared/permission-rules';
-import type { UnknownRecord } from '../../../shared/type-utils';
+import { asRecord, type UnknownRecord } from '../../../shared/type-utils';
 
 type ApprovalEventDependencies = {
   isPermissionAutomationOwner?(): boolean;
   shouldAutoApprovePermissions(sessionId: string): boolean;
-  shouldAutoJudgePermissions?(sessionId: string): boolean;
+  shouldAutoJudgePermissions?(sessionId: string, action: string): boolean;
   isPermissionSessionKnown?(sessionId: string): boolean;
   syncPermissionSession?(sessionId: string): Promise<void | boolean | object>;
   judgePermission?(permission: Permission): Promise<void | boolean | object>;
@@ -73,7 +73,10 @@ export function registerApprovalEventHandlers(deps: ApprovalEventDependencies): 
       });
       return;
     }
-    if (deps.shouldAutoJudgePermissions?.(permission.sessionID) && deps.judgePermission) {
+    if (
+      deps.shouldAutoJudgePermissions?.(permission.sessionID, permission.type) &&
+      deps.judgePermission
+    ) {
       if (autoJudgingPermissionIds.has(permission.id)) return;
       autoJudgingPermissionIds.add(permission.id);
       void deps
@@ -144,31 +147,26 @@ export function registerApprovalEventHandlers(deps: ApprovalEventDependencies): 
     })
   );
 
-  cleanups.push(
-    serverEvents.on('permission.replied', (data) => {
-      const props = data.properties;
-      if (!props) return;
-      const pid = getPermissionReplyId(props);
-      if (pid) {
-        pendingSessionPermissions.delete(pid);
-        deps.permissionReplied?.(pid);
-        permissionsStore.removePermission(pid);
-      }
-    })
-  );
+  function handlePermissionReply(properties: UnknownRecord) {
+    const pid = getPermissionReplyId(properties);
+    if (!pid) return;
+    pendingSessionPermissions.delete(pid);
+    deps.permissionReplied?.(pid);
+    const reply = properties.reply ?? asRecord(properties.info)?.reply;
+    if (reply === 'reject' || reply === 'once' || reply === 'always') {
+      permissionsStore.removePermission(pid, { rejected: reply === 'reject' });
+    } else {
+      permissionsStore.removePermission(pid);
+    }
+  }
 
-  cleanups.push(
-    serverEvents.on('permission.v2.replied', (data) => {
-      const props = data.properties;
-      if (!props) return;
-      const pid = getPermissionReplyId(props);
-      if (pid) {
-        pendingSessionPermissions.delete(pid);
-        deps.permissionReplied?.(pid);
-        permissionsStore.removePermission(pid);
-      }
-    })
-  );
+  for (const event of ['permission.replied', 'permission.v2.replied'] as const) {
+    cleanups.push(
+      serverEvents.on(event, ({ properties }) => {
+        if (properties) handlePermissionReply(properties);
+      })
+    );
+  }
 
   cleanups.push(
     serverEvents.on('question.asked', (data) => {

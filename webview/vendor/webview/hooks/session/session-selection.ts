@@ -25,6 +25,7 @@ import {
 
 type SessionSelectionDeps = {
   getActiveSessionId(): string | null;
+  loadingStartedAt(): number | null;
   setActiveSessionId(id: string): void;
   clearPendingAbort(sessionId: string): void;
   persistActiveSessionId(id: string): void;
@@ -130,6 +131,9 @@ export async function selectSessionWithDependencies(
     deps.clearDraftCurrentDocumentState();
     deps.resetToolCallExpansionState();
   }
+  // The local spinner belongs to the outgoing selection. The destination
+  // already has its own tree status while the new snapshot is in flight.
+  if (deps.getActiveSessionId() !== id && deps.loadingStartedAt() !== null) deps.stopLoading();
   deps.setActiveSessionId(id);
   deps.clearPendingAbort(id);
 
@@ -198,7 +202,7 @@ export async function selectSessionWithDependencies(
     if (error instanceof Error && isMissingWorkspaceDirectoryMessage(error.message)) {
       const directory = options?.directory ?? deps.getSession(id)?.directory ?? 'unknown location';
       deps.setError(workspaceDirectoryRecoveryMessage(directory));
-      return { state: 'failed' };
+      return { state: 'unavailable' };
     }
     if (error instanceof Error && /^404\b.*session not found/i.test(error.message)) {
       const legacySession = deps.getSession(id);

@@ -3,6 +3,7 @@ import { createEffect, createSignal, flush, onSettled, untrack } from 'solid-js'
 import type {
   QuestionAnswer,
   AutoApproveJudgeReference,
+  AutoApproveJudgeRequest,
   ExtensionMessage,
   PermissionMode,
   ProviderLimitStatus,
@@ -20,8 +21,13 @@ import { DEFAULT_PROVIDER_LIMIT_POLL_INTERVAL_SECONDS } from '../../../shared/pr
 import { normalizeModelVariant } from '../../../shared/model-variant';
 import { getFollowupActionTitle } from '../../../shared/followups';
 import { getResolvedAgentPermissionRules } from '../../../shared/permission-rules';
+import { isEditorCandidate } from '../../../shared/editor-mcp';
 import { isSessionTitleFallbackCandidate } from '../../../shared/session-title';
 import { isSameWorkspacePath } from '../../../shared/workspace-path';
+import {
+  isMissingWorkspaceDirectoryMessage,
+  workspaceDirectoryRecoveryMessage,
+} from '../../../shared/workspace-directory-error';
 import { onMessage, postMessage } from '../../lib/bridge';
 import * as clientModule from '../../lib/client';
 import type { SelectedModel, SessionSelectionOptions } from '../../lib/app-state-types';
@@ -43,7 +49,6 @@ import {
 import { uiStore } from '../../lib/stores/ui-store';
 import { toApprovedPermissionReference, toPlainJudgeModel } from '../../lib/judge-request';
 import { resetMessageEditState } from '../../lib/message-edit-state';
-import { registerPermissionRemovalIntent } from '../../lib/message-list-layout';
 import { collectSteeringMessages } from '../../lib/message-steering';
 import { isWorkspaceDirectoryText } from '../../lib/part-utils';
 import { parseSkillAttachment } from '../../lib/skill-reference';
@@ -142,6 +147,7 @@ import {
   registerStuckSessionWatchdogEffect,
   selectUnsettledLatestAssistant,
   shouldRunStuckSessionWatchdog,
+  type StuckSessionTimers,
 } from '../session/session-watchdog';
 import { SessionEventHandlerOperations } from '../session/session-event-handlers';
 import {
@@ -322,6 +328,7 @@ export type SessionStatusSnapshot = {
 };
 
 type PermissionJudgeAttempt = {
+  editorOnly?: boolean;
   permission: Permission;
   automationLease?: number;
   decisionTurnMessageId?: string;
@@ -618,8 +625,12 @@ export function createPerSessionMessageSyncGenerations() {
   return { isCurrent, run, invalidate, clear };
 }
 
-function isNotFoundError<T>(err: T) {
-  return err instanceof Error && /^404\b/.test(err.message);
+function isEmptyHistoryError<T>(err: T) {
+  return (
+    err instanceof Error &&
+    /^404\b/.test(err.message) &&
+    !isMissingWorkspaceDirectoryMessage(err.message)
+  );
 }
 
 function mergeSessionMessages(
@@ -1081,7 +1092,7 @@ async function loadSessionWithMessages(
     isCurrent,
     directory,
   }).catch((err) => {
-    if (isNotFoundError(err)) return [];
+    if (isEmptyHistoryError(err)) return [];
     throw err;
   });
   const [session, messages] = await Promise.all([
@@ -1098,7 +1109,7 @@ async function loadSessionMessagesAllowingEmpty(
   try {
     return await fetchSessionMessages(sessionId, { isCurrent });
   } catch (err) {
-    if (isNotFoundError(err)) return [];
+    if (isEmptyHistoryError(err)) return [];
     throw err;
   }
 }
@@ -1321,7 +1332,12 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
   // through fresh pending snapshots and reveals it after the final retry.
   const fullAccessReplyRetries = new Map<
     string,
-    { attempts: number; exhausted?: boolean; timer?: ReturnType<typeof setTimeout> }
+    {
+      permission: Permission;
+      attempts: number;
+      exhausted?: boolean;
+      timer?: ReturnType<typeof setTimeout>;
+    }
   >();
   /** Requests whose reply event arrived; a late failed automatic reply must not retry them. */
   const resolvedFullAccessReplies = new Set<string>();
@@ -1629,7 +1645,18 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
           void abortSession().catch(() => {});
         },
         refreshMcps: () => {
-          void loadMcps();
+          void loadMcps({ fresh: true }).then((loaded) => {
+            if (!loaded || !appStore.state.editorMcpName) return;
+            // Enabling the integration or changing its alias replaces the host connection.
+            const active = getEffectiveComposerSessionId();
+            const roots = new Set<string>();
+            if (active) roots.add(getSessionTreeRootId(active) || active);
+            for (const [id, status] of Object.entries(appStore.state.sessionStatus)) {
+              if (status?.type === 'busy' || status?.type === 'retry')
+                roots.add(getSessionTreeRootId(id) || id);
+            }
+            for (const root of roots) void prepareEditorRoot(root, true);
+          });
         },
         refreshLsps: () => {
           void loadLsps();
@@ -1657,8 +1684,13 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
         },
         revealPermission: (permissionId) => {
           if (!permissionAutomationOwner) return;
-          if (appStore.state.permissions.some((permission) => permission.id === permissionId))
-            return;
+          // The host echoes each revealed request, even when one prompt represents several.
+          const visible = appStore.state.permissions.some((permission) =>
+            permissionsStore
+              .getPermissionGroupMembers(permission)
+              .some((member) => member.id === permissionId)
+          );
+          if (visible) return;
           void syncPendingPermissions({ fresh: true }).catch((err) =>
             logError('permission.actionable', err)
           );
@@ -1847,9 +1879,9 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     return { client };
   }
 
-  const stuckSessionTimers = new Map<string, number>();
+  const stuckSessionTimers: StuckSessionTimers = new Map();
 
-  async function forceReconcileIdleSession(sessionId: string) {
+  async function forceReconcileIdleSession(sessionId: string, isCurrent: () => boolean) {
     await forceReconcileIdleSessionWithDependencies(
       {
         setSessionStatusEntry,
@@ -1862,7 +1894,8 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
         stopLoading: uiStore.stopLoading,
         logError,
       },
-      sessionId
+      sessionId,
+      isCurrent
     );
   }
 
@@ -1885,10 +1918,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
         forceReconcileIdleSession,
         logError,
         getMessages: () => appStore.state.messages,
-        getStreamingText: () => ({
-          partId: appStore.state.streamingPartId,
-          text: appStore.state.streamingText,
-        }),
+        getProgressRevision: getSessionMessageSnapshotMutationRevision,
       },
       stuckSessionTimers
     );
@@ -1975,40 +2005,46 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       .filter((entry) => entry.workspacePath === workspacePath)
       .map((entry) => entry.permission);
     try {
-      const pendingPermissions = await client.permission.list();
+      const snapshot = await client.permission.list();
       if (syncGeneration < latestPermissionSyncGeneration) {
         snapshotReady();
         return;
       }
       latestPermissionSyncGeneration = syncGeneration;
+      const pendingPermissions = Array.isArray(snapshot) ? snapshot : snapshot.items;
+      const unavailable = Array.isArray(snapshot)
+        ? undefined
+        : new Set(snapshot.unavailableSessionIDs);
       const normalizedPendingPermissions = pendingPermissions
         .map((item) => normalizePermissionEvent(item))
         .filter((permission): permission is Permission => permission !== null);
       const pendingPermissionIds = new Set(
         normalizedPendingPermissions.map((permission) => permission.id)
       );
-      for (const [id] of pendingPermissionSnapshot) {
-        if (!pendingPermissionIds.has(id) && !reconciliation.changedPermissionIds.has(id))
-          pendingPermissionSnapshot.delete(id);
+      const resolvedByOmission = (permission: Permission) =>
+        !pendingPermissionIds.has(permission.id) &&
+        !reconciliation.changedPermissionIds.has(permission.id) &&
+        !unavailable?.has(permission.sessionID);
+      for (const [id, permission] of pendingPermissionSnapshot) {
+        if (resolvedByOmission(permission)) pendingPermissionSnapshot.delete(id);
       }
-      for (const id of fullAccessReplyRetries.keys()) {
-        if (!pendingPermissionIds.has(id) && !reconciliation.changedPermissionIds.has(id))
+      const skippedRetries: Permission[] = [];
+      for (const [id, retry] of fullAccessReplyRetries) {
+        if (pendingPermissionIds.has(id) || reconciliation.changedPermissionIds.has(id)) continue;
+        if (!unavailable?.has(retry.permission.sessionID)) {
           clearFullAccessReplyRetry(id);
+        } else if (!retry.timer && !retry.exhausted) {
+          skippedRetries.push(retry.permission);
+        }
       }
       for (const permission of normalizedPendingPermissions) {
         if (!reconciliation.changedPermissionIds.has(permission.id))
           pendingPermissionSnapshot.set(permission.id, permission);
       }
-      for (const [permissionId] of permissionJudgeAttempts) {
-        if (
-          !pendingPermissionIds.has(permissionId) &&
-          !reconciliation.changedPermissionIds.has(permissionId)
-        ) {
-          const attempt = permissionJudgeAttempts.get(permissionId);
-          if (attempt) {
-            finishPermissionJudgeAttempt(attempt);
-            clearReviewingAutoApproveActivity(attempt.permission);
-          }
+      for (const [permissionId, attempt] of permissionJudgeAttempts) {
+        if (resolvedByOmission(attempt.permission)) {
+          finishPermissionJudgeAttempt(attempt);
+          clearReviewingAutoApproveActivity(attempt.permission);
           permissionJudgeAttempts.delete(permissionId);
         }
       }
@@ -2016,6 +2052,33 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       const isCurrent = () => snapshotGeneration === permissionSnapshotGeneration;
       const visiblePermissions: Permission[] = [];
       const pendingPermissionHandlers: Promise<void>[] = [];
+
+      if (unavailable) {
+        // Only freshly listed permissions may start automatic work. Preserve each unanswered
+        // member, including restored prompts hidden while waiting for the initial snapshot.
+        const retain = (permission: Permission, reveal: boolean) => {
+          if (!unavailable.has(permission.sessionID)) return;
+          for (const member of permissionsStore.getPermissionGroupMembers(permission)) {
+            if (
+              pendingPermissionIds.has(member.id) ||
+              reconciliation.changedPermissionIds.has(member.id) ||
+              (reveal && resolvedFullAccessReplies.has(member.id))
+            )
+              continue;
+            pendingPermissionIds.add(member.id);
+            visiblePermissions.push({
+              ...permission,
+              ...member,
+              groupMembers: undefined,
+              duplicateIDs: undefined,
+            });
+            if (reveal)
+              postMessage({ type: 'permission/reveal', payload: { permissionId: member.id } });
+          }
+        };
+        for (const permission of appStore.state.permissions) retain(permission, false);
+        for (const permission of restoredPermissions) retain(permission, true);
+      }
 
       const respondFull = (permission: Permission) =>
         sessionApprovalOperations
@@ -2056,13 +2119,19 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
                   reconciliation.changedPermissionIds.has(permission.id) ||
                   !isPermissionSessionKnown(permission.sessionID) ||
                   !permissionAutomationOwner ||
+                  permission.recoveredIncomplete ||
                   permission.metadata?.required === true ||
                   permissionsStore.isSessionPermissionModePending(permission.sessionID) ||
                   permissionsStore.isPermissionModeRecoveryPending(permission.sessionID)
                 )
                   return;
                 const mode = permissionsStore.getPermissionModeForSession(permission.sessionID);
-                if (mode === 'auto') await judgeAndRespondPermission(permission, true);
+                if (
+                  mode === 'auto' ||
+                  (mode === 'default' &&
+                    isEditorCandidate(permission.type, appStore.state.editorMcpName))
+                )
+                  await judgeAndRespondPermission(permission, true);
                 else if (mode === 'full') await respondFull(permission);
               })
               // oxlint-disable-next-line anti-slop/no-unknown-parameters -- Ancestry API reads may reject with arbitrary thrown values.
@@ -2076,6 +2145,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
           permission.sessionID
         );
         const canAutomate =
+          !permission.recoveredIncomplete &&
           permission.metadata?.required !== true &&
           permissionAutomationOwner &&
           !modePending &&
@@ -2089,7 +2159,12 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
           pendingPermissionHandlers.push(respondFull(permission));
           continue;
         }
-        if (canAutomate && mode === 'auto') {
+        if (
+          canAutomate &&
+          (mode === 'auto' ||
+            (mode === 'default' &&
+              isEditorCandidate(permission.type, appStore.state.editorMcpName)))
+        ) {
           const attempt = permissionJudgeAttempts.get(permission.id);
           if (attempt?.status === 'visible') visiblePermissions.push(attempt.permission);
           else pendingPermissionHandlers.push(judgeAndRespondPermission(permission));
@@ -2101,6 +2176,11 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
 
       if (isCurrent()) {
         permissionsStore.reconcilePermissions(visiblePermissions, reconciliation);
+        // A skipped retry read counts toward the same bounded fallback as a failed read.
+        // Reveal exhausted retries after reconciliation so the snapshot cannot erase them.
+        for (const permission of skippedRetries) {
+          recoverFullAccessReply(permission, new Error('Permission directory unavailable'));
+        }
         for (const permission of restoredPermissions) {
           hiddenRestoredPermissions.delete(permission.id);
         }
@@ -2249,7 +2329,15 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
 
     const mode = permissionsStore.getPermissionModeForSession(permission.sessionID);
     const modePending = permissionsStore.isSessionPermissionModePending(permission.sessionID);
-    if (modePending || mode !== 'auto') {
+    if (
+      modePending ||
+      (mode !== 'auto' &&
+        !(
+          mode === 'default' &&
+          attempt.editorOnly &&
+          isEditorCandidate(permission.type, appStore.state.editorMcpName)
+        ))
+    ) {
       if (!wasVisible) {
         const shouldShow = modePending || mode === 'default';
         attempt.status = shouldShow ? 'visible' : 'responded';
@@ -2361,6 +2449,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
 
     if (!preserveVisible) permissionsStore.removePermission(permission.id, { removeGroup: true });
     const attempt: PermissionJudgeAttempt = {
+      editorOnly: isEditorCandidate(permission.type, appStore.state.editorMcpName),
       permission,
       automationLease: permissionAutomationLease,
       status: preserveVisible ? 'visible' : 'judging',
@@ -2382,7 +2471,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
           permissionDecisionReferencesByTree.get(
             getPermissionDecisionScopeId(permission.sessionID)
           ) || [];
-        const request = {
+        const request: AutoApproveJudgeRequest = {
           permission,
           // A rejection blocks retries within this turn, not a later user request.
           approvedReferences: references
@@ -2393,6 +2482,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
             .map(({ reference }) => reference),
           model: model || undefined,
         };
+        if (attempt.editorOnly) request.editorOnly = true;
         if (attempt.automationLease === undefined) {
           throw new Error('Permission automation lease is unavailable');
         }
@@ -2452,7 +2542,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     // reconciles it from a fresh pending snapshot when it receives its lease. A late
     // failure for an already answered request must not start a new retry.
     if (!permissionAutomationOwner || resolvedFullAccessReplies.has(permission.id)) return;
-    const retry = fullAccessReplyRetries.get(permission.id) ?? { attempts: 0 };
+    const retry = fullAccessReplyRetries.get(permission.id) ?? { permission, attempts: 0 };
     fullAccessReplyRetries.set(permission.id, retry);
     // Concurrent failures of the same request share the already scheduled retry.
     if (retry.timer) return;
@@ -2610,6 +2700,19 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     }
   }
 
+  async function prepareEditorRoot(root: string, requireKnownSession = false) {
+    const directory = appStore.state.sessions.find((session) => session.id === root)?.directory;
+    // A workspace-wide status event can include sessions belonging to another view.
+    if (requireKnownSession && !directory) return;
+    if (directory && !isSameWorkspacePath(directory, appStore.state.editorContext.workspacePath))
+      return;
+    try {
+      await client.mcp.prepareEditor(root, directory);
+    } catch (error) {
+      logError('prepareEditorMcp', error);
+    }
+  }
+
   const sessionMcpOperations = new SessionMcpOperations({
     getSelectedMcpsForSession: routingStore.getSelectedMcpsForSession,
     getSharedMcpNames: () => {
@@ -2637,6 +2740,8 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
         .flatMap(([sessionId]) => [sessionId, getSessionTreeRootId(sessionId) || sessionId]),
     ],
     getMcpStatus: () => appStore.state.mcpStatus,
+    hasEditorBridge: () => appStore.state.editorMcpName !== null,
+    prepareEditor: (id) => prepareEditorRoot(getSessionTreeRootId(id) || id),
     loadMcps,
     getAvailableMcpNames: routingStore.getAvailableMcpNames,
     connectMcp: (name) => client.mcp.connect(name),
@@ -3439,13 +3544,23 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
         }
         upsertSession(activatedSession);
       } catch (err) {
+        const missingDirectory =
+          err instanceof Error && isMissingWorkspaceDirectoryMessage(err.message)
+            ? targetDirectory
+            : undefined;
         if (
           activation === sessionActivationGeneration &&
           getNewChatDraftGeneration() === draftGeneration &&
           !activationController.signal.aborted &&
-          options?.reportActivationError !== false
+          (options?.reportActivationError !== false || missingDirectory !== undefined)
         ) {
-          uiStore.setError(err instanceof Error ? err.message : String(err));
+          uiStore.setError(
+            missingDirectory !== undefined
+              ? workspaceDirectoryRecoveryMessage(missingDirectory)
+              : err instanceof Error
+                ? err.message
+                : String(err)
+          );
         }
         if (sessionActivationController === activationController) {
           sessionActivationController = null;
@@ -3457,7 +3572,8 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
           activation === sessionActivationGeneration &&
           getNewChatDraftGeneration() === draftGeneration &&
           !activationController.signal.aborted &&
-          options?.throwOnLoadFailure === true
+          options?.throwOnLoadFailure === true &&
+          missingDirectory === undefined
         )
           throw err;
         return false;
@@ -3476,6 +3592,16 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     const result = await selection;
     if (result.state === 'failed' && options?.throwOnLoadFailure === true)
       throw new Error('Failed to load restored conversation history');
+    // History loading selects the session before reading it. Don't leave the picker
+    // pointing at an unloaded chat if the directory vanished after activation.
+    if (
+      result.state === 'unavailable' &&
+      options?.throwOnLoadFailure === true &&
+      activation === sessionActivationGeneration &&
+      appStore.state.activeSessionId === id
+    ) {
+      sessionStore.setActiveSessionId(null);
+    }
     const selected =
       result.state === 'loaded' &&
       activation === sessionActivationGeneration &&
@@ -3817,10 +3943,6 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       ? toApprovedPermissionReference(permission, response, options?.message)
       : null;
     const decisionTurnMessageId = getPermissionDecisionTurnMessageId(sessionId);
-    const releaseRemovalIntent = registerPermissionRemovalIntent(
-      groupMembers.length > 0 ? groupMembers.map((member) => member.id) : [permissionId],
-      response === 'always'
-    );
     try {
       for (const member of groupMembers) {
         const attempt = permissionJudgeAttempts.get(member.id);
@@ -3831,10 +3953,10 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       await sessionApprovalOperations.respondPermission(sessionId, permissionId, response, {
         ...options,
         rethrow: true,
-        groupMembers: response === 'reject' && permission ? groupMembers : undefined,
+        groupMembers,
+        onResolved: (id) => pendingPermissionSnapshot.delete(id),
       });
-      pendingPermissionSnapshot.delete(permissionId);
-      if (response !== 'once') {
+      if (response === 'always') {
         for (const member of groupMembers) pendingPermissionSnapshot.delete(member.id);
       }
     } catch (err) {
@@ -3846,8 +3968,6 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       }
       if (options?.rethrow) throw err;
       return;
-    } finally {
-      releaseRemovalIntent();
     }
     if (permission && decisionReference) {
       recordPermissionDecisionReference(

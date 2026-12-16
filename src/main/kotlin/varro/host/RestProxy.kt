@@ -70,6 +70,7 @@ class RestProxy internal constructor(
     private val titleFallback: SessionTitleFallback = SessionTitleFallback(backend::request, { backend.apiVersion },
         { varro.settings.VarroSettings.getInstance().chatAutoRenameUntitledSessions }, store::hideSession),
     private val setupGuides: SessionSetupGuides = SessionSetupGuides(),
+    private val openContextInspector: (ContextInspection) -> Unit = { error("Context inspector unavailable") },
     private val onPromptRequested: (String) -> Unit = {},
 ) {
     internal constructor(
@@ -90,10 +91,11 @@ class RestProxy internal constructor(
         catalog: SessionCatalog? = null,
         titleFallback: SessionTitleFallback,
         setupGuides: SessionSetupGuides,
+        openContextInspector: (ContextInspection) -> Unit = { error("Context inspector unavailable") },
         onPromptRequested: (String) -> Unit = {},
     ) : this(ServerBackend(server), ProjectWorkspace(project, context), store, services, postResponse, admitQueuedDispatch,
         completeQueuedDispatch, selections, isPermissionAutomationLeaseCurrent, transfers, grants, catalog,
-        titleFallback = titleFallback, setupGuides = setupGuides, onPromptRequested = onPromptRequested)
+        titleFallback = titleFallback, setupGuides = setupGuides, openContextInspector = openContextInspector, onPromptRequested = onPromptRequested)
 
     /** The OpenCode server as the proxy uses it. Tests supply a recording fake. */
     interface Backend {
@@ -418,6 +420,29 @@ class RestProxy internal constructor(
         require(!(method == "POST" && request?.segments?.firstOrNull() == "question" &&
             body.asObjectOrNull().str("kind") == "native-form" && backend.apiVersion != 2)) { "Native forms require OpenCode V2" }
         val sessionId = request?.segments?.takeIf { it.size >= 2 && it[0] == "session" }?.get(1)
+        if (sessionId != null && request.segments.size == 3 &&
+            request.segments[2] in setOf("context-usage", "context-inspector", "editor-mcp")) {
+            require(backend.apiVersion == 2) { "This action requires OpenCode V2" }
+            val directory = transferDirectory ?: request.query["directory"]?.firstOrNull()
+                ?: sessionScope(sessionId) ?: backend.workspaceDirectory() ?: error("404 Session not found")
+            require(sessionId.matches(Regex("[A-Za-z0-9_-]{1,512}")) && sessionId !in setOf("__proto__", "constructor", "prototype")) {
+                "404 Session not found"
+            }
+            val inspection = ContextInspection(backend, sessionId, directory) { session ->
+                sessionId !in store.hiddenSessionIds && !trash.isHidden(sessionId) && !InternalHelperSessions.isHidden(session) &&
+                    (authorizedGrant(sessionId, directory) || FileReferences.authorizeDirectory(sessionId, directory, workspaceRoots(),
+                        store.sessionHistoryScope, { session }, { root ->
+                            SessionCatalog.currentProject({ path, dir ->
+                                backend.request("GET", path, options = RequestOptions(directory = dir, timeoutMs = 5000)).data
+                            }, root)
+                        }))
+            }
+            if (method == "GET") return Json.toElement(inspection.usage(isCancelled, popup = true).second)
+            inspection.authorize(isCancelled)
+            if (request.segments[2] == "context-inspector") openContextInspector(inspection)
+            // The optional VS Code provider is absent in JetBrains. Preparation is a no-op.
+            return Json.toElement(true)
+        }
         if (request?.segments?.size == 3 && request.segments[0] == "session" &&
             request.segments[2] in setOf("child-task-controls", "interrupt-child", "background-parent")) {
             return childTasks.request(method, path, body, transferDirectory ?: request.query["directory"]?.firstOrNull()
@@ -431,7 +456,7 @@ class RestProxy internal constructor(
         }
         if (method == "GET" && request?.query?.containsKey("directory") == false &&
             (request.pathname == "/permission" || request.pathname == "/question")) {
-            return pendingSnapshot(path, isCancelled)
+            return pendingSnapshot(path, isCancelled).response()
         }
         val reply = request?.segments?.takeIf { it.size == 3 && it[0] in setOf("permission", "question") && it[2] in setOf("reply", "reject") }
         if (method == "POST" && reply != null && !request.query.containsKey("directory")) {
@@ -487,6 +512,10 @@ class RestProxy internal constructor(
         }
         val result = backend.request(method = method, path = path, body = outgoing, options = RequestOptions(isCancelled = isCancelled,
             directory = sessionDirectory)).data
+        if (method == "GET" && request?.pathname == "/mcp") {
+            // Only a host-owned editor connection can mark a tool as eligible for automatic lookup.
+            result.asObjectOrNull()?.entrySet()?.forEach { it.value.asObjectOrNull()?.remove("editorBridge") }
+        }
         if (method == "POST" && request?.pathname == "/session" && body.asObjectOrNull().str("title").isNullOrEmpty()) {
             val session = result.asObjectOrNull()
             if (session.text("parentID") == null) session.text("id")?.let(titleFallback::trackUntitledCreation)
@@ -694,8 +723,13 @@ class RestProxy internal constructor(
         val result = backend.request("GET", "/session/status", options = RequestOptions(directory = current,
             isCancelled = isCancelled)).data.asObjectOrNull() ?: error("Malformed session status")
         return transfers?.statuses(current, result, store.hiddenSessionIds) { directory ->
-            backend.request("GET", "/session/status", options = RequestOptions(directory = directory,
-                isCancelled = isCancelled)).data
+            try {
+                backend.request("GET", "/session/status", options = RequestOptions(directory = directory,
+                    isCancelled = isCancelled)).data
+            } catch (failure: Exception) {
+                if (!WorkspaceDirectoryErrors.isMissing(failure.message)) throw failure
+                Json.obj()
+            }
         } ?: result
     }
 
@@ -706,31 +740,52 @@ class RestProxy internal constructor(
      * sessions are omitted; an inconclusive ancestry rejects the snapshot, because the webview
      * treats an omission as resolution.
      */
-    private fun pendingSnapshot(path: String, isCancelled: () -> Boolean): JsonElement? {
-        val base = backend.request("GET", path, options = RequestOptions(isCancelled = isCancelled)).data
-        val access = access ?: return base
+    internal fun pendingSnapshot(path: String, isCancelled: () -> Boolean): PendingRequests.Snapshot {
+        val generation = backend.requestGeneration()
         val current = backend.workspaceDirectory()
+        val roots = workspaceRoots()
+        val scope = store.sessionHistoryScope
+        val kind = path.removePrefix("/")
+        fun checkCurrent() = check(generation == backend.requestGeneration() && current == backend.workspaceDirectory() &&
+            scope == store.sessionHistoryScope && roots == workspaceRoots()) { "Workspace changed while loading pending requests" }
+        val base = backend.request("GET", path, options = RequestOptions(isCancelled = isCancelled)).data.asArrayOrNull()
+            ?: error("Malformed pending $kind response")
+        val access = access ?: return PendingRequests.Snapshot(base)
         catalog?.loadProjects()
-        val destinations = ((grants?.verifiedDestinations() ?: emptyList()) +
+        val destinations = (roots + (grants?.verifiedDestinations() ?: emptyList()) +
             promptDirectories(access, isCancelled) + (catalog?.ownedDirectories() ?: emptyList()))
             .filterNot { WorkspacePaths.isSame(it, current) }
             .distinctBy(WorkspacePaths::normalizeIdentity)
-        if (destinations.isEmpty()) return base
-        val kind = path.removePrefix("/")
+        checkCurrent()
+        val missing = mutableSetOf<String>()
         val result = JsonArray()
         val seen = HashSet<String>()
+        fun hidden(id: String) = id in store.hiddenSessionIds || trash.isHidden(id)
         fun add(value: JsonElement) {
+            if (PendingRequests.sessionId(value)?.let(::hidden) == true) return
             val id = PendingRequests.id(value)
             if (id == null || seen.add(id)) result.add(value)
         }
-        (base.asArrayOrNull() ?: error("Malformed pending $kind response")).forEach(::add)
+        base.forEach(::add)
         for (directory in destinations) {
             if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
-            val listed = backend.request("GET", path, options = RequestOptions(directory = directory, isCancelled = isCancelled))
-                .data.asArrayOrNull() ?: error("Malformed pending $kind response")
-            PendingRequests.granted(listed, directory, access) { it in store.hiddenSessionIds || trash.isHidden(it) }.forEach(::add)
+            val required = roots.any { WorkspacePaths.isSame(it, directory) }
+            val listed = try {
+                backend.request("GET", path, options = RequestOptions(directory = directory, isCancelled = isCancelled))
+                    .data.asArrayOrNull() ?: error("Malformed pending $kind response")
+            } catch (failure: Exception) {
+                if (required || !WorkspaceDirectoryErrors.isMissing(failure.message)) throw failure
+                missing.add(WorkspacePaths.normalizeIdentity(directory) ?: throw failure)
+                continue
+            }
+            if (required) listed.forEach(::add)
+            else PendingRequests.granted(listed, directory, access, ::hidden).forEach(::add)
         }
-        return result
+        checkCurrent()
+        if (missing.isEmpty()) return PendingRequests.Snapshot(result)
+        val unavailable = catalog?.ownedSessionsIn(missing).orEmpty() +
+            grants?.grantedSessionsIn(missing, backend.pendingAttentionSessionIds()).orEmpty()
+        return PendingRequests.Snapshot(result, unavailable.filterNot { access.isHiddenLineage(listOf(it), ::hidden) }.toSet())
     }
 
     /**
@@ -881,7 +936,9 @@ class RestProxy internal constructor(
 
             pathname == ApiRoutes.Endpoints.OPENCODE_GLOBAL_PERMISSIONS -> services.globalPermissions(method, body)
 
-            pathname == ApiRoutes.Endpoints.PERMISSION_JUDGE -> services.judgePermission(body)
+            pathname == ApiRoutes.Endpoints.PERMISSION_JUDGE -> if (body.asObjectOrNull().bool("editorOnly") == true)
+                Json.obj("decision" to "ask", "reason" to "Could not verify this editor lookup.")
+            else services.judgePermission(body)
 
             pathname == ApiRoutes.Endpoints.DECISION_PROVIDERS -> services.decisionProviders(method, body)
 

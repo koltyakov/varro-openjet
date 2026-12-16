@@ -160,6 +160,10 @@ export interface WorkspaceFilePick {
 }
 
 export type PermissionMode = 'default' | 'auto' | 'full';
+
+/** An omitted request is not resolved when its session's directory could not be queried. */
+export type PendingAttentionSnapshot<T> = T[] | { items: T[]; unavailableSessionIDs: string[] };
+
 export type SessionWorkspaceScope = 'workspace' | 'folder';
 export interface SessionWorkspaceTarget {
   scope: SessionWorkspaceScope;
@@ -234,6 +238,7 @@ export type AutoApproveJudgeReference = {
 };
 
 export type AutoApproveJudgeRequest = {
+  editorOnly?: boolean;
   permission: UnknownRecord;
   model?: { providerID: string; modelID: string; variant?: string };
   approvedReferences?: AutoApproveJudgeReference[];
@@ -525,6 +530,7 @@ export type ProviderLimitUpdate = {
 };
 
 export type McpStatus = {
+  editorBridge?: boolean;
   status: 'connected' | 'disabled' | 'failed' | 'needs_auth' | 'needs_client_registration';
   error?: string;
 };

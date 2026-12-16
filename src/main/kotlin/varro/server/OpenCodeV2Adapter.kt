@@ -27,6 +27,7 @@ internal class OpenCodeV2Adapter(
     private val failures = ConcurrentHashMap<String, JsonObject>()
     private val parents = ConcurrentHashMap<String, String>()
     private val submissions = Array(64) { Any() }
+    private fun submissionLock(id: String) = submissions[(id.hashCode() and Int.MAX_VALUE) % submissions.size]
     private data class OAuthAttempt(val integration: String, val id: String, val provider: String, val directory: String?, val paste: Boolean)
     private val oauth = ConcurrentHashMap<String, OAuthAttempt>()
     private val backgroundWork = OpenCodeV2BackgroundWork()
@@ -330,6 +331,11 @@ internal class OpenCodeV2Adapter(
                 options.checkCancelled()
                 return result(usage)
             }
+            if (method == "GET" && action in setOf("context-usage", "context-raw")) {
+                val target = "/api/experimental/session/${encode(id)}/context"
+                return result(data("GET", if (action == "context-usage") "$target/usage?topItems=8&includeText=false"
+                    else "$target/raw?includePrompt=${query["includePrompt"] == "true"}"))
+            }
             if (action == "goal" && method == "GET") {
                 val response = raw("POST", scoped("/api/rpc/opencode.goal/get"), Json.obj("input" to Json.obj("sessionID" to id))).asObjectOrNull()
                 options.checkCancelled()
@@ -461,7 +467,29 @@ internal class OpenCodeV2Adapter(
                 }
                 "fork" -> return result(session(data("POST", "$endpoint/fork", Json.obj("before" to input.get("messageID"))).asJsonObject, options))
                 "revert" -> { raw("POST", "$endpoint/revert/stage", Json.obj("messageID" to input.get("messageID"), "files" to true)); return result(session(data("GET", endpoint).asJsonObject, options)) }
-                "unrevert" -> { raw("DELETE", "$endpoint/revert"); return result(session(data("GET", endpoint).asJsonObject, options)) }
+                "unrevert" -> return synchronized(submissionLock(id)) {
+                    val inbox = data("GET", "$endpoint/inbox").asArrayOrNull() ?: error("Invalid OpenCode v2 session inbox")
+                    val notice = inbox.singleOrNull().asObjectOrNull()
+                    if (notice?.str("type") == "synthetic" && notice.str("id") == "msg_fork_notice_$id") {
+                        // Clearing a revert wakes V2. Keep a lone parked fork notice out of that wake,
+                        // then restore it even if the originating view has closed.
+                        val payload = notice.obj("payload")?.deepCopy() ?: error("Invalid OpenCode fork notice")
+                        require(payload.str("text") != null) { "Invalid OpenCode fork notice" }
+                        payload.add("id", notice.get("id"))
+                        if (notice.has("delivery")) payload.add("delivery", notice.get("delivery"))
+                        payload.addProperty("resume", false)
+                        options.checkCancelled()
+                        val redo = options.copy(unscoped = true, captureNextCursor = false, isCancelled = { false }, deadlineNanos = null)
+                        wire("DELETE", "$endpoint/inbox/${encode(notice.str("id")!!)}", null, redo)
+                        try {
+                            wire("DELETE", "$endpoint/revert", null, redo)
+                            wire("POST", "/api/experimental/session/${encode(id)}/wait", Json.obj(), redo)
+                        } finally {
+                            wire("POST", "$endpoint/synthetic", payload, redo)
+                        }
+                    } else raw("DELETE", "$endpoint/revert")
+                    result(session(data("GET", endpoint).asJsonObject, options))
+                }
                 "revert-commit" -> { raw("POST", "$endpoint/revert/commit", Json.obj()); return result(session(data("GET", endpoint).asJsonObject, options)) }
                 "diff" -> {
                     // V2 anchors a turn diff on one of its user messages, while callers usually
@@ -510,7 +538,7 @@ internal class OpenCodeV2Adapter(
                     return result(true)
                 }
             }
-            if (action in setOf("prompt_async", "prompt", "message", "command") && method == "POST") return synchronized(submissions[(id.hashCode() and Int.MAX_VALUE) % submissions.size]) {
+            if (action in setOf("prompt_async", "prompt", "message", "command") && method == "POST") return synchronized(submissionLock(id)) {
                 val model = OpenCodeV2Projection.modelRef(input.get("model"))?.apply { if (input.has("variant")) add("variant", input.get("variant")) }
                 val parts = input.arr("parts").orEmpty().mapNotNull { it.asObjectOrNull() }
                 if (NativePdfInput.validate(parts, action, input)) {

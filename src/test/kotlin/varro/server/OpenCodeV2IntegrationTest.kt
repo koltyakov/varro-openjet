@@ -482,6 +482,20 @@ class OpenCodeV2IntegrationTest {
                 .single { it.asObjectOrNull().str("filename") == "annotation-1234abcd.txt" }.asJsonObject
             assertEquals("Fixture annotation text", varro.host.TextAttachments.decode(restoredAttachment.str("url")!!))
             val callsBeforeUsage = providerRequests.get()
+            if (OpenCodeCli.compareVersions(version, "2.5.1") >= 0) {
+                val snapshot = varro.host.ContextInspection.snapshot(
+                    transport.request("GET", "/session/$id/context-usage").data!!.asJsonObject, id)
+                assertTrue(snapshot.estimatedTotal > 0)
+                val index = varro.host.ContextInspection.index(
+                    transport.request("GET", "/session/$id/context-raw").data!!.asJsonObject, id, snapshot.throughSeq)
+                assertTrue(index.parts.isNotEmpty())
+                assertNull(index.preview)
+                val part = index.parts.first { it.identity != null }
+                val preview = varro.host.ContextInspection.index(
+                    transport.request("GET", "/session/$id/context-raw?includePrompt=true").data!!.asJsonObject,
+                    id, index.throughSeq, part)
+                assertFalse(preview.preview.isNullOrBlank())
+            }
             val usage = transport.request("GET", "/session/$id/followup-usage").data.asObjectOrNull()!!
             assertEquals(true, usage.bool("complete"))
             val interval = usage.arr("intervals")!!.single().asJsonObject
@@ -612,6 +626,22 @@ class OpenCodeV2IntegrationTest {
             transport.request("POST", "/question/${form.str("id")}/reply", Json.obj("kind" to "native-form", "sessionID" to id, "answer" to Json.obj("choice" to "accepted")))
             assertEquals(0, transport.request("GET", "/question").data!!.asJsonArray.size())
             val fork = transport.request("POST", "/session/$id/fork", Json.obj()).data.asObjectOrNull().str("id")!!
+            if (OpenCodeCli.compareVersions(version, "2.4.1") >= 0) {
+                fun inbox() = transport.request("GET", "/api/session/$fork/inbox").data.asObjectOrNull().arr("data")!!
+                val notice = inbox().single().asJsonObject
+                assertEquals("msg_fork_notice_$fork", notice.str("id"))
+                val history = transport.request("GET", "/session/$fork/message").data!!.asJsonArray
+                val user = history.first { it.asJsonObject.obj("info").str("role") == "user" }.asJsonObject.obj("info")
+                val beforeRedo = providerRequests.get()
+                transport.request("POST", "/session/$fork/revert", Json.obj("messageID" to user.str("id")))
+                val restored = transport.request("POST", "/session/$fork/unrevert", Json.obj()).data.asObjectOrNull()
+                assertFalse(restored.hasNonNull("revert"))
+                transport.request("POST", "/api/experimental/session/$fork/wait", Json.obj())
+                assertEquals(beforeRedo, providerRequests.get())
+                assertEquals(notice.str("id"), inbox().single().asJsonObject.str("id"))
+                assertEquals(history.map { it.asJsonObject.obj("info").str("id") },
+                    transport.request("GET", "/session/$fork/message").data!!.asJsonArray.map { it.asJsonObject.obj("info").str("id") })
+            }
             val tail = transport.request("GET", "/session/$fork/message").data!!.asJsonArray.last().asJsonObject.obj("info").str("id")!!
             transport.request("DELETE", "/session/$fork/message/$tail")
             transport.request("DELETE", "/session/$fork")
