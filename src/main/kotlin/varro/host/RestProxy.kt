@@ -628,16 +628,20 @@ class RestProxy internal constructor(
      * the user cannot see, and look empty.
      */
     private fun sessionPage(path: String, request: ApiRoutes.Request, isCancelled: () -> Boolean): JsonElement {
-        val limit = request.query["limit"]?.firstOrNull()?.toIntOrNull()?.coerceIn(1, 1_000) ?: 100
+        val archivedOnly = request.query["archivedOnly"]?.singleOrNull() == "true"
+        val limit = request.query["limit"]?.firstOrNull()?.toIntOrNull()?.coerceIn(1, if (archivedOnly) ApiRoutes.MAX_SESSION_PAGE_LIMIT else 1_000) ?: 100
         val recycled = store.recycleBin.flatMap {
             it.asObjectOrNull()?.getAsJsonArray("sessions")?.mapNotNull { session -> session.asObjectOrNull().str("id") }.orEmpty()
         }.toSet()
         val hidden = store.hiddenSessionIds
         fun isVisible(entry: JsonElement): Boolean {
-            val id = entry.asObjectOrNull().str("id") ?: return false
+            val session = entry.asObjectOrNull()
+            val id = session.str("id") ?: return false
+            if (archivedOnly && !isArchivedRoot(session)) return false
             return id !in recycled && id !in hidden
         }
-        val scoped = scopedCatalogRows(request, limit, ::isVisible, isCancelled)
+        val scoped = if (archivedOnly && backend.apiVersion != 2) legacyArchiveRows(request, limit, ::isVisible, isCancelled)
+            else scopedCatalogRows(request, limit, archivedOnly, ::isVisible, isCancelled)
         val (listed, more) = scoped?.let { it.rows to it.more } ?: run {
             val response = backend.request("GET", path, options = RequestOptions(captureNextCursor = true, isCancelled = isCancelled))
             (response.data.asArrayOrNull() ?: JsonArray()) to (response.nextCursor != null)
@@ -662,6 +666,26 @@ class RestProxy internal constructor(
     /** A scoped catalog read: admitted rows, whether more exist, and whether the read stopped at its bound. */
     private class ScopedRows(val rows: JsonArray, val more: Boolean, val incomplete: Boolean)
 
+    private fun isArchivedRoot(session: JsonObject?) =
+        session.text("parentID") == null && session.obj("time").num("archived") != null
+
+    /** V1 has no archive-only filter or session cursor. Grow the prefix until it fills a visible page. */
+    private fun legacyArchiveRows(request: ApiRoutes.Request, limit: Int, isVisible: (JsonElement) -> Boolean,
+        isCancelled: () -> Boolean): ScopedRows {
+        val directory = request.query["directory"]?.singleOrNull()
+        var size = minOf(limit + 1, ApiRoutes.MAX_SESSION_PAGE_LIMIT)
+        while (true) {
+            val options = RequestOptions(directory = directory, isCancelled = isCancelled)
+            options.checkCancelled()
+            val rows = backend.request("GET", "/session?limit=$size&roots=true", options = options)
+                .data.asArrayOrNull() ?: error("Malformed session list")
+            val archived = Json.array(rows.filter(isVisible))
+            if (rows.size() < size || archived.size() > limit) return ScopedRows(archived, archived.size() > limit, false)
+            if (size == ApiRoutes.MAX_SESSION_PAGE_LIMIT) return ScopedRows(archived, more = true, incomplete = true)
+            size = minOf(size * 2, ApiRoutes.MAX_SESSION_PAGE_LIMIT)
+        }
+    }
+
     /**
      * The `descendants` or `project` catalog on V2. OpenCode filters `/api/session` by exact
      * directory, so the scoped catalog pages through the server-wide list, newest-updated first as
@@ -671,16 +695,20 @@ class RestProxy internal constructor(
      * longer than [SCOPED_CATALOG_PAGES] pages reports `incomplete` rather than reading on.
      * OpenCode's `project` filter is not used: both scopes also admit nested folders by
      * containment, including independent nested repositories with their own project.
-     * `null` keeps the exact-directory listing.
+     * Exact-directory archives also use cursors to find sparse local annotations on older V2 servers.
      */
-    private fun scopedCatalogRows(request: ApiRoutes.Request, limit: Int, isVisible: (JsonElement) -> Boolean,
+    private fun scopedCatalogRows(request: ApiRoutes.Request, limit: Int, archivedOnly: Boolean, isVisible: (JsonElement) -> Boolean,
         isCancelled: () -> Boolean): ScopedRows? {
-        val catalog = catalog?.takeIf { backend.apiVersion == 2 && it.isScoped() && !request.query.containsKey("directory") } ?: return null
-        catalog.loadProjects()
+        val directory = request.query["directory"]?.singleOrNull()
+        val catalog = catalog?.takeIf { backend.apiVersion == 2 && it.isScoped() && directory == null }
+        if (catalog == null && !archivedOnly) return null
+        catalog?.loadProjects()
+        val endpoint = if (catalog == null) "/session" else "/experimental/session"
         val first = listOfNotNull(
-            "limit=$scopedCatalogPage",
+            "limit=${if (archivedOnly) minOf(limit + 1, scopedCatalogPage) else scopedCatalogPage}",
             request.query["search"]?.firstOrNull()?.let { "search=${encode(it)}" },
             request.query["roots"]?.firstOrNull()?.takeIf { it == "true" }?.let { "roots=true" },
+            if (archivedOnly) "archivedOnly=true" else null,
         ).joinToString("&")
         val roots = workspaceRoots()
         val admitted = JsonArray()
@@ -689,22 +717,24 @@ class RestProxy internal constructor(
         var query = first
         for (page in 1..SCOPED_CATALOG_PAGES) {
             if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
-            val response = backend.request("GET", "/experimental/session?$query", options = RequestOptions(unscoped = true,
+            val response = backend.request("GET", "$endpoint?$query", options = RequestOptions(unscoped = catalog != null, directory = directory,
                 captureNextCursor = true, isCancelled = isCancelled))
             val rows = response.data.asArrayOrNull() ?: error("Malformed session list")
             rows.forEach { value ->
                 val session = value.asObjectOrNull() ?: return@forEach
+                if (archivedOnly && !isArchivedRoot(session)) return@forEach
                 val id = session.str("id") ?: return@forEach
                 // A session updated while paging can appear on two pages.
                 if (!seen.add(id)) return@forEach
-                catalog.observe(session)
-                grants?.observe(session)
-                val directory = session.text("directory") ?: return@forEach
-                if (roots.any { WorkspacePaths.isSame(it, directory) } || catalog.admitsListed(session)) {
-                    admitted.add(session)
+                if (catalog != null) {
+                    catalog.observe(session)
+                    grants?.observe(session)
+                    val folder = session.text("directory") ?: return@forEach
+                    if (roots.none { WorkspacePaths.isSame(it, folder) } && !catalog.admitsListed(session)) return@forEach
                     setupGuides.observe(backend.url(), session)
-                    if (isVisible(session)) visible++
                 }
+                admitted.add(session)
+                if (isVisible(session)) visible++
             }
             if (visible > limit) return ScopedRows(admitted, more = true, incomplete = false)
             // The cursor carries the first page's filters; an empty page or no cursor ends the list.

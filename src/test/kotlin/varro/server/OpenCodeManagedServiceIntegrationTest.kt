@@ -113,6 +113,14 @@ class OpenCodeManagedServiceIntegrationTest {
             assertTrue(Files.isRegularFile(runtime))
             assertEquals(owner, Files.readString(runtime.parent.resolve("owner.json")))
             assertTrue(server.transport.request("GET", "/agent").data.asArrayOrNull()!!.any { it.asObjectOrNull().str("name") == "ask" })
+            for (enabled in listOf(false, true)) {
+                settings.chatEnableAskAgent = enabled
+                val updated = java.util.concurrent.CompletableFuture<Unit>()
+                server.updateAskAgentEnabled({ updated.complete(Unit) }, { updated.completeExceptionally(IllegalStateException(it)) })
+                updated.get(15, TimeUnit.SECONDS)
+                val agents = server.transport.request("GET", "/agent").data.asArrayOrNull()!!
+                assertEquals(enabled, agents.any { it.asObjectOrNull().str("name") == "ask" })
+            }
             assertEquals(original.pid(), listener().pid())
             val preference = workspace.resolve("opencode.json")
             Files.writeString(preference, "{\"websearch\":false}")

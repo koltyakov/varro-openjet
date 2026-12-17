@@ -299,7 +299,7 @@ class OpenCodeProcess(
      * Stops a server whose shared lease this host currently owns. Graceful first so OpenCode can flush
      * session state, then forced once the grace window elapses.
      */
-    fun stop(gracePeriodMs: Long = GRACEFUL_SHUTDOWN_MS) {
+    fun stop(gracePeriodMs: Long = if (v2Launch || services.privateSelected) SERVICE_SHUTDOWN_MS else GRACEFUL_SHUTDOWN_MS) {
         check(!isCredentialOnly) { "This OpenCode connection has verified credentials but no process ownership" }
         if (handler.get() == null && !managed.get()) return
         if (ownershipRegistered || handler.get() == null) {
@@ -403,6 +403,8 @@ class OpenCodeProcess(
     companion object {
         private const val MAX_PORT_RETRIES = 10
         private const val GRACEFUL_SHUTDOWN_MS = 5_000L
+        // Match the V2 client's ten-second service deadline plus the final log flush.
+        private const val SERVICE_SHUTDOWN_MS = 11_500L
         private const val UPGRADE_TIMEOUT_MS = 180_000L
         private const val MAX_CAPTURED_OUTPUT = 64 * 1024
 

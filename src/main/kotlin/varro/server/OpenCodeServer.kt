@@ -224,8 +224,8 @@ class OpenCodeServer(
         scheduler.execute {
             if (phase.get() == Phase.DISPOSING) return@execute
             try {
-                check(!isAttachOnly()) { "The Ask agent cannot be injected in attach-only mode. Configure it on the OpenCode server host or inside the container." }
-                if (status.get() is ServerStatus.Running && process.updateAskAgent()) {
+                // Every settings broadcast reaches this listener. Attached servers own their agents.
+                if (status.get() is ServerStatus.Running && !isAttachOnly() && process.updateAskAgent()) {
                     transport.request("POST", "/global/dispose", options = RequestOptions(unscoped = true))
                 }
                 onUpdated()

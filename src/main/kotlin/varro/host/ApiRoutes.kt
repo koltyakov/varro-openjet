@@ -62,7 +62,7 @@ object ApiRoutes {
     private const val MAX_PATH_LENGTH = 4096
     private const val MAX_QUERY_LENGTH = 2048
     private const val MAX_SEGMENT_LENGTH = 512
-    private const val MAX_SESSION_PAGE_LIMIT = 1_000_000
+    internal const val MAX_SESSION_PAGE_LIMIT = 1_000_000
 
     /** Session sub-resources that accept a POST action. */
     private val SESSION_ACTIONS = setOf(
@@ -196,12 +196,10 @@ object ApiRoutes {
             (directories.isEmpty() || required("directory"))
     }
 
-    private fun Request.sessionSearchQuery(): Boolean =
-        withOptionalDirectory("limit", "search", "roots") &&
-            positiveInteger("limit") &&
-            singleRequired("search") &&
-            query["roots"]?.size == 1 &&
-            query["roots"]?.firstOrNull() == "true"
+    private fun Request.filteredSessionQuery(): Boolean =
+        positiveInteger("limit") && query["roots"]?.singleOrNull() == "true" &&
+            ((withOptionalDirectory("limit", "search", "roots") && singleRequired("search")) ||
+                (withOptionalDirectory("limit", "archivedOnly", "roots") && query["archivedOnly"]?.singleOrNull() == "true"))
 
     private fun methodsNoQuery(vararg methods: String): (Request, Map<String, String>) -> Boolean =
         { request, _ -> request.method in methods && !request.hasQuery }
@@ -239,7 +237,7 @@ object ApiRoutes {
                 request.method == "GET" && (
                     !request.hasQuery ||
                         (request.withOptionalDirectory("limit") && request.positiveInteger("limit")) ||
-                        request.sessionSearchQuery()
+                        request.filteredSessionQuery()
                     )
                 ) || (request.method == "POST" && request.optionalDirectory())
         },

@@ -56,6 +56,8 @@ Varro connects to a healthy OpenCode server already listening at the configured 
 
 If chat cannot authenticate with a provider, run `opencode auth login` or use `/connect` in chat. Provider authentication is separate from starting the local server.
 
+**Settings > Tools > Varro > Agents** can add a read-only Ask agent to a server started by Varro. If the connection is attach-only, configure Ask on the server instead. Varro preserves existing Ask definitions.
+
 ## Embedded browser is unavailable
 
 The message **Varro needs the embedded browser** means JCEF is missing, disabled, or unsupported by the current runtime.

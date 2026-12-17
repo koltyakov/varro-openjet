@@ -684,6 +684,8 @@ internal open class ProcessIdentity {
     private val os = System.getProperty("os.name").lowercase()
     private val windows = os.contains("windows")
     private val mac = os.contains("mac")
+    // GUI launches can omit /usr/sbin from PATH even when the system tool is available.
+    private val macLsof = "/usr/sbin/lsof"
     open fun alive(pid: Long): Boolean = ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
     open fun launchToken(pid: Long): String? = runCatching {
         when {
@@ -745,7 +747,7 @@ internal open class ProcessIdentity {
         }
         val result = if (windows) command("powershell.exe", "-NoProfile", "-Command",
             "Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess")
-        else command("lsof", "-nP", "-iTCP:$port", "-sTCP:LISTEN", "-t")
+        else command(macLsof, "-nP", "-iTCP:$port", "-sTCP:LISTEN", "-t")
         return result.lines().mapNotNull { it.trim().toLongOrNull() }.toSet()
     }
     open fun executable(pid: Long): String {
@@ -753,7 +755,7 @@ internal open class ProcessIdentity {
             windows -> command("powershell.exe", "-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter \"ProcessId = $pid\").ExecutablePath")
             !mac -> Files.readSymbolicLink(Path.of("/proc/$pid/exe")).toString()
             else -> {
-                val executable = command("lsof", "-nP", "-a", "-p", "$pid", "-d", "txt", "-Fn")
+                val executable = command(macLsof, "-nP", "-a", "-p", "$pid", "-d", "txt", "-Fn")
                     .lines().firstOrNull { it.startsWith("n") }?.drop(1)
                 if (executable != null && Files.exists(Path.of(executable))) executable else {
                     val launch = command("ps", "-p", "$pid", "-o", "comm=")

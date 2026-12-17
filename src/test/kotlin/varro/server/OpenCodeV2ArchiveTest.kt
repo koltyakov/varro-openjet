@@ -144,6 +144,23 @@ class OpenCodeV2ArchiveTest {
         }
     }
 
+    @Test fun `only native servers receive the archive filter and older servers retain local archive times`() {
+        for (native in listOf(true, false)) {
+            val state = OpenCodeV2SessionState(temporary.newFolder().toPath())
+            state.update("ses_fixture", Json.obj("time" to Json.obj("archived" to 10)))
+            val adapter = OpenCodeV2Adapter({ _, path, _, _ ->
+                if (path == "/openapi.json") OpenCodeResponse(spec(native)) else {
+                    val filter = if (native) "&archived=true" else ""
+                    assertEquals("/api/session?limit=2$filter&directory=%2Frepo&parentID=null", path)
+                    val time = Json.obj("created" to 1, "updated" to 2).apply { if (native) addProperty("archived", 50) }
+                    OpenCodeResponse(Json.obj("data" to listOf(Json.obj("id" to "ses_fixture", "time" to time))))
+                }
+            }, state)
+            val result = adapter.request("GET", "/session?limit=2&roots=true&archivedOnly=true", null, RequestOptions(directory = "/repo"))
+            assertEquals(if (native) 50L else 10L, result.data!!.asJsonArray.single().asObjectOrNull().obj("time").long("archived"))
+        }
+    }
+
     @Test fun `include archived legacy lists do not become native archived only filters`() {
         val adapter = OpenCodeV2Adapter({ _, path, _, _ ->
             assertFalse(path.contains("archived"))

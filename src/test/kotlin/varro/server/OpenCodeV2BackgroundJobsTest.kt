@@ -177,6 +177,41 @@ class OpenCodeV2BackgroundJobsTest {
         assertEquals(Json.obj(), fixture.status())
     }
 
+    @Test fun `persistent shells are services on creation and reload unless explicitly awaited`() {
+        val f = Fixture(listOf(job().apply { addProperty("persistent", true) }))
+        f.selectedShell.obj("metadata")!!.addProperty("persistent", true)
+        f.shells = listOf(f.selectedShell)
+        f.event("shell.created", Json.obj("info" to f.selectedShell))
+        f.event("session.execution.succeeded", Json.obj("sessionID" to "ses_root"))
+        assertFalse(f.backgroundPending())
+        assertEquals(1, f.adapter.backgroundServiceCount("ses_root"))
+        val path = "/session/ses_root/background-process"
+        fun service() = f.adapter.request("GET", path, null, RequestOptions()).data!!.asJsonArray.single().asObjectOrNull().bool("service")
+        assertEquals(Json.obj("type" to "idle", "backgroundServices" to 1), f.status().obj("ses_root"))
+        assertEquals(true, service())
+        f.adapter.request("PATCH", "$path/sh_one", Json.obj("service" to false), RequestOptions(directory = "/repo"))
+        f.adapter.reset()
+        f.adapter.setServerVersion("2.6.1")
+        assertEquals(true, f.status().obj("ses_root").bool("background"))
+        assertNull(service())
+        assertEquals(listOf(list, cancel("job_shell"), interrupt), f.stop())
+    }
+
+    @Test fun `a persistent child job without a local shell does not keep ancestors busy`() {
+        val f = Fixture(listOf(job(owner = "ses_nested").apply { addProperty("persistent", true) }))
+        f.shells = emptyList()
+        assertEquals(Json.obj(), f.status())
+    }
+
+    @Test fun `Stop protects a shell first reported persistent during cancellation but process stop cancels it`() {
+        val f = Fixture(listOf(job(), job("video")))
+        f.adapter.setServerVersion("2.6.1")
+        assertTrue(f.status().obj("ses_root").bool("background") == true)
+        f.jobs = Json.array(listOf(job().apply { addProperty("persistent", true) }, job("video")))
+        assertEquals(listOf(list, cancel("job_video"), interrupt), f.stop())
+        assertEquals(listOf(readShell, shellJobs, cancel("job_shell")), f.stopProcess())
+    }
+
     @Test fun `older unidentified and prerelease servers do not probe native jobs`() {
         for (version in listOf(null, "2.0.5", "2.2.5", "2.2.6-beta.1")) {
             val fixture = Fixture()
@@ -201,13 +236,14 @@ class OpenCodeV2BackgroundJobsTest {
     }
 
     @Test fun `authentication transport malformed and ancestry errors preserve pending work`() {
-        for (failure in listOf("401 Unauthorized", "500 unavailable", "network failed", "ancestry", "malformed", "malformed-video", "malformed-session")) {
+        for (failure in listOf("401 Unauthorized", "500 unavailable", "network failed", "ancestry", "malformed", "malformed-video", "malformed-shell", "malformed-session")) {
             val fixture = Fixture(listOf(job("image")))
             fixture.status()
             when (failure) {
                 "ancestry" -> fixture.ancestryFailure = "503 ancestry unavailable"
                 "malformed" -> fixture.jobs = Json.array(listOf(Json.obj("kind" to "image")))
                 "malformed-video" -> fixture.jobs = Json.array(listOf(job("video").apply { remove("path") }))
+                "malformed-shell" -> fixture.jobs = Json.array(listOf(job().apply { addProperty("persistent", "false") }))
                 "malformed-session" -> fixture.sessions["ses_root"]!!.remove("location")
                 else -> fixture.jobFailure = failure
             }

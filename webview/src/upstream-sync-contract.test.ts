@@ -41,7 +41,7 @@ it('preserves busy send preferences and opt-in Auto approve dots in host config 
   const message = { type: 'config/update', payload: {
     desktopSessionPaneSide: 'right', defaultPermissionMode: 'auto',
     chatFontSize: 13, chatEditorFontSize: 12, chatFontFamily: 'default', showAutoApproveDots: true,
-    groupActiveEdits: true,
+    groupActiveEdits: true, answerScrollGestures: false,
   } };
   for (const busySendMode of ['queue', 'steer', 'interrupt']) {
     const update = { ...message, payload: { ...message.payload, busySendMode } };

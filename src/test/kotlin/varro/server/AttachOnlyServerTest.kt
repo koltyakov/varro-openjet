@@ -40,6 +40,18 @@ class AttachOnlyServerTest {
     }
 
     @Test
+    fun `settings broadcasts refresh attached views without attempting to inject Ask or reload the server`() {
+        val requests = CopyOnWriteArrayList<String>()
+        withServer("2.6.1", onRequest = requests::add) { server ->
+            requests.clear()
+            val result = CompletableFuture<String>()
+            server.updateAskAgentEnabled({ result.complete("refreshed") }, { result.complete(it) })
+            assertEquals("refreshed", result.get(5, TimeUnit.SECONDS))
+            assertTrue(requests.toString(), requests.all { it == "/api/event" })
+        }
+    }
+
+    @Test
     fun `status and ownership reads never initialize historical session directories`() {
         for (version in listOf("1.19.5", "2.2.5")) {
             val requests = CopyOnWriteArrayList<String>()

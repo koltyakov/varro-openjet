@@ -1034,9 +1034,14 @@ class OpenCodeV2IntegrationTest {
             assertTrue(archived.obj("time").num("archived")!! > 100)
             waitFor { events.any { it.asObjectOrNull().str("type") == "session.archived" && it.asObjectOrNull().obj("properties").str("sessionID") == id } }
             assertTrue(transport.request("GET", "/session?archived=true").data!!.asJsonArray.any { it.asObjectOrNull().str("id") == id })
+            val archivePath = "/session?limit=100&roots=true&archivedOnly=true"
+            val roots = transport.request("GET", archivePath).data!!.asJsonArray
+            assertTrue(roots.any { it.asObjectOrNull().str("id") == id })
+            assertTrue(roots.all { it.asObjectOrNull().obj("time").num("archived") != null && it.asObjectOrNull().str("parentID") == null })
             // Another client restores native state. Old annotations must not hide it.
             transport.request("PATCH", "/api/session/$id", Json.obj("archived" to false))
             assertNull(transport.request("GET", "/session/$id").data.asObjectOrNull().obj("time").num("archived"))
+            assertFalse(transport.request("GET", archivePath).data!!.asJsonArray.any { it.asObjectOrNull().str("id") == id })
             assertEquals(10.0, state.read(id).obj("time").num("archived"))
         }
         transport.request("PATCH", "/session/$id", Json.obj("time" to Json.obj("archived" to null)))

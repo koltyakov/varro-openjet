@@ -53,6 +53,8 @@ Chat in the tool window, an editor tab or a detached window. **Open in Window** 
 
 Open **Settings > Tools > Varro** for server startup, models, fonts and chat options.
 
+- Hold Ctrl, or Cmd on macOS, and scroll over an answer to jump to its start or end. Turn this gesture off under **Chat** if you use it for zoom.
+- Expand **Archive** in the session list to browse archived chats. The section appears only when there are archived chats in the selected scope.
 - The active file or selection is attached automatically. IDE problems are off by default. Both have separate toggles under **Chat**.
 - Enable **Permissions > Show review dots next to Auto approve** to see which requests were reviewed this turn. Hover over a dot for details.
 - To fold finished file edits into **Explored** while a turn is running, enable **Chat > Group finished edits in Explored during the running turn**.
@@ -60,7 +62,7 @@ Open **Settings > Tools > Varro** for server startup, models, fonts and chat opt
 - Permission mode starts at `auto`. `default` follows OpenCode's rules; `full` allows actions without confirmation. Use **Permissions > Rejected-permission guidance** to keep the built-in instructions, write your own, or omit them.
 - **Permissions > Decision model** selects one reviewer for Auto mode: a direct TypeSafe Jev route such as `typesafe/jev-latest`, or an OpenCode-hosted decision model. Reviewer failures fall back to the chat model judge. Permission details and prior rejection feedback go to the selected reviewer.
 - Notifications are off by default. Under **Notifications**, you can enable desktop alerts or a sound when a background process the chat is waiting for may be stuck. The warning leaves the process running.
-- **Stop process** targets only the selected background process, even if you marked it as a service. On OpenCode V2 2.4.0 and later, OpenJet cancels its running job so the agent can distinguish a manual stop from a shell failure.
+- Chat **Stop** leaves persistent shells running. Choose **Wait for completion** to make the chat wait for one, even after a reload. **Stop process** targets only the selected process, including services. On OpenCode V2 2.4.0 and later, OpenJet cancels its running job so the agent can distinguish a manual stop from a shell failure.
 - To share model preferences across JetBrains IDEs, open **Shared OpenJet settings** and choose **Use this IDE's settings to initialize sharing**. Appearance and session selections stay local.
 
 ### Database context

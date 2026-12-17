@@ -47,6 +47,7 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
     var chatShowFileDiffs: Boolean = false
     var chatExpandThinking: Boolean = false
     var chatGroupActiveEdits: Boolean = false
+    var chatAnswerScrollGestures: Boolean = true
     var chatShowChangedFiles: Boolean = false
     var permissionsShowAutoApproveDots: Boolean = false
     var chatBusySendMode: String = "queue"

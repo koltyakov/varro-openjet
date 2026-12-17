@@ -8,6 +8,10 @@ import java.util.concurrent.ScheduledFuture
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 
+/** Persistent shells outlive the turn unless the user explicitly chose to wait. */
+internal fun JsonObject?.isShellService(id: String, persistent: Boolean): Boolean =
+    bool(id) == true || (persistent && bool("manual:$id") != true)
+
 /** Saved choices and cancellable reviews. Classification never delays status reads. */
 internal class OpenCodeV2BackgroundServices(
     annotations: OpenCodeV2SessionState,
@@ -32,15 +36,15 @@ internal class OpenCodeV2BackgroundServices(
 
     @Synchronized fun stuckReason(sessionID: String) = work.shellIDs(sessionID).firstNotNullOfOrNull(reasons::get)
 
-    @Synchronized fun review(shell: JsonObject, directory: String?, saved: JsonObject) {
+    @Synchronized fun review(shell: JsonObject, directory: String?, saved: JsonObject, persistent: Boolean) {
         val id = shell.str("id") ?: return
         val sessionID = shell.obj("metadata").str("sessionID") ?: return
         if (shell.str("status") != "running") return
         val manual = saved.bool("manual:$id") == true
-        val service = saved.bool(id) == true
+        val service = saved.isShellService(id, persistent)
         val reason = saved.obj("stuck:$id").text("reason")
         if (service || reason == null) reasons.remove(id) else reasons[id] = reason
-        if (manual && service || !manual && saved.bool(id) != null && saved.obj("review:$id") == null) {
+        if (service && (persistent || manual) || !manual && saved.bool(id) != null && saved.obj("review:$id") == null) {
             cancel(id)
             return
         }

@@ -25,11 +25,11 @@
     "jsonc-parser": "3.3.1",
     "katex": "0.19.1",
     "marked": "18.4.2",
-    "mermaid": "^12.4.1",
+    "mermaid": "^13.0.0",
     "solid-js": "2.0.5"
   },
   "devDependencies": {
-    "@opencode/client": "^2.5.1",
+    "@opencode/client": "^2.6.1",
     "@solidjs/vite-plugin": "3.0.1",
     "@types/node": "26.6.12",
     "@tailwindcss/vite": "4.3.5",
@@ -39,11 +39,6 @@
     "typescript": "7.0.2",
     "vite": "8.4.4",
     "vitest": "5.1.2"
-  },
-  "overrides": {
-    "mermaid": {
-      "katex": "0.19.1"
-    }
   },
   "volta": {
     "node": "24.24.0",

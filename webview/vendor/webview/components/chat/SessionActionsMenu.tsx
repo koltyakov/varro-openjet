@@ -7,7 +7,7 @@ import { normalizeSessionTitle } from '../../../shared/session-title';
 import { isSameWorkspacePath } from '../../../shared/workspace-path';
 import { renameSession } from '../../hooks/useOpenCode';
 import { postMessage } from '../../lib/bridge';
-import { clampPopupToViewport } from '../../lib/popup-position';
+import { observePopupViewport } from '../../lib/popup-position';
 import { unshareSession } from '../../lib/session-sharing';
 import { client } from '../../lib/client';
 import { getSelectedModelForSession, setError, setState, state } from '../../lib/state';
@@ -93,6 +93,7 @@ export function SessionActionsMenu(props: {
   onEscape: () => void;
   onOpenAsEditor?: (sessionId: string) => void;
   onTogglePinned: (sessionId: string) => void | Promise<void>;
+  onToggleArchive?: () => void;
   onDelete: (sessionId: string) => void | Promise<void>;
   onHide?: (sessionId: string) => void | Promise<void>;
 }) {
@@ -190,8 +191,19 @@ export function SessionActionsMenu(props: {
   createEffect(
     () => [props.state.position(), props.state.renaming()],
     () => {
-      queueMicrotask(() => {
-        if (menuRef) clampPopupToViewport(menuRef);
+      const menu = menuRef;
+      if (!menu) return;
+      const margin = 8;
+      menu.style.maxHeight = `calc(100vh - ${2 * margin}px)`;
+      return observePopupViewport(menu, () => {
+        const { x, y } = props.state.position();
+        const { width, height } = menu.getBoundingClientRect();
+        const maxLeft = window.innerWidth - margin - width;
+        const maxTop = window.innerHeight - margin - height;
+        // Flip above the click if possible, otherwise slide up just enough to fit.
+        const top = y > maxTop && y - height >= margin ? y - height : y;
+        menu.style.left = `${Math.max(margin, Math.min(x, maxLeft))}px`;
+        menu.style.top = `${Math.max(margin, Math.min(top, maxTop))}px`;
       });
     }
   );
@@ -254,6 +266,21 @@ export function SessionActionsMenu(props: {
                 directory={props.session.directory}
                 onComplete={() => props.state.close()}
               />
+              <button
+                type="button"
+                role="menuitem"
+                onClick={() => {
+                  const sessionId = props.session.id;
+                  const directory = props.session.directory;
+                  props.state.close();
+                  postMessage({
+                    type: 'session/open-in-opencode',
+                    payload: { sessionId, directory },
+                  });
+                }}
+              >
+                Open in Terminal
+              </button>
               <Show
                 when={
                   props.session.id === state.activeSessionId &&
@@ -261,6 +288,7 @@ export function SessionActionsMenu(props: {
                   state.serverStatus.apiVersion === 2
                 }
               >
+                <div class="session-item-actions-separator" role="separator" />
                 <button
                   type="button"
                   role="menuitem"
@@ -277,21 +305,6 @@ export function SessionActionsMenu(props: {
                   Ask side-question
                 </button>
               </Show>
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  const sessionId = props.session.id;
-                  const directory = props.session.directory;
-                  props.state.close();
-                  postMessage({
-                    type: 'session/open-in-opencode',
-                    payload: { sessionId, directory },
-                  });
-                }}
-              >
-                Open in Terminal
-              </button>
               <Show when={!props.session.parentID}>
                 <div class="session-item-actions-separator" role="separator" />
                 <button
@@ -406,6 +419,19 @@ export function SessionActionsMenu(props: {
               </Show>
               <Show when={!props.session.parentID}>
                 <div class="session-item-actions-separator" role="separator" />
+                <Show when={props.onToggleArchive}>
+                  <button
+                    type="button"
+                    role="menuitem"
+                    onClick={() => {
+                      const toggle = props.onToggleArchive;
+                      props.state.close();
+                      toggle?.();
+                    }}
+                  >
+                    {props.session.time.archived != null ? 'Unarchive' : 'Archive'}
+                  </button>
+                </Show>
                 <Show when={props.onHide}>
                   <button
                     type="button"

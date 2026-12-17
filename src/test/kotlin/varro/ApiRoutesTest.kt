@@ -228,6 +228,18 @@ class ApiRoutesTest {
     }
 
     @Test
+    fun `archive pages require an unambiguous roots filter and cannot include search`() {
+        val path = "/session?limit=20&roots=true&archivedOnly=true"
+        assertTrue(ApiRoutes.isAllowed("GET", path))
+        assertTrue(ApiRoutes.isAllowed("GET", "$path&directory=%2Frepo"))
+        for (invalid in listOf("$path&search=a", "$path&archivedOnly=true", "$path&roots=true",
+            "/session?limit=20&archivedOnly=true", "/session?limit=20&roots=true&archivedOnly=false",
+            "/session?roots=true&archivedOnly=true", "$path&directory=")) {
+            assertFalse(invalid, ApiRoutes.isAllowed("GET", invalid))
+        }
+    }
+
+    @Test
     fun `message paging requires a limit alongside a cursor`() {
         assertTrue(ApiRoutes.isAllowed("GET", "/session/ses_1/message"))
         assertTrue(ApiRoutes.isAllowed("GET", "/session/ses_1/message?limit=200"))

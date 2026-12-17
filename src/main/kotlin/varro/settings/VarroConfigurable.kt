@@ -119,6 +119,11 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                     .bindSelected(settings::chatGroupActiveEdits)
             }
             row {
+                checkBox("Jump to the start or end of an answer with Ctrl+scroll (Cmd+scroll on macOS)")
+                    .bindSelected(settings::chatAnswerScrollGestures)
+                    .comment("Turn this off if you use the same gesture for zoom.")
+            }
+            row {
                 checkBox("Show the changed-files panel above the composer")
                     .bindSelected(settings::chatShowChangedFiles)
             }

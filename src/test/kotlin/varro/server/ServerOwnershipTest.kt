@@ -725,8 +725,13 @@ class ServerOwnershipTest {
             val binary = Files.writeString(root.resolve("opencode"), "binary")
             val launch = Files.createSymbolicLink(root.resolve("opencode2"), binary)
             val identity = object : ProcessIdentity() {
-                override fun command(vararg arguments: String) = if (arguments[0] == "lsof") "p123\nftxt\nn/nonexistent-opencode" else launch.toString()
+                override fun command(vararg arguments: String) = when (arguments[0]) {
+                    "/usr/sbin/lsof" -> if ("-t" in arguments) "123" else "p123\nftxt\nn/nonexistent-opencode"
+                    "ps" -> launch.toString()
+                    else -> error("Unexpected process inspection command: ${arguments[0]}")
+                }
             }
+            assertEquals(setOf(123L), identity.listeners(1234))
             assertEquals(binary.toString(), identity.executable(123))
         } finally { root.toFile().deleteRecursively() }
     }

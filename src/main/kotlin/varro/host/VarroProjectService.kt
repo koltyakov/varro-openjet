@@ -560,6 +560,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             addChatContextConfig(settings)
             addProperty("expandThinking", settings.chatExpandThinking)
             addProperty("groupActiveEdits", settings.chatGroupActiveEdits)
+            addProperty("answerScrollGestures", settings.chatAnswerScrollGestures)
             addProperty("showChangedFiles", settings.chatShowChangedFiles)
             addProperty("showAutoApproveDots", settings.permissionsShowAutoApproveDots)
             addProperty("busySendMode", settings.chatBusySendMode)
@@ -605,6 +606,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 "showFileDiffs" to settings.chatShowFileDiffs,
                 "expandThinking" to settings.chatExpandThinking,
                 "groupActiveEdits" to settings.chatGroupActiveEdits,
+                "answerScrollGestures" to settings.chatAnswerScrollGestures,
                 "showChangedFiles" to settings.chatShowChangedFiles,
                 "showAutoApproveDots" to settings.permissionsShowAutoApproveDots,
                 "busySendMode" to settings.chatBusySendMode,

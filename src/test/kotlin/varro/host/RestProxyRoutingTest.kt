@@ -396,6 +396,41 @@ class RestProxyRoutingTest {
 
     private fun Fixture.page(limit: Int) = send("GET", "/session?limit=$limit")!!.asJsonObject
 
+    @Test fun `archive reads filter sparse legacy pages before pagination without adding ordinary transfer links`() {
+        for (version in listOf(1, 2)) {
+            val f = Fixture(version = version)
+            f.moved()
+            val rows = listOf(f.session("ordinary", "/origin"),
+                f.session("child", "/origin", "root").apply { obj("time")!!.addProperty("archived", 1) },
+                f.session("root", "/origin").apply { obj("time")!!.addProperty("archived", 1) })
+            f.responder = { _, path, directory ->
+                assertEquals("/origin", directory)
+                when (path) {
+                    "/session?limit=2&roots=true" -> { assertEquals(1, version); Json.array(rows.take(2)) }
+                    "/session?limit=4&roots=true" -> { assertEquals(1, version); Json.array(rows) }
+                    "/session?limit=2&roots=true&archivedOnly=true" -> { assertEquals(2, version); Json.array(rows.take(2)) }
+                    "/session?limit=1000&cursor=next" -> Json.array(rows.drop(2))
+                    else -> error("Unexpected archive request: $path")
+                }
+            }
+            f.nextCursor = { if (it.contains("archivedOnly")) "next" else null }
+            val page = f.send("GET", "/session?limit=1&roots=true&archivedOnly=true&directory=%2Forigin")!!.asJsonObject
+            assertEquals("root", page.arr("items")!!.single().asObjectOrNull().str("id"))
+            assertEquals(false, page.bool("hasMore"))
+        }
+    }
+
+    @Test fun `scoped archives count only visible archived roots in the current project`() {
+        val f = Fixture(scope = "project")
+        fun archived(id: String) = f.session(id, "/origin/sub").apply { obj("time")!!.addProperty("archived", 1) }
+        val list = ServerList(listOf(listOf(f.session("live", "/origin"), archived("a")), listOf(archived("b"))))
+        f.serve(list)
+        val page = f.send("GET", "/session?limit=1&roots=true&archivedOnly=true")!!.asJsonObject
+        assertEquals("a", page.arr("items")!!.single().asObjectOrNull().str("id"))
+        assertEquals(true, page.bool("hasMore"))
+        assertEquals("/experimental/session?limit=2&roots=true&archivedOnly=true", list.requested.first())
+    }
+
     @Test fun `scoped catalog pages read further server-wide pages until the page is full`() {
         val fixture = Fixture(scope = "project")
         val list = ServerList(listOf(

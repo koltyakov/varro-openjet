@@ -96,6 +96,10 @@ class OpenCodeV1IntegrationTest {
                 assertEquals(session.obj("time").long("created"), cleaned.obj("time").long("created"))
                 // Native V1 bumps updated on cleanup; the webview preserves its displayed activity time.
                 assertTrue(cleaned.obj("time").long("updated")!! >= session.obj("time").long("updated")!!)
+                val archivedAt = System.currentTimeMillis()
+                transport.request("PATCH", "/session/$id", Json.obj("time" to Json.obj("archived" to archivedAt)))
+                val roots = transport.request("GET", "/session?limit=2&roots=true").data!!.asJsonArray
+                assertEquals(archivedAt, roots.single { it.asObjectOrNull().str("id") == id }.asObjectOrNull().obj("time").long("archived"))
             } finally { transport.request("DELETE", "/session/$id") }
         } finally {
             transport.dispose(); process.destroy()

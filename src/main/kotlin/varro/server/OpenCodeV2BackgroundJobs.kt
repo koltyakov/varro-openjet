@@ -75,29 +75,33 @@ internal class OpenCodeV2BackgroundJobs {
             if (failure.message.orEmpty().startsWith("404 ")) return emptySet()
             throw failure
         }
-        val cancelled = mutableSetOf<String>()
+        val handled = mutableSetOf<String>()
         var failure: Exception? = null
         val selected = jobs.filter { job ->
             if (shellID != null) job.str("kind") == "shell" && job.str("sessionID") == sessionID && job.str("shellID") == shellID
-            else job.str("kind") != "shell" || !isService(job)
+            else if (job.str("kind") == "shell" && isService(job)) {
+                // A service first discovered during Stop must also bypass the shell DELETE fallback.
+                handled += job.str("shellID")!!
+                false
+            } else true
         }
         for (job in selected) {
             try {
                 post("/api/experimental/job/${OpenCodeV2Adapter.encode(job.str("id")!!)}/cancel")
-                if (job.str("kind") == "shell") cancelled += job.str("shellID")!!
+                if (job.str("kind") == "shell") handled += job.str("shellID")!!
             } catch (error: Exception) {
                 if (!error.message.orEmpty().startsWith("404 ") && failure == null) failure = error
             }
         }
         failure?.let { throw it }
-        return cancelled
+        return handled
     }
 
     private fun parse(response: JsonElement): List<JsonObject> = OpenCodeV2Adapter.objects(response).onEach { job ->
         fun string(key: String) = job.get(key)?.let { it.isJsonPrimitive && it.asJsonPrimitive.isString } == true
         require(string("id") && string("sessionID") && job.str("status") in setOf("running", "completed", "error", "cancelled") &&
             job.obj("time").num("started")?.isFinite() == true && (!job.has("title") || string("title")) && when (job.str("kind")) {
-                "shell" -> string("shellID") && string("command")
+                "shell" -> string("shellID") && string("command") && (!job.has("persistent") || job.bool("persistent") != null)
                 "subagent" -> string("childSessionID") && string("agent") && string("description")
                 "image" -> string("path") && string("model")
                 "video" -> string("path")

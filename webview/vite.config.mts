@@ -56,13 +56,21 @@ export default defineConfig({
       output: {
         entryFileNames: 'webview.mjs',
         chunkFileNames: 'chunks/[name]-[hash].js',
-        // Group Mermaid's grammars without pulling the shared preload helper into the lazy parser.
+        // Share Mermaid 13 helpers, keeping each renderer and optional layout engine lazy.
         codeSplitting: {
-          groups: [{
-            name: 'diagram-parser',
-            test: /node_modules[\\/]@mermaid-js[\\/]parser[\\/]/,
-            includeDependenciesRecursively: false,
-          }],
+          groups: [
+            {
+              name: 'diagram-utils',
+              test: /node_modules[\\/]@mermaid-js[\\/](?:shared|core)[\\/](?!dist[\\/]layout[\\/])/,
+              includeDependenciesRecursively: false,
+            },
+            {
+              debugName: 'mermaid-diagrams',
+              name: (id) =>
+                id.match(/node_modules[\\/]@mermaid-js[\\/](diagram-[^\\/]+)[\\/]/)?.[1],
+              includeDependenciesRecursively: false,
+            },
+          ],
         },
         // The stylesheet keeps a stable name so the Kotlin page shell can
         // reference it without scanning the output directory for a hash;

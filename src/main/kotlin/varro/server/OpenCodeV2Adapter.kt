@@ -203,14 +203,28 @@ internal class OpenCodeV2Adapter(
                 val nativeShells = jobs?.values.orEmpty().flatten().filter { it.str("kind") == "shell" }
                 val choices = (shells.mapNotNull { it.obj("metadata").str("sessionID") } + nativeShells.mapNotNull { it.str("sessionID") })
                     .distinct().associateWith(backgroundServices::read)
-                val serviceIDs = (shells.filter { choices[it.obj("metadata").str("sessionID")].bool(it.str("id").orEmpty()) == true }.mapNotNull { it.str("id") } +
-                    nativeShells.filter { choices[it.str("sessionID")].bool(it.str("shellID").orEmpty()) == true }.mapNotNull { it.str("shellID") }).toSet()
+                val persistentIDs = mutableSetOf<String>()
+                val serviceIDs = mutableSetOf<String>()
+                for (job in nativeShells) {
+                    val id = job.str("shellID")!!
+                    if (job.bool("persistent") == true) persistentIDs.add(id)
+                    if (choices[job.str("sessionID")].isShellService(id, id in persistentIDs)) serviceIDs.add(id)
+                }
+                for (shell in shells) {
+                    val id = shell.str("id") ?: continue
+                    val metadata = shell.obj("metadata")
+                    if (metadata.bool("persistent") == true) persistentIDs.add(id)
+                    if (choices[metadata.str("sessionID")].isShellService(id, id in persistentIDs)) serviceIDs.add(id)
+                }
                 val waiting = synchronized(backgroundWork) {
                     options.checkCancelled()
                     check(generation == backgroundGeneration) { "OpenCode background status was reset" }
                     backgroundWork.reconcile(shells, active.keySet(), directory, version, serviceIDs, jobs)
                 }
-                shells.forEach { backgroundServices.review(it, directory, choices[it.obj("metadata").str("sessionID")] ?: Json.obj()) }
+                shells.forEach { shell ->
+                    val saved = choices[shell.obj("metadata").str("sessionID")] ?: return@forEach
+                    backgroundServices.review(shell, directory, saved, shell.str("id") in persistentIDs)
+                }
                 fun status(id: String, type: String) = Json.obj("type" to type).apply {
                     val count = backgroundWork.serviceCount(id)
                     if (count > 0) addProperty("backgroundServices", count)
@@ -236,6 +250,8 @@ internal class OpenCodeV2Adapter(
             }
             "/session", "/experimental/session" -> if (method == "GET") {
                 val params = query.filterKeys { it in setOf("limit", "search", "parentID", "cursor", "order") }.toMutableMap()
+                // Legacy archived=true means *include* archived rows, unlike the native filter.
+                if (query["archivedOnly"] == "true" && capabilities(options).sessionArchiving) params["archived"] = "true"
                 if (route == "/session" && directory != null) params["directory"] = directory
                 if (query["roots"] == "true") params["parentID"] = "null"
                 val response = raw("GET", withQuery("/api/session", params)).asObjectOrNull() ?: error("Invalid OpenCode v2 session list")
@@ -317,7 +333,8 @@ internal class OpenCodeV2Adapter(
                 val choices = mutableMapOf<String, JsonObject>()
                 return backgroundJobs.cancel(id, shellID, { data("GET", it) }, { raw("POST", it, Json.obj()) }) { job ->
                     val owner = job.str("sessionID")!!
-                    choices.getOrPut(owner) { backgroundServices.read(owner) }.bool(job.str("shellID")!!) == true
+                    choices.getOrPut(owner) { backgroundServices.read(owner) }
+                        .isShellService(job.str("shellID")!!, job.bool("persistent") == true)
                 }
             }
             if (action == "followup-usage" && method == "GET") {
@@ -366,7 +383,8 @@ internal class OpenCodeV2Adapter(
                     Json.obj().apply {
                         for (key in listOf("id", "status", "cwd", "pid", "exit", "signal", "time")) if (shell.hasNonNull(key)) add(key, shell.get(key))
                         addProperty("command", shell.str("command")?.take(16 * 1024).orEmpty())
-                        if (choices.bool(shell.str("id").orEmpty()) == true) addProperty("service", true)
+                        if (choices.isShellService(shell.str("id").orEmpty(), shell.obj("metadata").bool("persistent") == true))
+                            addProperty("service", true)
                         else if (shell.str("status") == "running")
                             choices.obj("stuck:${shell.str("id")}").text("reason")?.let { addProperty("stuck", it) }
                     }
@@ -450,8 +468,8 @@ internal class OpenCodeV2Adapter(
                 "message" -> if (method == "GET") return messages(id, directory, query, options)
                 "abort", "summarize" -> {
                     if (action == "abort" && backgroundWork.isWaiting(id)) {
-                        val cancelledShells = cancelJobs()
-                        backgroundWork.shellIDs(id).filterNot { it in cancelledShells }.forEach { raw("DELETE", scoped("/api/shell/${encode(it)}")) }
+                        val handledShells = cancelJobs()
+                        backgroundWork.shellIDs(id).filterNot { it in handledShells }.forEach { raw("DELETE", scoped("/api/shell/${encode(it)}")) }
                         backgroundWork.clearSession(id)
                     }
                     raw("POST", "$endpoint/${if (action == "abort") "interrupt?resume=false" else "compact"}", Json.obj()); return result(true)

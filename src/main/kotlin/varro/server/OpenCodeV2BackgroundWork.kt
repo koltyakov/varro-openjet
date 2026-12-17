@@ -30,7 +30,7 @@ internal class OpenCodeV2BackgroundWork(private val now: () -> Long = System::cu
             val id = info.str("id")
             val sessionID = info.obj("metadata").str("sessionID")
             if (id != null && sessionID != null && info.str("status") == "running") {
-                shells[id] = shell(info, sessionID, directory, shells[id]?.service == true)
+                shells[id] = shell(info, sessionID, directory, shells[id]?.service ?: (info.obj("metadata").bool("persistent") == true))
                 mutations[id] = ++revision
                 sessionMutations[sessionID] = revision
             }

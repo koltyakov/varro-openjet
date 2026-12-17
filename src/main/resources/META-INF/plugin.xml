@@ -58,6 +58,10 @@
     <change-notes><![CDATA[
         <h3>0.16.x</h3>
         <ul>
+            <li>Browse archived chats separately and manage several sessions at once.</li>
+            <li>Hold Ctrl or Cmd and scroll over an answer to jump to its start or end.</li>
+            <li>Keep persistent OpenCode shells running when you stop a chat.</li>
+            <li>Fix spurious Ask agent warnings when changing settings on an attached server.</li>
             <li>Set up OpenCode from chat, choose an installed copy, or try an available free model.</li>
             <li>Start a chat with suggestions based on the current file, project and Git changes.</li>
             <li>See token usage and the largest context categories in the OpenCode V2 context meter.</li>
