@@ -72,6 +72,7 @@ class RestProxy internal constructor(
     private val setupGuides: SessionSetupGuides = SessionSetupGuides(),
     private val openContextInspector: (ContextInspection) -> Unit = { error("Context inspector unavailable") },
     private val onPromptRequested: (String) -> Unit = {},
+    private val historyChanged: (Boolean) -> Unit = {},
 ) {
     internal constructor(
         project: Project,
@@ -93,9 +94,11 @@ class RestProxy internal constructor(
         setupGuides: SessionSetupGuides,
         openContextInspector: (ContextInspection) -> Unit = { error("Context inspector unavailable") },
         onPromptRequested: (String) -> Unit = {},
+        historyChanged: (Boolean) -> Unit = {},
     ) : this(ServerBackend(server), ProjectWorkspace(project, context), store, services, postResponse, admitQueuedDispatch,
         completeQueuedDispatch, selections, isPermissionAutomationLeaseCurrent, transfers, grants, catalog,
-        titleFallback = titleFallback, setupGuides = setupGuides, openContextInspector = openContextInspector, onPromptRequested = onPromptRequested)
+        titleFallback = titleFallback, setupGuides = setupGuides, openContextInspector = openContextInspector, onPromptRequested = onPromptRequested,
+        historyChanged = historyChanged)
 
     /** The OpenCode server as the proxy uses it. Tests supply a recording fake. */
     interface Backend {
@@ -106,6 +109,7 @@ class RestProxy internal constructor(
         fun requestGeneration(): Int
         fun isRunning(): Boolean
         fun isAttachOnly(): Boolean
+        fun localDirectories(root: String, projectID: String?, hidden: Set<String>, checkCancelled: () -> Unit): List<Pair<String, String?>>? = null
         fun observedSessionDirectories(): Map<String, String>
         fun pendingAttentionSessionId(requestId: String): String?
         /** Sessions this host knows have a pending permission or question. */
@@ -137,6 +141,12 @@ class RestProxy internal constructor(
         override fun requestGeneration() = server.requestGeneration()
         override fun isRunning() = server.currentStatus() is varro.server.ServerStatus.Running
         override fun isAttachOnly() = server.isAttachOnly()
+        override fun localDirectories(root: String, projectID: String?, hidden: Set<String>, checkCancelled: () -> Unit): List<Pair<String, String?>>? {
+            if (server.isAttachOnly() || !isRunning()) return null
+            val path = LocalUsageDatabase.defaultPath(com.intellij.util.EnvironmentUtil.getEnvironmentMap())
+            return LocalSessionDirectories.read(path, server.transport.storedDirectory(root), projectID, apiVersion, hidden, checkCancelled)
+                .map { (directory, id) -> server.transport.workspaceDirectory(directory) to id }
+        }
         override fun observedSessionDirectories() = server.transport.observedSessionDirectories()
         override fun pendingAttentionSessionId(requestId: String) = server.transport.pendingAttentionSessionId(requestId)
         override fun pendingAttentionSessionIds(): Collection<String> = server.transport.pendingAttentionSessionIds()
@@ -182,6 +192,11 @@ class RestProxy internal constructor(
     private fun snapshotDirectory() = LocalUsageDatabase.defaultPath(com.intellij.util.EnvironmentUtil.getEnvironmentMap() - "OPENCODE_DB").parent
     private val locations = SessionLocations(backend::request, { backend.apiVersion },
         { Triple(backend.requestGeneration(), backend.url(), store.sessionHistoryScope) }, ::workspaceRoots)
+    internal val history = SessionHistory(backend, ::workspaceRoots, store, locations, catalog, transfers) { session ->
+        catalog?.observe(session)
+        grants?.observe(session)
+        setupGuides.observe(backend.url(), session)
+    }
     private fun authorizedTransfer(id: String, directory: String): Boolean = transfers?.get(id)?.let {
         WorkspacePaths.isSame(it.str("directory"), directory) && it.obj("transfer").bool("available") == true
     } == true
@@ -368,8 +383,10 @@ class RestProxy internal constructor(
      */
     private fun authorizeRequestedDirectory(method: String, path: String, body: JsonElement?) {
         val request = ApiRoutes.parse(method, path) ?: return
-        // History scope only reads `.git` presence for its answer; it never rescopes.
-        if (request.pathname == ApiRoutes.Endpoints.SESSION_HISTORY_SCOPE) return
+        if (request.pathname == ApiRoutes.Endpoints.SESSION_HISTORY_SCOPE) {
+            openHistoryRoot(request.query["directory"]?.singleOrNull())
+            return
+        }
         val varroSession = ApiRoutes.varroSessionId(path)
         val sessionId = varroSession ?: request.segments.takeIf { it.size >= 2 && it[0] == "session" }?.get(1)?.takeIf { it != "status" }
         request.query["directory"]?.firstOrNull()?.let { requestDirectories.require(sessionId, it) }
@@ -392,6 +409,7 @@ class RestProxy internal constructor(
     fun dispose() {
         disposed.set(true)
         activeRequests.close()
+        history.clear()
         if (remoteImagesDelegate.isInitialized()) remoteImages.close()
         if (localImagesDelegate.isInitialized()) localImages.close()
         settingsSubscription?.disconnect()
@@ -630,6 +648,14 @@ class RestProxy internal constructor(
     private fun sessionPage(path: String, request: ApiRoutes.Request, isCancelled: () -> Boolean): JsonElement {
         val archivedOnly = request.query["archivedOnly"]?.singleOrNull() == "true"
         val limit = request.query["limit"]?.firstOrNull()?.toIntOrNull()?.coerceIn(1, if (archivedOnly) ApiRoutes.MAX_SESSION_PAGE_LIMIT else 1_000) ?: 100
+        val directory = request.query["directory"]?.singleOrNull()
+        val continuation = request.query["continuation"]?.singleOrNull()?.toInt()
+        if (directory != null && request.query["search"]?.singleOrNull() == "*" && store.sessionHistoryScope != "directory") {
+            val page = history.search(openHistoryRoot(directory), limit, continuation, isCancelled)
+            transfers?.merge(page.arr("items")!!, request, scopeSearch = true)?.let { page.add("items", it) }
+            return page
+        }
+        require(continuation == null) { "The session search scope has changed" }
         val recycled = store.recycleBin.flatMap {
             it.asObjectOrNull()?.getAsJsonArray("sessions")?.mapNotNull { session -> session.asObjectOrNull().str("id") }.orEmpty()
         }.toSet()
@@ -638,10 +664,9 @@ class RestProxy internal constructor(
             val session = entry.asObjectOrNull()
             val id = session.str("id") ?: return false
             if (archivedOnly && !isArchivedRoot(session)) return false
-            return id !in recycled && id !in hidden
+            return id !in recycled && id !in hidden && session != null && !InternalHelperSessions.isHidden(session)
         }
-        val scoped = if (archivedOnly && backend.apiVersion != 2) legacyArchiveRows(request, limit, ::isVisible, isCancelled)
-            else scopedCatalogRows(request, limit, archivedOnly, ::isVisible, isCancelled)
+        val scoped = scopedCatalogRows(request, limit, archivedOnly, ::isVisible, isCancelled)
         val (listed, more) = scoped?.let { it.rows to it.more } ?: run {
             val response = backend.request("GET", path, options = RequestOptions(captureNextCursor = true, isCancelled = isCancelled))
             (response.data.asArrayOrNull() ?: JsonArray()) to (response.nextCursor != null)
@@ -670,39 +695,60 @@ class RestProxy internal constructor(
         session.text("parentID") == null && session.obj("time").num("archived") != null
 
     /** V1 has no archive-only filter or session cursor. Grow the prefix until it fills a visible page. */
-    private fun legacyArchiveRows(request: ApiRoutes.Request, limit: Int, isVisible: (JsonElement) -> Boolean,
-        isCancelled: () -> Boolean): ScopedRows {
+    private fun legacyRows(request: ApiRoutes.Request, limit: Int, isVisible: (JsonElement) -> Boolean,
+        isCancelled: () -> Boolean, scope: SessionCatalog.RootScope?): ScopedRows {
         val directory = request.query["directory"]?.singleOrNull()
+        val nested = scope is SessionCatalog.Descendants
+        val endpoint = if (nested) "/experimental/session" else "/session"
+        val filters = listOfNotNull(
+            "roots=true".takeIf { request.query["roots"]?.singleOrNull() == "true" },
+            request.query["search"]?.singleOrNull()?.let { "search=${encode(it)}" },
+            "scope=project".takeIf { scope is SessionCatalog.Project },
+            "archived=true".takeIf { nested && "archivedOnly" in request.query },
+        ).joinToString("") { "&$it" }
         var size = minOf(limit + 1, ApiRoutes.MAX_SESSION_PAGE_LIMIT)
         while (true) {
-            val options = RequestOptions(directory = directory, isCancelled = isCancelled)
+            val options = RequestOptions(directory = if (nested) null else scope?.root ?: directory, unscoped = nested, isCancelled = isCancelled)
             options.checkCancelled()
-            val rows = backend.request("GET", "/session?limit=$size&roots=true", options = options)
+            val rows = backend.request("GET", "$endpoint?limit=$size$filters", options = options)
                 .data.asArrayOrNull() ?: error("Malformed session list")
-            val archived = Json.array(rows.filter(isVisible))
-            if (rows.size() < size || archived.size() > limit) return ScopedRows(archived, archived.size() > limit, false)
-            if (size == ApiRoutes.MAX_SESSION_PAGE_LIMIT) return ScopedRows(archived, more = true, incomplete = true)
+            val visible = Json.array(rows.filter { row ->
+                val session = row.asObjectOrNull() ?: return@filter false
+                isVisible(row) && (scope == null || (matchesScope(scope, session) && catalog?.admitsListed(session) == true))
+            })
+            if (rows.size() < size || visible.size() > limit) return ScopedRows(visible, visible.size() > limit, false)
+            if (size == ApiRoutes.MAX_SESSION_PAGE_LIMIT) return ScopedRows(visible, more = true, incomplete = true)
             size = minOf(size * 2, ApiRoutes.MAX_SESSION_PAGE_LIMIT)
         }
     }
 
-    /**
-     * The `descendants` or `project` catalog on V2. OpenCode filters `/api/session` by exact
-     * directory, so the scoped catalog pages through the server-wide list, newest-updated first as
-     * OpenCode orders it, and keeps the open roots' sessions plus those this window's catalog owns.
-     * Other windows' sessions, and those a more specific open window owns, are left out. Paging
-     * stops once one more visible session than requested is admitted, or the list ends. A list
-     * longer than [SCOPED_CATALOG_PAGES] pages reports `incomplete` rather than reading on.
-     * OpenCode's `project` filter is not used: both scopes also admit nested folders by
-     * containment, including independent nested repositories with their own project.
-     * Exact-directory archives also use cursors to find sparse local annotations on older V2 servers.
-     */
+    private fun matchesScope(scope: SessionCatalog.RootScope, session: JsonObject) = when (scope) {
+        is SessionCatalog.Project -> session.text("projectID") == scope.projectID
+        is SessionCatalog.Descendants -> WorkspacePaths.relativeWithin(session.text("directory"), scope.root) != null
+        is SessionCatalog.Exact -> WorkspacePaths.isSame(session.text("directory"), scope.root)
+    }
+
+    /** Use a native project filter for a single Git project. Nested and combined lists need global pages. */
     private fun scopedCatalogRows(request: ApiRoutes.Request, limit: Int, archivedOnly: Boolean, isVisible: (JsonElement) -> Boolean,
         isCancelled: () -> Boolean): ScopedRows? {
         val directory = request.query["directory"]?.singleOrNull()
-        val catalog = catalog?.takeIf { backend.apiVersion == 2 && it.isScoped() && directory == null }
+        val catalog = catalog?.takeIf { it.isScoped() && (directory == null || workspaceRoots().any { root -> WorkspacePaths.isSame(root, directory) }) }
         if (catalog == null && !archivedOnly) return null
         catalog?.loadProjects()
+        val scopes = catalog?.scopes()?.filter { directory == null || WorkspacePaths.isSame(it.root, directory) }.orEmpty()
+        val selected = scopes.singleOrNull()
+        if (backend.apiVersion != 2) {
+            val pages = scopes.ifEmpty { listOf(null) }.map { legacyRows(request, limit, isVisible, isCancelled, it) }
+            val rows = pages.flatMap { it.rows.toList() }.distinctBy { it.asObjectOrNull().text("id") }
+            if (catalog != null) rows.forEach {
+                val session = it.asJsonObject
+                catalog.observe(session)
+                grants?.observe(session)
+                setupGuides.observe(backend.url(), session)
+            }
+            return ScopedRows(Json.array(rows), pages.any { it.more }, pages.any { it.incomplete })
+        }
+        val projectID = (selected as? SessionCatalog.Project)?.projectID
         val endpoint = if (catalog == null) "/session" else "/experimental/session"
         val first = listOfNotNull(
             "limit=${if (archivedOnly) minOf(limit + 1, scopedCatalogPage) else scopedCatalogPage}",
@@ -710,7 +756,6 @@ class RestProxy internal constructor(
             request.query["roots"]?.firstOrNull()?.takeIf { it == "true" }?.let { "roots=true" },
             if (archivedOnly) "archivedOnly=true" else null,
         ).joinToString("&")
-        val roots = workspaceRoots()
         val admitted = JsonArray()
         val seen = HashSet<String>()
         var visible = 0
@@ -718,7 +763,7 @@ class RestProxy internal constructor(
         for (page in 1..SCOPED_CATALOG_PAGES) {
             if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
             val response = backend.request("GET", "$endpoint?$query", options = RequestOptions(unscoped = catalog != null, directory = directory,
-                captureNextCursor = true, isCancelled = isCancelled))
+                sessionProjectID = projectID, captureNextCursor = true, isCancelled = isCancelled))
             val rows = response.data.asArrayOrNull() ?: error("Malformed session list")
             rows.forEach { value ->
                 val session = value.asObjectOrNull() ?: return@forEach
@@ -727,10 +772,9 @@ class RestProxy internal constructor(
                 // A session updated while paging can appear on two pages.
                 if (!seen.add(id)) return@forEach
                 if (catalog != null) {
+                    if (scopes.none { matchesScope(it, session) } || !catalog.admitsListed(session)) return@forEach
                     catalog.observe(session)
                     grants?.observe(session)
-                    val folder = session.text("directory") ?: return@forEach
-                    if (roots.none { WorkspacePaths.isSame(it, folder) } && !catalog.admitsListed(session)) return@forEach
                     setupGuides.observe(backend.url(), session)
                 }
                 admitted.add(session)
@@ -978,7 +1022,13 @@ class RestProxy internal constructor(
                     .get("model") ?: JsonNull.INSTANCE
 
             pathname == ApiRoutes.Endpoints.SESSION_HISTORY_SCOPE ->
-                handleHistoryScope(method, body, q("directory"))
+                if (q("options") == "true") history.options(openHistoryRoot(q("directory")), q("older") == "true", isCancelled)
+                else {
+                    val scope = if (method == "POST") body.asObjectOrNull().text("scope") ?: error("Invalid session history scope") else null
+                    history.selection(openHistoryRoot(q("directory")), scope, isCancelled).also {
+                        if (scope != null) historyChanged(true)
+                    }
+                }
 
             pathname == ApiRoutes.Endpoints.SESSION_TRANSFER_HIDE -> {
                 val sessionId = body.asObjectOrNull().str("sessionID") ?: error("Invalid session ID")
@@ -1019,44 +1069,8 @@ class RestProxy internal constructor(
         }
     }
 
-    /**
-     * Session-history scope, plus whether the directory is a Git working tree.
-     *
-     * The client validates both fields and throws `Malformed response` when
-     * either is missing, so `git` is not optional. It gates the project-wide
-     * scope option, which only makes sense inside a repository.
-     */
-    private fun handleHistoryScope(
-        method: String,
-        body: JsonElement?,
-        directory: String?,
-    ): JsonElement {
-        if (method == "POST") {
-            body.asObjectOrNull().str("scope")?.let {
-                store.sessionHistoryScope = it
-                catalog?.invalidate()
-            }
-        }
-        return Json.obj(
-            "scope" to store.sessionHistoryScope,
-            "git" to isGitWorkingTree(directory),
-        )
-    }
-
-    /** Walks up from [directory] looking for a `.git` entry, as Git itself does. */
-    private fun isGitWorkingTree(directory: String?): Boolean {
-        val start = directory?.takeIf { it.isNotBlank() }
-            ?: workspace.basePath
-            ?: return false
-        var current: java.nio.file.Path? = runCatching { java.nio.file.Paths.get(start) }.getOrNull()
-        while (current != null) {
-            // `.git` is a directory in a normal clone and a file in a worktree or
-            // submodule, so existence is the test rather than being a directory.
-            if (java.nio.file.Files.exists(current.resolve(".git"))) return true
-            current = current.parent
-        }
-        return false
-    }
+    private fun openHistoryRoot(directory: String?) = workspaceRoots().firstOrNull { WorkspacePaths.isSame(it, directory) }
+        ?: error("403 Workspace folder is not open")
 
     // --- Session endpoints ----------------------------------------------------
 
@@ -1144,7 +1158,7 @@ class RestProxy internal constructor(
                 } ?: JsonNull.INSTANCE
             }
 
-            "delete" -> { trash.recycle(sessionId, directory); Json.toElement(true) }
+            "delete" -> { trash.recycle(sessionId, directory); historyChanged(false); Json.toElement(true) }
 
             else -> throw IllegalArgumentException("Unsupported session action: $action")
         }
@@ -1162,6 +1176,7 @@ class RestProxy internal constructor(
     private fun handleTrashCollection(method: String): JsonElement {
         if (method == "DELETE") {
             trash.empty()
+            historyChanged(false)
             return Json.toElement(true)
         }
         return trash.list()
@@ -1171,6 +1186,7 @@ class RestProxy internal constructor(
         val rootId = request.segments[request.segments.size - 2]
         val action = request.segments.last()
         trash.remove(rootId, action == "restore")
+        historyChanged(false)
         return Json.toElement(true)
     }
 

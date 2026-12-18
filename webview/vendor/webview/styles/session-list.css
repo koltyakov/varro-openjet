@@ -261,8 +261,8 @@
   -webkit-user-select: text;
 }
 
-.session-list-search-input-with-scope {
-  padding-right: 92px;
+.session-list-search:has(.session-history-scope-picker) .session-list-search-input {
+  padding-right: 100px;
 }
 
 .session-history-scope-picker {
@@ -302,7 +302,7 @@
   position: absolute;
   top: calc(100% + 5px);
   right: 0;
-  width: 100px;
+  width: max-content;
   padding: 4px;
   border: 1px solid var(--color-vscode-border);
   border-radius: var(--radius-control);
@@ -387,6 +387,27 @@ body:not(.vscode-light):not(.vscode-high-contrast):not(.vscode-high-contrast-lig
   flex-direction: column;
   min-height: 0;
   overflow: hidden;
+}
+
+.session-search-continue {
+  flex: none;
+  align-self: center;
+  margin: 4px;
+  padding: 5px 10px;
+  border-radius: var(--radius-control);
+  color: var(--color-vscode-link);
+  background: transparent;
+  font: inherit;
+  cursor: pointer;
+}
+
+.session-search-continue:hover:not(:disabled) {
+  background: var(--color-vscode-list-hover);
+}
+
+.session-search-continue:disabled {
+  opacity: 0.65;
+  cursor: default;
 }
 
 .session-list-sections {
@@ -796,6 +817,50 @@ body:not(.vscode-light):not(.vscode-high-contrast):not(.vscode-high-contrast-lig
 
 .session-list-section-confirm {
   color: var(--color-vscode-error);
+}
+
+.session-worktree-group-header {
+  padding: 8px 12px 2px;
+}
+
+.session-worktree-group-toggle {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  padding: 2px 0;
+  border: 0;
+  background: none;
+  color: var(--color-vscode-fg-muted);
+  font: inherit;
+  font-size: 11px;
+  font-weight: 600;
+  text-align: left;
+  cursor: pointer;
+}
+
+.session-worktree-group-toggle:hover {
+  color: var(--color-vscode-fg);
+}
+
+.session-worktree-group-toggle .session-list-section-chevron {
+  flex: 0 0 auto;
+}
+
+.session-worktree-group-icon {
+  flex: 0 0 auto;
+}
+
+.session-worktree-group-name {
+  min-width: 0;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+}
+
+.session-worktree-group-count {
+  margin-left: auto;
+  color: var(--color-vscode-muted);
+  font-weight: 400;
 }
 
 .session-item {

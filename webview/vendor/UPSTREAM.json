@@ -23,13 +23,13 @@
     "**/*.test-support.ts"
   ],
   "revision": {
-    "commit": "1214194b29e90c4796ce9ed513a9936c4ddfc313",
+    "commit": "36777710bf7db39b5978744d9d309c193dcabb10",
     "localChanges": false,
-    "describedAt": "2026-12-17T18:06:04.019Z"
+    "describedAt": "2026-12-18T02:49:32.348Z"
   },
   "opencodeDependencies": {
     "sdk": "^1.19.6",
-    "client": "^2.6.1"
+    "client": "^2.6.3"
   },
-  "sourceHash": "e6ee37a60a10daf399b2d5c80c630a34511224690439510e27d5c622f3f7581a"
+  "sourceHash": "d336604e8740c215c5756c0ec0c1acde5c72e5c9c9cbd76f9f451f03a4e5fda0"
 }

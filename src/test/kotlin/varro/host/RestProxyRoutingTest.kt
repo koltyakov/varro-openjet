@@ -31,12 +31,15 @@ class RestProxyRoutingTest {
         val responses = mutableListOf<JsonObject>()
         val store = varro.store.VarroStore().apply { sessionHistoryScope = scope }
         val setupGuides = SessionSetupGuides()
+        var local: List<Pair<String, String?>>? = null
+        var inspect: (String, RequestOptions) -> Unit = { _, _ -> }
         var inspector: ContextInspection? = null
 
         private val backend = object : RestProxy.Backend {
             override val apiVersion = version
             override fun request(method: String, path: String, body: JsonElement?, options: RequestOptions): OpenCodeResponse {
                 options.checkCancelled()
+                inspect(path, options)
                 calls += Call(method, path, options.directory, options.unscoped)
                 lastBody = body
                 return OpenCodeResponse(responder(method, path, options.directory), if (options.captureNextCursor) nextCursor(path) else null)
@@ -46,6 +49,7 @@ class RestProxyRoutingTest {
             override fun requestGeneration() = 1
             override fun isRunning() = true
             override fun isAttachOnly() = false
+            override fun localDirectories(root: String, projectID: String?, hidden: Set<String>, checkCancelled: () -> Unit) = local
             override fun observedSessionDirectories() = observed.toMap()
             override fun pendingAttentionSessionId(requestId: String) = pending[requestId]
             override fun pendingAttentionSessionIds(): Collection<String> = pending.values.toSet()
@@ -395,6 +399,139 @@ class RestProxyRoutingTest {
     private fun Fixture.foreign(prefix: String, count: Int) = (0 until count).map { session("${prefix}_$it", "/elsewhere/$prefix$it", projectID = "prj_other") }
 
     private fun Fixture.page(limit: Int) = send("GET", "/session?limit=$limit")!!.asJsonObject
+
+    private val scopePath = "/varro/session-history-scope?directory=/origin"
+    private val wildcard = "/session?limit=1&roots=true&search=*&directory=/origin"
+
+    private fun Fixture.historyPages(list: ServerList, tree: String = "/tree") {
+        responder = { _, path, _ -> when {
+            path == "/project/current" -> Json.obj("id" to "prj_repo", "worktree" to "/origin")
+            path == "/project" -> Json.array(listOf(Json.obj("id" to "prj_repo", "vcs" to "git")))
+            path.startsWith("/experimental/worktree") -> Json.array(listOf(Json.obj("strategy" to "git", "directory" to tree)))
+            else -> list.answer(path) ?: error("Unexpected $path")
+        } }
+        nextCursor = list::next
+    }
+
+    @Test fun `discovery ignores hidden roots and children, remembers no sessions and resumes unchecked history`() {
+        val f = Fixture()
+        f.store.hideSession("hidden")
+        val first = listOf(f.session("root", "/origin"), f.session("hidden", "/origin/private"),
+            f.session("helper", "/tree").apply { add("metadata", Json.obj("varroInternal" to "commit-message")) },
+            f.session("child", "/tree", "parent"), f.session("foreign", "/elsewhere"))
+        val pages = ServerList(List(4) { first } + listOf(listOf(f.session("nested", "/origin/app", projectID = "other"),
+            f.session("linked", "/tree/pkg"))))
+        f.historyPages(pages)
+        assertThrows(IllegalStateException::class.java) { f.send("GET", "$scopePath/sub&options=true") }
+        assertTrue(f.calls.isEmpty())
+        assertEquals(Json.obj("scope" to "directory", "git" to true, "projectID" to "prj_repo"), f.send("GET", scopePath))
+        assertEquals(Json.obj("nested" to null, "worktree" to null), f.send("GET", "$scopePath&options=true"))
+        assertEquals(4, pages.requested.size)
+        val both = Json.obj("nested" to true, "worktree" to true)
+        assertEquals(both, f.send("GET", "$scopePath&options=true&older=true"))
+        assertTrue(pages.requested.last().endsWith("cursor=c4"))
+        assertNull(f.catalog.knownDirectory("linked"))
+        f.send("POST", scopePath, Json.obj("scope" to "project"))
+        assertEquals(both, f.send("GET", "$scopePath&options=true"))
+        assertEquals(5, pages.requested.size)
+        assertFalse(f.proxy.history.created("/origin", "prj_repo"))
+        assertFalse(f.proxy.history.created("/outside", "other"))
+        assertTrue(f.proxy.history.created("/tree/new", "prj_repo"))
+        f.send("GET", "$scopePath&options=true")
+        assertEquals(9, pages.requested.size)
+    }
+
+    @Test fun `worktree search can pause on sparse pages and resume after creation without adding moved links`() {
+        val f = Fixture(scope = "project")
+        f.moved()
+        val pages = ServerList(List(10) { listOf(f.session("root", "/origin")) } + listOf(listOf(
+            f.session("nested", "/origin/app"), f.session("other", "/origin/tree", projectID = "foreign"),
+            f.session("linked", "/origin/tree"), f.session("next", "/origin/tree/sub"))))
+        f.historyPages(pages, "/origin/tree")
+        f.inspect = { path, options -> if (path.startsWith("/experimental/session")) {
+            assertTrue(options.captureNextCursor)
+            assertTrue(options.maxResponseBytes <= 4L * 1024 * 1024)
+            assertNotNull(options.deadlineNanos)
+            if (!options.sessionDirectoriesOnly) assertEquals("prj_repo", options.sessionProjectID)
+        } }
+        // More than eight local directories use one project stream.
+        f.local = List(9) { "/origin/tree/p$it" to "prj_repo" }
+        val paused = f.send("GET", wildcard).asObjectOrNull()
+        assertEquals(false, paused.bool("hasMore"))
+        assertEquals(0, paused.arr("items")!!.size())
+        assertEquals(10, pages.requested.size)
+        assertTrue(f.proxy.history.created("/origin/app", "prj_repo"))
+        val resume = "$wildcard&continuation=${paused.int("continuation")}"
+        val first = f.send("GET", resume).asObjectOrNull()
+        assertEquals("linked", first.arr("items")!!.single().asObjectOrNull().text("id"))
+        assertEquals(true, first.bool("hasMore"))
+        assertFalse(first.toString().contains("cursor"))
+        assertEquals(11, pages.requested.size)
+        assertThrows(IllegalStateException::class.java) { f.send("GET", resume) }
+        val last = f.send("GET", "$wildcard&continuation=${first.int("continuation")}").asObjectOrNull()
+        assertEquals("next", last.arr("items")!!.single().asObjectOrNull().text("id"))
+        assertNull(last.int("continuation"))
+        assertEquals(false, last.bool("hasMore"))
+        assertNull(f.catalog.knownDirectory("other"))
+    }
+
+    @Test fun `local search merges directory heads and rechecks scope before resuming`() {
+        val f = Fixture("descendants")
+        f.local = listOf("/origin/a" to "prj_repo", "/origin/b" to "different")
+        f.responder = { _, path, directory -> when {
+            path == "/project/current" -> Json.obj("id" to "global", "vcs" to "none")
+            path.startsWith("/session?") -> Json.array(listOf(f.session(directory!!.takeLast(1), directory).apply {
+                obj("time")!!.addProperty("updated", if (directory.endsWith("b")) 90 else 40)
+            }))
+            else -> error(path)
+        } }
+        val page = f.send("GET", wildcard).asObjectOrNull()
+        assertEquals("b", page.arr("items")!!.single().asObjectOrNull().str("id"))
+        assertNull(f.catalog.knownDirectory("a"))
+        assertEquals("descendants", f.send("POST", scopePath, Json.obj("scope" to "project")).asObjectOrNull().text("scope"))
+        assertThrows(IllegalStateException::class.java) { f.send("GET", "$wildcard&continuation=${page.int("continuation")}") }
+    }
+
+    @Test fun `wildcard pauses at a header timeout, retries the cursor and rejects a repeated cursor`() {
+        val f = Fixture("descendants")
+        val pages = ServerList(listOf(listOf(f.session("first", "/origin/a")), listOf(f.session("last", "/origin/b"))))
+        f.historyPages(pages)
+        f.local = List(9) { "/origin/p$it" to "prj_repo" }
+        val first = f.send("GET", wildcard).asObjectOrNull()
+        val resume = "$wildcard&continuation=${first.int("continuation")}"
+        f.inspect = { path, _ -> if ("cursor=c1" in path) throw varro.server.OpenCodeRequestException("timed out", java.net.http.HttpTimeoutException("timeout")) }
+        val paused = f.send("GET", resume).asObjectOrNull()
+        assertEquals(false, paused.bool("hasMore"))
+        assertEquals(0, paused.arr("items")!!.size())
+        val retry = "$wildcard&continuation=${paused.int("continuation")}"
+        f.inspect = { _, _ -> }
+        f.nextCursor = { "c1" }
+        val error = assertThrows(IllegalStateException::class.java) { f.send("GET", retry) }
+        assertEquals("Invalid scope inventory cursor", error.message)
+        f.nextCursor = pages::next
+        assertEquals("last", f.send("GET", retry).asObjectOrNull().arr("items")!!.single().asObjectOrNull().text("id"))
+    }
+
+    @Test fun `local directory lookup escapes wildcards and excludes hidden helpers before grouping`() {
+        val path = temporary.root.toPath().resolve("fixture.db")
+        HistoryDatabase.open(path, writable = true).use { db ->
+            HistoryDatabase.execute(db, "CREATE TABLE session_v2(id TEXT, directory TEXT, project_id TEXT, parent_id TEXT, metadata TEXT)")
+            fun add(id: String, directory: String, project: String? = null, parent: String? = null, kind: String? = null) {
+                HistoryDatabase.execute(db, "INSERT INTO session_v2 VALUES (?,?,?,?,?)", id, directory, project, parent,
+                    kind?.let { Json.obj("varroInternal" to it).toString() })
+            }
+            add("hidden", "/a_%/hidden")
+            add("helper", "/tree", "project", kind = "permission-judge")
+            add("child", "/a_%/child", parent = "root")
+            add("foreign", "/abc/other")
+            add("one", "/a_%/app")
+            add("two", "/a_%/app")
+            add("linked", "/linked", "project")
+        }
+        val rows = LocalSessionDirectories.read(path, "/a_%", "project", 2, setOf("hidden")) {}
+        assertEquals(2, rows.size)
+        assertEquals(setOf("/a_%/app" to null, "/linked" to "project"), rows.toSet())
+    }
 
     @Test fun `archive reads filter sparse legacy pages before pagination without adding ordinary transfer links`() {
         for (version in listOf(1, 2)) {

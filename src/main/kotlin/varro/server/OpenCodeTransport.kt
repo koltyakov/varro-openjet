@@ -50,6 +50,10 @@ data class RequestOptions(
     /** Local database maintenance must compare and address exact native stored paths. */
     val nativePaths: Boolean = false,
     val onResponseBytes: ((Int) -> Unit)? = null,
+    val sessionProjectID: String? = null,
+    /** Discovery must not teach the transport about sessions outside the selected scope. */
+    val sessionDirectoriesOnly: Boolean = false,
+    val sessionDirectoryFilter: ((String, String?) -> Boolean)? = null,
 ) {
     fun checkCancelled() {
         if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
@@ -217,7 +221,8 @@ class OpenCodeTransport(
                 bounded.copy(directory = bounded.directory ?: if (bounded.unscoped) null else workspaceDirectoryForRequest(method, path)))
             else performRequest(method, path, body, bounded)
             if (allowances.isNotEmpty()) savedPermissions.approved(allowances, bounded)
-            if (apiVersion == 2 && !bounded.nativePaths) observeSessions(method, path, response.data)
+            if (apiVersion == 2 && !bounded.nativePaths && !bounded.sessionDirectoriesOnly && bounded.sessionDirectoryFilter == null)
+                observeSessions(method, path, response.data)
             runCatching { onRequestSucceeded(method, path) }
                 .onFailure { log.warn("Request observer failed", it) }
             return response
@@ -336,7 +341,8 @@ class OpenCodeTransport(
             null
         }
         val pathname = path.substringBefore('?')
-        if (!options.nativePaths && (pathname == "/session" || SESSION_BY_ID_ROUTE.matches(pathname) ||
+        if (!options.nativePaths && !options.sessionDirectoriesOnly && options.sessionDirectoryFilter == null &&
+            (pathname == "/session" || SESSION_BY_ID_ROUTE.matches(pathname) ||
             (normalizedMethod == "POST" && pathname.matches(Regex("/session/[^/]+/fork"))))) {
             val sessions = if (data?.isJsonArray == true) data.asJsonArray.toList() else listOfNotNull(data)
             sessions.forEach { value -> value.asObjectOrNull()?.let { session ->
@@ -701,6 +707,9 @@ class OpenCodeTransport(
     }
 
     fun workspaceDirectory(): String? = requestWorkspaceDirectory.get()
+
+    internal fun storedDirectory(directory: String) = pathAliases.toServerDirectory(directory)!!
+    internal fun workspaceDirectory(directory: String) = pathAliases.fromServerDirectory(directory)
 
     fun clearPendingAttentionRequests() = pendingAttentionRequests.clear()
 

@@ -24,6 +24,26 @@ class OpenCodeV2GoalTest {
         "model" to Json.obj("providerID" to "fixture", "id" to "fixture"), "time" to Json.obj("created" to 2),
         "content" to listOf(Json.obj("type" to "text", "text" to "Done")))
 
+    @Test fun `saved goal reminder after compaction is hidden and the older kickoff owns the reply`() {
+        val reminder = kickoff().apply {
+            remove("description")
+            addProperty("id", "msg_reminder")
+            obj("metadata")!!.addProperty("reminder", true)
+        }
+        val compaction = Json.obj("id" to "msg_compact", "type" to "compaction", "status" to "completed",
+            "reason" to "auto", "summary" to "Waiting", "time" to Json.obj("created" to 2))
+        val adapter = native { _, path, _, _ -> when {
+            path.endsWith("/inbox") -> Json.obj("data" to emptyList<String>())
+            "cursor=older" in path -> Json.obj("data" to listOf(compaction, kickoff()))
+            else -> Json.obj("data" to listOf(assistant(), reminder), "cursor" to Json.obj("next" to "older"))
+        } }
+        val messages = adapter.request("GET", "/session/ses_one/message?limit=2", null, RequestOptions()).data!!.asJsonArray
+        assertEquals(2, messages.size())
+        assertEquals("msg_reminder", messages[0].asObjectOrNull().obj("info").str("id"))
+        assertEquals(0, messages[0].asObjectOrNull().arr("parts")!!.size())
+        assertEquals("msg_goal", messages[1].asObjectOrNull().obj("info").str("parentID"))
+    }
+
     @Test fun `goal inspection is scoped read-only RPC with strict public route allowlisting`() {
         val calls = mutableListOf<String>()
         val adapter = native { method, path, body, options ->

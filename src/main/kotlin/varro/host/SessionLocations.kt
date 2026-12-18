@@ -123,11 +123,13 @@ class SessionLocations(
             roots().any { WorkspacePaths.isSame(it, grant.root) }
     }
 
-    private fun gitWorktrees(projectID: String, root: String, cancelled: () -> Boolean): Set<String> {
+    internal fun invalidateWorktrees() = inventories.clear()
+
+    internal fun gitWorktrees(projectID: String, root: String, cancelled: () -> Boolean, bounded: RequestOptions? = null): Set<String> {
         val key = listOf(connectionKey(), projectID, WorkspacePaths.normalizeIdentity(root))
         val inventory = inventories.compute(key) { _, previous ->
             if (previous != null && previous.expires > nanoTime()) previous else {
-                val value = read("/experimental/worktree?projectID=${encode(projectID)}", options(root, cancelled))
+                val value = read("/experimental/worktree?projectID=${encode(projectID)}", bounded ?: options(root, cancelled))
                     .asArrayOrNull() ?: error("Malformed project worktree inventory")
                 Inventory(nanoTime() + TimeUnit.SECONDS.toNanos(5), value.mapNotNull {
                     val info = it.asObjectOrNull()

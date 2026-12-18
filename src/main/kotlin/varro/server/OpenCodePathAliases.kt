@@ -60,6 +60,9 @@ internal class OpenCodePathAliases(
     @Synchronized fun fromServer(value: JsonElement?): JsonElement? =
         if (!enabled() || aliases.isEmpty()) value else mapStrings(value) { text, _ -> replaceRoot(text, false) }
 
+    @Synchronized fun fromServerDirectory(directory: String): String =
+        if (enabled()) replaceRoot(directory, false) else directory
+
     private fun replaceRoot(text: String, toServer: Boolean): String {
         // Rewrite whole single-line path values only, never multiline tool output.
         if (!text.startsWith('/') || '\n' in text) return text

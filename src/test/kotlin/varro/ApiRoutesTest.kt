@@ -11,6 +11,20 @@ import org.junit.Test
  * rather than only through the proxy.
  */
 class ApiRoutesTest {
+    @Test fun `history options and search continuations stay scoped and never accept backend cursors`() {
+        val scope = "${ApiRoutes.Endpoints.SESSION_HISTORY_SCOPE}?directory=/repo"
+        val search = "/session?limit=5&roots=true&search=*&directory=/repo"
+        assertTrue(ApiRoutes.isAllowed("GET", "$scope&options=true&older=true"))
+        assertTrue(ApiRoutes.isAllowed("GET", "$search&continuation=10"))
+        assertFalse(ApiRoutes.isAllowed("POST", "$scope&options=true"))
+        for (extra in listOf("older=true", "directory=/other", "options=false", "options=true&older=1", "options=true&options=true"))
+            assertFalse(ApiRoutes.isAllowed("GET", "$scope&$extra"))
+        for (extra in listOf("cursor=raw", "continuation=0", "continuation=-1", "continuation=1&continuation=2", "projectID=other"))
+            assertFalse(ApiRoutes.isAllowed("GET", "$search&$extra"))
+        assertFalse(ApiRoutes.isAllowed("GET", "${search.replace("*", "text")}&continuation=1"))
+        assertFalse(ApiRoutes.isAllowed("GET", "${search.substringBefore("&directory")}&continuation=1"))
+    }
+
 
     @Test fun `session location is a scoped read with no arbitrary inventory access`() {
         val path = "/varro/session/ses_fixture/location"

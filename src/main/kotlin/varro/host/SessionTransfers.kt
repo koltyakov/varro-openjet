@@ -137,14 +137,15 @@ class SessionTransfers(
     }
 
     /** Include hidden metadata so stale pages and active history reads cannot restore a visible link. */
-    @Synchronized fun merge(sessions: JsonArray, request: ApiRoutes.Request): JsonArray {
+    @Synchronized fun merge(sessions: JsonArray, request: ApiRoutes.Request, scopeSearch: Boolean = false): JsonArray {
         val merged = sessions.mapNotNull { it.asObjectOrNull() }.associateByTo(linkedMapOf()) { it.str("id") }
         val search = request.query["search"]?.firstOrNull()
         list(includeHidden = true, directory = request.query["directory"]?.firstOrNull()).forEach { session ->
-            if (search != null && !session.str("title").orEmpty().contains(search, ignoreCase = true)) return@forEach
+            if (!scopeSearch && search != null && !session.str("title").orEmpty().contains(search, ignoreCase = true)) return@forEach
             if (request.query["roots"]?.firstOrNull() == "true" && session.text("parentID") != null) return@forEach
             val id = session.str("id")!!
             val current = merged[id]
+            if (scopeSearch && current == null) return@forEach
             if (current == null) merged[id] = session else current.add("transfer", session.get("transfer"))
         }
         return Json.array(merged.values)

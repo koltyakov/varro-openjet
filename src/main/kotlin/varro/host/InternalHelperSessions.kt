@@ -5,8 +5,10 @@ import varro.protocol.*
 
 /** Recognize server-side helpers from other Varro hosts, including older completion helpers. */
 internal object InternalHelperSessions {
+    val kinds = setOf("permission-judge", "commit-message", "prompt-completion", "session-title")
+
     fun isHidden(session: JsonObject): Boolean {
-        if (session.obj("metadata").str("varroInternal") in setOf("permission-judge", "commit-message", "prompt-completion", "session-title")) return true
+        if (session.obj("metadata").str("varroInternal") in kinds) return true
         val title = session.str("title").orEmpty()
         val named = title.startsWith("Varro prompt completion: ") || title.startsWith("Varro permission judge: ") || title.startsWith("Varro session title fallback: ") ||
             title.removePrefix("Varro commit message: ").takeIf { title.startsWith("Varro commit message: ") }?.matches(Regex("[1-9][0-9]*")) == true

@@ -10,6 +10,31 @@ import varro.store.VarroStore
 
 class OpenCodeV2ArchiveTest {
     @JvmField @Rule val temporary = TemporaryFolder()
+
+    @Test fun `history inventory counts raw rows and applies project filters before reading annotations`() {
+        val state = OpenCodeV2SessionState(temporary.newFolder().toPath())
+        val row = Json.obj("id" to "ses_one", "projectID" to "prj_repo", "title" to "Private",
+            "location" to Json.obj("directory" to "/repo/app"), "metadata" to Json.obj("varroInternal" to "permission-judge"))
+        val adapter = OpenCodeV2Adapter({ _, path, _, _ -> OpenCodeResponse(when {
+            path.startsWith("/api/location?") -> Json.obj("project" to Json.obj("id" to "prj_repo"))
+            else -> {
+                assertTrue(path, path.contains("project=prj_repo") && !path.contains("directory="))
+                Json.obj("data" to listOf(row), "cursor" to Json.obj("next" to "older"))
+            }
+        }) }, state)
+        val options = RequestOptions(directory = "/repo", captureNextCursor = true, sessionDirectoriesOnly = true)
+        val inventory = adapter.request("GET", "/session?scope=project&limit=2", null, options)
+        assertNull(inventory.nextCursor)
+        val candidate = inventory.data!!.asJsonArray.single().asJsonObject
+        assertEquals("/repo/app", candidate.str("directory"))
+        assertEquals(row.get("metadata"), candidate.get("metadata"))
+        assertFalse(candidate.has("title"))
+        val filtered = options.copy(sessionDirectoriesOnly = false, sessionProjectID = "prj_repo", sessionDirectoryFilter = { _, _ -> false })
+        val full = adapter.request("GET", "/experimental/session?limit=1", null, filtered)
+        assertEquals(0, full.data!!.asJsonArray.size())
+        assertEquals("older", full.nextCursor)
+        assertNull(adapter.request("GET", "/experimental/session?limit=2", null, filtered).nextCursor)
+    }
     private fun spec(native: Boolean) = Json.obj("paths" to Json.obj("/api/session/{sessionID}" to Json.obj("patch" to Json.obj(
         "requestBody" to Json.obj("content" to Json.obj("application/json" to Json.obj("schema" to Json.obj(
             "properties" to if (native) Json.obj("archived" to Json.obj("type" to "boolean")) else Json.obj()))))))))

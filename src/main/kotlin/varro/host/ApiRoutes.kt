@@ -199,6 +199,8 @@ object ApiRoutes {
     private fun Request.filteredSessionQuery(): Boolean =
         positiveInteger("limit") && query["roots"]?.singleOrNull() == "true" &&
             ((withOptionalDirectory("limit", "search", "roots") && singleRequired("search")) ||
+                (onlyQuery("limit", "search", "roots", "directory", "continuation") &&
+                    singleRequired("directory") && query["search"]?.singleOrNull() == "*" && positiveInteger("continuation")) ||
                 (withOptionalDirectory("limit", "archivedOnly", "roots") && query["archivedOnly"]?.singleOrNull() == "true"))
 
     private fun methodsNoQuery(vararg methods: String): (Request, Map<String, String>) -> Boolean =
@@ -275,9 +277,11 @@ object ApiRoutes {
             request.method == "POST" && request.optionalDirectory()
         },
         route(Endpoints.SESSION_HISTORY_SCOPE) { request, _ ->
-            (request.method == "GET" || request.method == "POST") &&
-                request.onlyQuery("directory") &&
-                request.required("directory")
+            request.method in setOf("GET", "POST") && request.singleRequired("directory") &&
+                (request.onlyQuery("directory") ||
+                    (request.method == "GET" && request.onlyQuery("directory", "options", "older") &&
+                        request.query["options"]?.singleOrNull() == "true" &&
+                        ("older" !in request.query || request.query["older"]?.singleOrNull() == "true")))
         },
         route(Endpoints.OPENCODE_CONFIG, methodsNoQuery("GET")),
         route(Endpoints.OPENCODE_CONFIG_MODEL_ROUTING, methodsNoQuery("POST")),

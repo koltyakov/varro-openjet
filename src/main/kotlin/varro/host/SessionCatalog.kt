@@ -20,7 +20,7 @@ import java.util.concurrent.TimeUnit
  * - `directory`: exact roots only, as before.
  * - `descendants`: sessions in folders nested inside an open root.
  * - `project`: for a Git root, every session of its OpenCode project, including project
- *   worktrees outside the root, plus nested folders. A non-Git root falls back to `descendants`.
+ *   worktrees outside the root. A non-Git root falls back to `descendants`.
  *
  * Several IDE windows can admit the same session, so [CatalogOwners] gives each session to one
  * window: the most specific claim wins, an exact root above a containing root above a project
@@ -100,6 +100,13 @@ class SessionCatalog(
         return cached.projectID?.takeIf { cached.connection == connection() && nanoTime() - cached.expires < 0 }
     }
 
+    /** Reuse metadata fetched for a bounded search without performing a second, unbounded lookup. */
+    internal fun rememberProject(root: String, project: JsonObject) {
+        val identity = WorkspacePaths.normalizeIdentity(root) ?: return
+        val id = project.text("id")?.takeIf { project.str("vcs") == "git" && it != "global" }
+        projects[identity] = CachedProject(connection(), id, nanoTime() + TimeUnit.MILLISECONDS.toNanos(PROJECT_TTL_MS))
+    }
+
     private fun needsProject(root: String): Boolean {
         if (scope() != "project") return false
         val cached = projects[WorkspacePaths.normalizeIdentity(root) ?: return false] ?: return true
@@ -147,6 +154,7 @@ class SessionCatalog(
         when {
             WorkspacePaths.isSame(directory, scope.root) -> EXACT_CLAIM
             scope is Exact -> null
+            scope is Project && projectID != null && projectID != scope.projectID -> null
             within != null -> depth(scope.root)
             scope is Project && projectID != null && projectID == scope.projectID -> PROJECT_CLAIM
             else -> null

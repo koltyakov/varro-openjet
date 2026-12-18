@@ -166,6 +166,21 @@ class OpenCodeV2MovedSubagentIntegrationTest {
         val packageSession = server.session(packageFolder, "Package fixture")
         val foreignSession = server.session(server.other.toString(), "Unrelated fixture")
 
+        val history = project.proxy()
+        val directory = java.net.URLEncoder.encode(origin, Charsets.UTF_8)
+        val scope = "/varro/session-history-scope?directory=$directory"
+        val selection = history.send("GET", scope).asObjectOrNull()
+        assertEquals("project", selection.str("scope"))
+        assertNotNull(selection.text("projectID"))
+        assertEquals(Json.obj("nested" to true, "worktree" to true), history.send("GET", "$scope&options=true"))
+        val wildcard = "/session?limit=10&directory=$directory&roots=true&search=*"
+        val otherTrees = history.send("GET", wildcard).asObjectOrNull().arr("items")!!
+        assertEquals(treeSession, otherTrees.single().asObjectOrNull().text("id"))
+        assertEquals(true, otherTrees.single().asObjectOrNull().bool("isGitWorktree"))
+        history.send("POST", scope, Json.obj("scope" to "descendants"))
+        assertEquals(nestedSession, history.send("GET", wildcard).asObjectOrNull().arr("items")!!.single().asObjectOrNull().text("id"))
+        history.send("POST", scope, Json.obj("scope" to "project"))
+
         // OpenCode lists sessions by exact directory, so the scoped catalog reads the server-wide list.
         val page = project.proxy().send("GET", "/session?limit=100")!!.asJsonObject.arr("items")!!.map { it.asJsonObject.str("id") }.toSet()
         val names = mapOf(rootSession to "root", nestedSession to "nested", treeSession to "tree", packageSession to "package", foreignSession to "foreign")

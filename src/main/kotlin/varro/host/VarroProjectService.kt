@@ -127,9 +127,9 @@ class VarroProjectService(private val project: Project) : Disposable {
             options = varro.server.RequestOptions(unscoped = true)).data },
         publish = { payload ->
             broadcast("session/transferred", payload)
-            broadcast("session/catalog-invalidated")
+            historyChanged(false)
         },
-        invalidateCatalog = { broadcast("session/catalog-invalidated") },
+        invalidateCatalog = { historyChanged(false) },
         authorizeWorktree = sessionLocations::authorizeTransferred,
         knownWorktree = sessionLocations::knownTransferred,
     )
@@ -460,6 +460,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             catalog = sessionCatalog,
             openContextInspector = ::openContextInspector,
             onPromptRequested = quotaContinuations::cancelSession,
+            historyChanged = ::historyChanged,
         )
         panels.add(host)
         Disposer.register(host) {
@@ -476,6 +477,11 @@ class VarroProjectService(private val project: Project) : Disposable {
         broadcastEditorTabs()
         host.reload()
         return host
+    }
+
+    private fun historyChanged(scopeChanged: Boolean) {
+        proxies.values.forEach { it.history.clear(scopeChanged) }
+        broadcast("session/catalog-invalidated")
     }
 
     private fun broadcast(type: String, payload: Any? = Unit) =
@@ -670,6 +676,14 @@ class VarroProjectService(private val project: Project) : Disposable {
             }
             return
         }
+        // A new checkout can populate an option before this window is allowed to receive its events.
+        if (parsed.type == "session.created") {
+            val info = parsed.properties.obj("info")
+            val directory = info.text("directory")
+            if (directory != null && info.text("parentID") == null) proxies.forEach { (host, proxy) ->
+                if (proxy.history.created(directory, info.text("projectID"))) host.post("session/history-options-invalidated")
+            }
+        }
         // Another IDE window owns other directories unless this project retains the conversation
         // or its catalog owns the session; forwarding others would list sessions it cannot act on.
         if ((project.guessProjectDir()?.path ?: project.basePath) == null) eventRouter.deliverOwned(parsed)
@@ -733,6 +747,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         if (parsed.type == "server.connected") streamingToolContent.clear()
         if (parsed.type == "session.deleted") (info.text("id") ?: sessionId)?.let { id ->
             // After routing, so a deleted subagent's event still reaches the view that lists it.
+            proxies.values.forEach { it.history.deleted(id) }
             sessionGrants.forget(id)
             sessionCatalog.forget(id)
         }

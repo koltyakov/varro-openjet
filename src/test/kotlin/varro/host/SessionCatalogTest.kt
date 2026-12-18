@@ -61,6 +61,7 @@ class SessionCatalogTest {
         window.catalog.loadProjects()
         assertEquals(SessionCatalog.PROJECT_CLAIM, window.catalog.claim("/worktrees/feature", "prj_repo"))
         assertNull(window.catalog.claim("/worktrees/other", "prj_other"))
+        assertNull(window.catalog.claim("/repo/nested", "prj_other"))
         assertNull(window.catalog.claim("/worktrees/feature", null))
         window.catalog.loadProjects()
         assertEquals(listOf("/repo"), window.projectReads)

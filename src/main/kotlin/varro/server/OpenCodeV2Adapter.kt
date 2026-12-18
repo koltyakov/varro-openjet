@@ -252,10 +252,30 @@ internal class OpenCodeV2Adapter(
                 val params = query.filterKeys { it in setOf("limit", "search", "parentID", "cursor", "order") }.toMutableMap()
                 // Legacy archived=true means *include* archived rows, unlike the native filter.
                 if (query["archivedOnly"] == "true" && capabilities(options).sessionArchiving) params["archived"] = "true"
-                if (route == "/session" && directory != null) params["directory"] = directory
+                val project = options.sessionProjectID ?: if (query["scope"] == "project" && directory != null)
+                    raw("GET", scoped("/api/location")).asObjectOrNull().obj("project").text("id") else null
+                if (project != null) params["project"] = project
+                else if (route == "/session" && directory != null) params["directory"] = directory
                 if (query["roots"] == "true") params["parentID"] = "null"
                 val response = raw("GET", withQuery("/api/session", params)).asObjectOrNull() ?: error("Invalid OpenCode v2 session list")
-                return OpenCodeResponse(Json.array(objects(response.get("data")).map { session(it, options) }), if (options.captureNextCursor) response.obj("cursor").str("next") else null)
+                val rows = response.arr("data") ?: error("Invalid OpenCode v2 session list")
+                val filter = options.sessionDirectoryFilter
+                val inventory = options.sessionDirectoriesOnly
+                // A short native page can still have a cursor. A full page filtered to zero must advance.
+                val end = (inventory || filter != null) && rows.size() < (params["limit"]?.toIntOrNull() ?: 0)
+                val next = if (options.captureNextCursor && !end) response.obj("cursor").str("next") else null
+                val items = rows.mapNotNull { row ->
+                    options.checkCancelled()
+                    val value = row.asObjectOrNull() ?: error("Invalid OpenCode v2 session")
+                    val folder = value.obj("location").text("directory")
+                    when {
+                        inventory -> Json.obj("id" to value.get("id"), "directory" to folder, "projectID" to value.get("projectID"),
+                            "parentID" to value.get("parentID"), "metadata" to value.get("metadata"))
+                        filter != null && (folder == null || !filter(folder, value.text("projectID"))) -> null
+                        else -> session(value, options)
+                    }
+                }
+                return OpenCodeResponse(Json.array(items), next)
             } else if (method == "POST") {
                 val payload = Json.obj("title" to input.get("title"), "id" to input.get("id"), "metadata" to input.get("metadata"),
                     "model" to OpenCodeV2Projection.modelRef(input.get("model")), "agent" to input.get("agent"),

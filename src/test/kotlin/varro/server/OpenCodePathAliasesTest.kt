@@ -71,7 +71,9 @@ class OpenCodePathAliasesTest {
         assertEquals(logical, aliases.toServerDirectory(logical))
         enabled = true
         assertEquals(physical, aliases.toServerDirectory(logical))
+        assertEquals("$logical/docs", aliases.fromServerDirectory("$physical/docs"))
         enabled = false
+        assertEquals("$physical/docs", aliases.fromServerDirectory("$physical/docs"))
         val input = Json.obj("directory" to physical)
         assertSame(input, aliases.fromServer(input))
         assertEquals(logical, aliases.toServerDirectory(logical))
