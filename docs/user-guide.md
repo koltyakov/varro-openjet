@@ -1,0 +1,197 @@
+# OpenJet user guide
+
+For installation and your first chat, see [Getting started](../README.md#getting-started). Open **Settings > Tools > Varro** in your IDE to find the settings mentioned below.
+
+- [Chat and shortcuts](#chat-and-shortcuts)
+- [Files and database context](#files-and-database-context)
+- [Git changes](#git-changes)
+- [Sessions and worktrees](#sessions-and-worktrees)
+- [Background processes and schedules](#background-processes-and-schedules)
+- [Permissions](#permissions)
+- [MCP servers and skills](#mcp-servers-and-skills)
+- [Provider limits and usage](#provider-limits-and-usage)
+- [Network and credentials](#network-and-credentials)
+- [OpenCode server](#opencode-server)
+
+## Chat and shortcuts
+
+Chat in the tool window or an editor tab. To detach a chat, choose **Open in Window** on IDE 2026.1 or later. On older IDEs, drag an editor tab into a separate window. Your draft follows you when you switch sessions. Each view and workspace keeps a separate draft.
+
+Select a suggestion in an empty chat to start an editable draft. Suggestions use the current file, project markers and local Git status.
+
+### While the agent is working
+
+| To | Use |
+| --- | --- |
+| Queue a message for the next turn | **Enter** or **Send** |
+| Give the agent instructions for the current turn | **Ctrl+Enter** or **Cmd+Enter** on macOS |
+| Ask a side question without interrupting the turn | `/btw` on OpenCode V2 |
+
+Set **Chat > Enter while working** to `steer` to swap the first two actions. Both shortcuts queue the message if approval is pending or you change the agent, model or reasoning level.
+
+`/btw` accepts up to 8,000 characters. The question, captured file context and previous answers have a combined limit of 128,000 characters.
+
+### Models and agents
+
+Choose a model and agent in chat. **New Chat** remembers your last model for each agent. Pin an agent to keep it at the top across chat views.
+
+With five or more visible primary or `all` agents, the picker groups them by folder. Search by name, description, provider or model.
+
+To share model preferences across JetBrains IDEs, open **Shared OpenJet settings** and choose **Use this IDE's settings to initialize sharing**. Appearance and session selections stay local.
+
+### Reading replies
+
+- Hold **Ctrl**, or **Cmd** on macOS, and scroll over an answer to jump to its start or end. Turn this gesture off under **Chat** if you use it for zoom.
+- To fold finished file edits into **Explored** while a turn runs, enable **Chat > Group finished edits in Explored during the running turn**.
+- Follow a local HTML link such as `report.html#results` to preview that section in the IDE.
+
+### Dictation
+
+Start Hex with control CLI support or [Handy](https://github.com/cjpais/Handy). Click the microphone in chat to start or stop dictation. Right-click to cancel. Disable Handy's **Auto Submit** to review text before sending.
+
+Varro looks in standard installation locations and on `PATH`. If both apps are running, Varro uses Hex. Dictation is unavailable on remote IDE hosts.
+
+## Files and database context
+
+Varro attaches the active file or selection automatically. IDE problems are off by default. Change either option under **Chat**. To include other files, drop them into chat or choose **Add to Varro Context** in the editor or Project view.
+
+On OpenCode V2, click the context meter to see token usage and which categories take up the most space.
+
+With Database Tools installed, you can attach table metadata, SQL and selected rows. Choose **Add to Varro Context** in a result grid to save a snapshot, drag tables from Database Explorer into chat or type `@` to search tables. Varro uses data already loaded in the IDE and excludes connection URLs and credentials.
+
+## Git changes
+
+Choose **Tools > Varro > Walk Through Changes with Varro** or use **Find Action**. On OpenCode V2, Varro can suggest a reading order for staged, unstaged or all uncommitted changes in a Markdown walkthrough.
+
+Select **Use for reviews** in **Models** to assign a walkthrough model. Otherwise, Varro uses the sidebar chat's model and reasoning level. Walkthroughs run only on request. Varro checks the diff size before sending anything and rejects oversized diffs.
+
+In V2 Claude Agent chats, shell steps separate changed files named in the command from other files changed during the step. Expand a file to see its diff when local OpenCode snapshots are available. An attached server shows paths only.
+
+Use the commit toolbar to generate a commit message. This leaves staging and committing to you.
+
+## Sessions and worktrees
+
+- Choose **Mark as ToDo** in the session menu to flag a chat for later. The next prompt or deletion clears the mark.
+- Reading a reply in one project window clears its unread marker in the other windows.
+- Expand **Archive** to browse archived chats. It appears when the selected scope has archived chats.
+- Restore deleted sessions from the recycle bin for up to seven days.
+
+Choose **Nested** to include subfolders or **Worktree** to group chats by Git checkout. Search for `*` on its own to show only subfolders or only other worktrees. The picker appears when another scope has chats or there is older history to check.
+
+Use the group menu to archive all chats in a folder or worktree. On OpenCode V2, **Remove worktree…** archives the chats and removes the clean worktree. Varro keeps worktrees with uncommitted changes or running chats, and any worktree open in this project.
+
+## Background processes and schedules
+
+**Stop** in chat leaves persistent shells running. Choose **Wait for completion** to make the chat wait for a process, even after a reload. **Stop process** stops only the selected process, including a service. On OpenCode V2 2.4.0 or later, OpenJet cancels the running job so the agent can tell a manual stop from a shell failure.
+
+Under **Notifications**, enable desktop alerts or a sound when a process the chat is waiting for may be stuck. Alerts are off by default and leave the process running.
+
+### Schedules
+
+Open **Tools > Varro > Show OpenCode Schedules** or click the schedule count in chat. OpenCode runs the schedules. The dialog lets you manage existing schedules only.
+
+- On V2 2.3.1 or later, view schedules, filter by project and inspect output. The list shows the last run separately from the current status.
+- Pause or resume timer schedules and delete paused or completed jobs.
+- On V2 2.4.5 or later, choose **Run now** to start a timer schedule immediately.
+
+## Permissions
+
+Set rules for a session or project in **Permissions**. Varro starts in `auto` mode. Choose `default` to follow OpenCode's rules or `full` to allow actions without confirmation.
+
+Under **Permissions > Decision model**, select a direct TypeSafe Jev route such as `typesafe/jev-latest` or an OpenCode-hosted decision model for automatic reviews. The reviewer receives permission details and prior rejection feedback. If the reviewer fails, the chat model reviews the request.
+
+- Enable **Show review dots next to Auto approve** to see which requests the reviewer checked this turn. Hover over a dot for details.
+- Under **Rejected-permission guidance**, keep the built-in instructions, write your own or omit them.
+
+## MCP servers and skills
+
+Use `/mcp` or `/mcps` to select MCP servers for a chat. To add one, open **Manage Varro MCPs** in the tool-window menu and choose global or project scope. Describe the server in a setup chat or paste a JSON or JSONC snippet. Imports preserve existing servers, comments and unrelated settings.
+
+For OAuth-enabled remote servers, you can sign in, sign out or switch accounts. Attached servers cannot open or edit local configuration.
+
+### Skills
+
+Open **Manage Varro Skills** in the tool-window menu to see the skills OpenCode discovered. Turn them on or off for **Global** or **This project**. Turning a skill off adds a `skill` deny rule to OpenCode's permissions. **Use global** removes the project rule.
+
+Start a setup chat in skill settings to install a skill. Project skills go in `.opencode/skills`. Global skills go in `skills` in your OpenCode config directory. The chat remembers the target on subsequent turns.
+
+## Provider limits and usage
+
+Quota badges show remaining allowances and reset times when available. Supported providers include Anthropic/Claude Code, OpenAI Codex, GitHub Copilot, OpenRouter, Gemini, Antigravity, Ollama Cloud, OpenCode Go, Z.ai, MiniMax, Kimi and xAI. Availability depends on the provider and account type.
+
+### Status bar quotas
+
+Pin providers in the chat provider list to see remaining quotas in the IDE status bar, even with chat closed. You can give each provider a custom display name. Under **Usage and Limits > Pinned provider quotas**, show all providers at once or rotate every 15 seconds.
+
+The status bar skips providers already selected in visible chats. Hover to see the remaining pinned providers. Quotas refresh every two minutes without running model inference.
+
+Anthropic's weekly Fable allowance appears in the limits popup but not in inline or status-bar summaries. Claude Code logins also report their Pro or Max plan.
+
+Claude Agent's limits popup includes saved full, Fable, weekly and 5-hour reset grants when the usage API reports them. OpenJet does not redeem reset grants.
+
+### Continue after a quota reset
+
+If a quota error includes a reset time, choose **Continue at reset** to resume that chat once. This can consume paid tokens or subscription quota. Varro uses the same model, reasoning and agent. New activity, changing the selection or cancelling the request clears the automatic continuation.
+
+Keep the project open and connected. Varro checks for overdue requests after reconnecting. It records each continuation as used before sending, so a crash or missing response won't trigger a duplicate.
+
+### Usage reports
+
+Open usage reports from the tool-window menu to see prompt counts, tokens, cache usage and assistant duration by provider and model. For a single conversation, open the report from the chat context popup. It covers the root session and all nested sessions, grouped by model and session.
+
+- **Yesterday** covers the previous local calendar day, including daylight-saving transitions.
+- **Input** includes cache writes. Enable **Usage and Limits > Show cache write tokens in usage reports** for a separate column.
+- **Unattributed usage** includes V2 auxiliary generation, titles and compaction.
+- **Undated usage** covers totals without a retained dated record. These do not count as extra user prompts.
+
+V2 subagent task cards show recorded usage for each delivered follow-up. Prompts delivered together share an interval. Missing usage and truncated history are marked unavailable or incomplete, not counted as zero; compaction stays in session totals.
+
+Use **Tools > Varro** to export all-time usage as CSV, clean up old sessions or compact the database offline. Cleanup requires confirmation, preserves usage and can save parent transcripts. See [session cleanup and usage export](session-cleanup.md) for archive locations, safeguards and limits.
+
+## Network and credentials
+
+OpenCode sends your request and attached context to the selected provider. Varro checks quotas directly with providers. Credentials stay in the IDE host, outside the chat webview.
+
+By default, Varro asks before loading remote images in Markdown. Loading an image contacts its server from the IDE host. Change this under **Remote Markdown images** in settings.
+
+### Chat titles and prompt completion
+
+If OpenCode leaves a chat untitled or gives a new screenshot chat a generic name like "Check this", Varro can ask the model for a more specific title. For screenshots, this extra request uses the chat model and the opening images. To turn it off, clear **Settings > Tools > Varro > Agents > Generate a fallback title for untitled sessions**.
+
+Choose **Use for prompt completion** in the Models menu to send your unfinished draft and recent chat directly to the provider for suggestions. This requires V2 and a model with an API key. OAuth subscriptions are unsupported. Press **Tab** to accept a suggestion or **Escape** to dismiss it.
+
+### Follow-up suggestions
+
+After a Build response, Varro sends the current request and final answer to a model to suggest next steps. This extra request may consume paid tokens or subscription quota. Suggestions are on by default when V2 supports stateless generation. To turn them off, clear **Utilities > Suggest follow-up actions after Build responses**.
+
+Varro uses the session's model and reasoning unless you assign **Use for follow-ups** in Models.
+
+- Hover over a suggestion to preview its prompt. Click to send it without changing your permissions, draft or attachments.
+- Use the action menu to copy the prompt, queue it paused for review or run it in a background fork. The link to that chat survives a reload.
+- Choose **All** to send two or more compatible suggestions as one request.
+
+### Prompt cache warnings
+
+The composer warns when an idle session's prompt cache has likely expired and its context holds at least 300,000 tokens. Change the threshold under **Usage and Limits > Expired prompt cache warning**, or set it to 0 to turn the warning off. Cache estimates use provider defaults, model `cache.ttl`, and observations from real requests. OpenJet no longer sends keep-alives or edits OpenCode's `warming` setting. An existing `warming` value in OpenCode's config still applies. See upstream's [prompt cache lifetimes](https://github.com/koltyakov/varro/blob/main/docs/usage.md#prompt-cache-lifetimes).
+
+### Prompt tracing
+
+**Utilities > Trace auxiliary inference prompts** is off by default. It adds a `VARRO_TRACE_V1` line with purpose and session identifiers, or a workspace hash, for compatible accounting proxies. The proxy must strip the line before inference; otherwise the model receives it. Tracing does not enable inference or change permissions.
+
+## OpenCode server
+
+Varro looks for OpenCode on `PATH` and reuses a local service or starts one as needed. You can set the CLI path, port and startup policy in **Settings > Tools > Varro**. Automatic CLI updates are on by default for Varro-managed servers.
+
+When Varro starts a managed V2 server, it sets web search to `random` only if you have no configuration or saved preference. It respects explicit choices, including `false`, and leaves external servers and reused services unchanged.
+
+### Automatic restarts
+
+If a managed server crashes, Varro shares the restart count across open windows. After three quick relaunches, it shows the failure in chat and waits longer between attempts. If you disable automatic restarts, a window can still reconnect to a replacement started elsewhere.
+
+### Outdated services
+
+Varro warns when a separate terminal or desktop OpenCode service shares its default database and is older than the installed CLI. **About** lists the service even with warnings disabled.
+
+Choose **Tools > Varro > Stop Outdated OpenCode Service** to see the version and process ID. **Stop server** checks that the displayed process still owns the listener, belongs to you and is idle. It skips the connected server.
+
+For connection errors, see [Troubleshooting](troubleshooting.md#server-does-not-start-or-connect).

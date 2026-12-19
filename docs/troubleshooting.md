@@ -80,7 +80,7 @@ If the browser opens but remains blank, use **Open Varro Developer Tools** from 
 
 Chat and quota polling use different paths. Chat goes through OpenCode; quota polling runs in the Kotlin host and contacts provider endpoints directly. A working chat connection does not establish that quota polling has credentials or network access.
 
-- Confirm that the provider supports quota reporting. See [provider limits and usage](../README.md#provider-limits-and-usage) for the supported adapters.
+- Confirm that the provider supports quota reporting. See [provider limits and usage](user-guide.md#provider-limits-and-usage) for the supported adapters.
 - Check the provider's existing login or API-key configuration. Supported adapters can refresh OAuth tokens, but invalid or revoked credentials need a new login.
 - Managed/local V2 quota polling reads `opencode.db` read-only, not V1's `auth.json`. The IDE must use the same `OPENCODE_DB` or `XDG_DATA_HOME` as OpenCode. Credentials are selected by active status, then newest creation time and ID. OpenCode manages V2 OAuth rotation.
 - Attach-only V2 supports OpenAI subscription quotas through the connected server's authenticated `/api/credential` endpoint. Only its active OpenAI OAuth account is used. An unavailable endpoint, inactive account or API-key login cannot fall back to the IDE's database, local Codex login or environment tokens. Other attached providers and V1 remain unsupported.
