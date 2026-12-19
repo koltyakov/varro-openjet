@@ -330,6 +330,9 @@ object ApiRoutes {
         route("${Endpoints.SESSION}/:id/location") { request, _ ->
             request.method == "GET" && request.optionalDirectory()
         },
+        route("${Endpoints.SESSION}/:id/worktree") { request, _ ->
+            request.method == "DELETE" && request.optionalDirectory()
+        },
         route("${Endpoints.SESSION}/:id/followups") { request, _ ->
             request.method == "POST" && request.optionalDirectory()
         },

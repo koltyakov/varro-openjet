@@ -51,6 +51,32 @@ class OpenCodeV2Test {
         assertEquals(listOf("/api/project", "/api/worktree?projectID=project%2Fone"), calls)
     }
 
+    @Test fun `worktree removal never forces and refresh reconciles through the native worktree API`() {
+        val calls = mutableListOf<Triple<String, String, JsonElement?>>()
+        val native = adapter { method, path, body -> calls += Triple(method, path, body); null }
+        val options = RequestOptions(directory = "/repo")
+        assertEquals(true, native.request("DELETE", "/experimental/worktree?projectID=project%2F1",
+            Json.obj("directory" to "/worktrees/feature"), options).data!!.asBoolean)
+        assertEquals(true, native.request("POST", "/experimental/worktree/refresh?projectID=project%2F1",
+            Json.obj("projectID" to "project/1"), options).data!!.asBoolean)
+        assertEquals(listOf(
+            Triple("DELETE", "/api/worktree", Json.obj("projectID" to "project/1", "directory" to "/worktrees/feature", "force" to false)),
+            Triple("POST", "/api/worktree/refresh", Json.obj("projectID" to "project/1")),
+        ), calls)
+        assertThrows(IllegalStateException::class.java) { native.request("DELETE", "/experimental/worktree", Json.obj("directory" to "/w"), options) }
+        assertThrows(IllegalStateException::class.java) { native.request("DELETE", "/experimental/worktree?projectID=p", Json.obj(), options) }
+        assertThrows(IllegalStateException::class.java) { native.request("POST", "/experimental/worktree/refresh", null, options) }
+        assertEquals(2, calls.size)
+    }
+
+    @Test fun `worktree inventory updates reach the host as known events`() {
+        val projected = OpenCodeV2Events.project(Json.obj("id" to "evt_tree", "type" to "worktree.updated", "created" to 10,
+            "location" to Json.obj("directory" to "/repo"), "data" to Json.obj("projectID" to "git")), Json.obj()).single()
+        assertEquals("worktree.updated", projected.str("type"))
+        assertEquals("git", projected.obj("properties").str("projectID"))
+        assertEquals("worktree.updated", ServerEvents.parse(projected)?.type)
+    }
+
     @Test fun `new durable step events preserve sequence without unknown UI activity`() {
         for (type in listOf("session.step.first-token", "session.step.future")) {
             val projected = OpenCodeV2Events.project(Json.obj("id" to "evt_first", "type" to type,

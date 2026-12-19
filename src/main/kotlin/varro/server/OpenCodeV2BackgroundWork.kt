@@ -12,11 +12,18 @@ internal data class BackgroundWorkSummary(val command: String? = null, val kind:
 /** Keeps sessions busy through background job completion and the follow-up turn. */
 internal class OpenCodeV2BackgroundWork(private val now: () -> Long = System::currentTimeMillis) {
     private data class Shell(val sessionID: String, val directory: String?, val startedAt: Double?, val command: String?, var service: Boolean = false)
-    private data class Waiting(val directory: String?, var endedAt: Long?, var work: BackgroundWorkSummary?)
+    /** [verifyAfter] is set when Waiting relied on a job snapshot older than the turn; a newer one decides. */
+    private data class Waiting(val directory: String?, var endedAt: Long?, var work: BackgroundWorkSummary?, var verifyAfter: Long? = null)
+    /** A stale wait whose status must be re-read in [directory]. */
+    internal data class Verification(val directory: String?)
     private val shells = mutableMapOf<String, Shell>()
     private val mutations = mutableMapOf<String, Long>()
     private val sessionMutations = mutableMapOf<String, Long>()
     private val waiting = mutableMapOf<String, Waiting>()
+    /** Revision of each session's latest execution start. */
+    private val turnStarts = mutableMapOf<String, Long>()
+    /** Stale waits whose status must be re-read; a woken turn can consume the job it waited on. */
+    private val verifications = mutableMapOf<String, Verification>()
     private val stopped = mutableSetOf<String>()
     private data class Jobs(val directory: String?, val version: Long, val items: List<JsonObject>, var serviceIDs: Set<String>)
     private data class Pending(val directory: String?, val startedAt: Double?, val command: String?, val kind: String? = null, val childSessionID: String? = null)
@@ -49,17 +56,36 @@ internal class OpenCodeV2BackgroundWork(private val now: () -> Long = System::cu
         }
         val sessionID = data.str("sessionID") ?: return
         if (type.startsWith("session.execution.") || type.startsWith("session.step.")) sessionMutations[sessionID] = ++revision
+        if (type == "session.execution.started") turnStarts[sessionID] = revision
         if (type == "session.execution.succeeded" || (type == "session.step.ended" && data.str("finish") == "stop")) {
             pending(sessionID).firstOrNull()?.takeIf { sessionID !in stopped }?.let {
                 waiting[sessionID] = Waiting(it.directory, null, leadWork(sessionID))
             }
         }
-        if (type in setOf("session.step.started", "session.execution.failed", "session.execution.interrupted", "session.deleted")) waiting.remove(sessionID)
+        if (type == "session.execution.succeeded") {
+            // The job snapshot predates this turn, so it can still list the job whose result
+            // started the turn. Keep Waiting until a fresh snapshot confirms or clears it.
+            val pending = waiting[sessionID]
+            val native = jobs[sessionID]
+            val turnStart = turnStarts[sessionID]
+            if (pending != null && native != null && turnStart != null && native.version < turnStart) {
+                pending.verifyAfter = revision
+                verifications[sessionID] = Verification(pending.directory)
+            }
+        }
+        if (type in setOf("session.step.started", "session.execution.failed", "session.execution.interrupted", "session.deleted")) {
+            waiting.remove(sessionID)
+            verifications.remove(sessionID)
+        }
         if (type in setOf("session.execution.started", "session.step.started")) stopped.remove(sessionID)
         if (type in setOf("session.execution.failed", "session.execution.interrupted", "session.deleted")) stopped.add(sessionID)
+        if (type == "session.deleted") turnStarts.remove(sessionID)
     }
 
     @Synchronized fun isWaiting(sessionID: String) = waiting.containsKey(sessionID)
+    @Synchronized fun waitingIDs() = waiting.keys.toList()
+    /** Returns, once, where to re-read a session whose Waiting needs verification. */
+    @Synchronized fun takeVerification(sessionID: String) = verifications.remove(sessionID)
     @Synchronized fun hasShell(id: String) = shells.containsKey(id)
     @Synchronized fun shellIDs(sessionID: String) = shells.filterValues { it.sessionID == sessionID && !it.service }.keys.toList()
     @Synchronized fun startedAt(sessionID: String) = pending(sessionID).mapNotNull { it.startedAt }.minOrNull()
@@ -108,11 +134,16 @@ internal class OpenCodeV2BackgroundWork(private val now: () -> Long = System::cu
         for ((id, pending) in waiting.toMap()) {
             if (pending.directory != directory) continue
             if ((sessionMutations[id] ?: 0) > version) continue
+            // A native snapshot taken after the stale wait lists every undelivered job.
+            val verified = nativeJobs != null && pending.verifyAfter?.let { version > it } == true
             if (id in active) waiting.remove(id)
             else if (pending(id).isEmpty()) {
-                if (pending.endedAt == null) pending.endedAt = now()
+                // Recover missed continuation events and server restarts without flashing Worked
+                // during the normal shell-exit -> notification -> execution-start handoff.
+                if (verified) waiting.remove(id)
+                else if (pending.endedAt == null) pending.endedAt = now()
                 else if (now() - pending.endedAt!! >= 2_000) waiting.remove(id)
-            }
+            } else if (verified) pending.verifyAfter = null
         }
         return waiting.keys.toList()
     }
@@ -120,11 +151,13 @@ internal class OpenCodeV2BackgroundWork(private val now: () -> Long = System::cu
     @Synchronized fun clearSession(sessionID: String) {
         sessionMutations[sessionID] = ++revision
         waiting.remove(sessionID)
+        verifications.remove(sessionID)
         stopped.add(sessionID)
     }
 
     @Synchronized fun reset() {
-        shells.clear(); mutations.clear(); sessionMutations.clear(); waiting.clear(); stopped.clear(); jobs.clear(); snapshots.clear(); revision = 0
+        shells.clear(); mutations.clear(); sessionMutations.clear(); waiting.clear(); turnStarts.clear(); verifications.clear()
+        stopped.clear(); jobs.clear(); snapshots.clear(); revision = 0
     }
 
     private fun pending(sessionID: String): List<Pending> {

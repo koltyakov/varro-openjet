@@ -60,6 +60,7 @@ internal class FollowupService(
             val cached = if (existing == null) readCached(key, digest, RequestOptions(
                 deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(generationTimeoutMs),
                 isCancelled = { isCancelled() || !isModelCurrent() },
+                quietFailures = true,
             )) else null
             val cachedResult = cached?.let {
                 if (it.arr("actions")!!.isEmpty || sourceIsCurrent(sessionId, source, readOptions(directory, isCancelled))) it else Followups.empty()
@@ -76,7 +77,8 @@ internal class FollowupService(
                     current.subscribers[subscriber] = isCancelled
                     val started = current
                     executor.submit {
-                        val options = RequestOptions(directory = directory, maxResponseBytes = 512 * 1024,
+                        // Optional inference reports its own outcome. Cancellations and timeouts are not warnings.
+                        val options = RequestOptions(directory = directory, maxResponseBytes = 512 * 1024, quietFailures = true,
                             deadlineNanos = System.nanoTime() + TimeUnit.MILLISECONDS.toNanos(generationTimeoutMs),
                             isCancelled = { started.aborted.get() || !isModelCurrent() ||
                                 synchronized(this) { !started.keepAlive && started.subscribers.values.none { !it() } } })
@@ -213,7 +215,8 @@ internal class FollowupService(
     }
 
     private fun readOptions(directory: String?, isCancelled: () -> Boolean) = RequestOptions(directory = directory,
-        maxResponseBytes = 512 * 1024, deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3), isCancelled = isCancelled)
+        maxResponseBytes = 512 * 1024, deadlineNanos = System.nanoTime() + TimeUnit.SECONDS.toNanos(3), isCancelled = isCancelled,
+        quietFailures = true)
 
     private fun sessionKey(sessionId: String, directory: String?) = hash(Json.array(listOf(WorkspacePaths.normalizeIdentity(directory), sessionId)))
     private fun turnKey(sessionId: String, directory: String?, userMessageId: String) = hash(Json.array(listOf(WorkspacePaths.normalizeIdentity(directory), sessionId, userMessageId)))

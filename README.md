@@ -56,6 +56,7 @@ Open **Settings > Tools > Varro** for server startup, models, fonts and chat opt
 - Hold Ctrl, or Cmd on macOS, and scroll over an answer to jump to its start or end. Turn this gesture off under **Chat** if you use it for zoom.
 - Expand **Archive** in the session list to browse archived chats. The section appears only when there are archived chats in the selected scope.
 - Choose **Nested** to include subfolders or **Worktree** to group chats by Git checkout. Search for `*` on its own to see only subfolders or only other worktrees. The picker appears when another scope has chats or there is older history to check.
+- Group menus can archive a folder's or worktree's chats in bulk. On OpenCode V2, **Remove worktree…** archives a worktree's chats and removes the clean worktree. A worktree with uncommitted changes, running chats, or one open in this project is kept.
 - The active file or selection is attached automatically. IDE problems are off by default. Both have separate toggles under **Chat**.
 - Enable **Permissions > Show review dots next to Auto approve** to see which requests were reviewed this turn. Hover over a dot for details.
 - To fold finished file edits into **Explored** while a turn is running, enable **Chat > Group finished edits in Explored during the running turn**.

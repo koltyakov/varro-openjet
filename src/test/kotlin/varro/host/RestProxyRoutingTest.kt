@@ -441,6 +441,24 @@ class RestProxyRoutingTest {
         assertEquals(9, pages.requested.size)
     }
 
+    @Test fun `worktree inventory updates reload only views that read that project`() {
+        val f = Fixture()
+        val pages = ServerList(listOf(listOf(f.session("root", "/origin"), f.session("linked", "/tree"))))
+        f.historyPages(pages)
+        assertFalse(f.proxy.history.worktreesUpdated("prj_repo"))
+        f.send("GET", "$scopePath&options=true")
+        fun inventories() = f.calls.count { it.path.startsWith("/experimental/worktree") }
+        val reads = pages.requested.size
+        val read = inventories()
+        assertFalse(f.proxy.history.worktreesUpdated("prj_other"))
+        f.send("GET", "$scopePath&options=true")
+        assertEquals(reads, pages.requested.size)
+        assertTrue(f.proxy.history.worktreesUpdated("prj_repo"))
+        f.send("GET", "$scopePath&options=true")
+        assertTrue(pages.requested.size > reads)
+        assertEquals(read + 1, inventories())
+    }
+
     @Test fun `worktree search can pause on sparse pages and resume after creation without adding moved links`() {
         val f = Fixture(scope = "project")
         f.moved()

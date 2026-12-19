@@ -165,7 +165,7 @@ class OpenCodeV2BackgroundProcessTest {
             "/api/session/active" -> Json.obj()
             "/api/shell" -> listOf(shell(command = "npm run dev"))
             else -> shell()
-        })) }, OpenCodeV2SessionState(temporary.newFolder().toPath()), { _, _, _, _ -> BackgroundVerdict(true) }, { _, _ -> changed.countDown() })
+        })) }, OpenCodeV2SessionState(temporary.newFolder().toPath()), { _, _, _, _ -> BackgroundVerdict(true) }, { _, _, _ -> changed.countDown() })
         try {
             native.request("GET", "/session/status", null, RequestOptions())
             assertTrue(changed.await(2, TimeUnit.SECONDS))
@@ -246,7 +246,7 @@ class OpenCodeV2BackgroundProcessTest {
             assertEquals(300L, evidence.long("quietSeconds"))
             assertEquals("Password:", evidence.str("outputTail"))
             BackgroundVerdict(false, "Waiting for stdin")
-        }, { _, _ -> changed.countDown() }, { tree })
+        }, { _, _, _ -> changed.countDown() }, { tree })
         try {
             fun status() = adapter.request("GET", "/session/status", null, options).data.asObjectOrNull().obj("ses_one")
             status()

@@ -59,7 +59,7 @@ object ServerEvents {
         "pty.created", "pty.updated", "pty.exited", "pty.deleted",
         "tui.prompt.append", "tui.command.execute", "tui.toast.show", "tui.session.select",
         "workspace.ready", "workspace.failed", "workspace.status",
-        "worktree.ready", "worktree.failed",
+        "worktree.ready", "worktree.failed", "worktree.updated",
         "session.next.agent.switched", "session.next.model.switched", "session.next.moved",
         "session.next.prompted", "session.next.prompt.admitted", "session.next.context.updated",
         "session.next.synthetic", "session.next.shell.started", "session.next.shell.ended",

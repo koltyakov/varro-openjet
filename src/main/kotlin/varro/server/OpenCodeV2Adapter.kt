@@ -14,9 +14,15 @@ internal class OpenCodeV2Adapter(
     private val wire: (String, String, JsonElement?, RequestOptions) -> OpenCodeResponse,
     private val annotations: OpenCodeV2SessionState = OpenCodeV2SessionState(),
     classifyBackgroundProcess: BackgroundClassifier? = null,
-    private val backgroundChanged: ((String, String?) -> Unit)? = null,
+    /** Publishes a session's status, reading `/session/status` unless a status is given. */
+    private val backgroundChanged: ((String, String?, JsonObject?) -> Unit)? = null,
     private val sampleTree: ((Long) -> List<ProcessSample>?)? = null,
+    /** Runs status refreshes that events request off the event-stream thread. */
+    private val runAsync: (Runnable) -> Unit = { backgroundRefreshes.execute(it) },
+    clock: () -> Long = System::currentTimeMillis,
 ) {
+    /** In-flight stale-wait refreshes per session; their own publication reports the result. */
+    private val verifyingWaits = ConcurrentHashMap<String, Int>()
     private val permissions = ConcurrentHashMap<String, String>()
     private val forms = ConcurrentHashMap<String, JsonObject>()
     private val formResponses = ConcurrentHashMap.newKeySet<String>()
@@ -30,11 +36,12 @@ internal class OpenCodeV2Adapter(
     private fun submissionLock(id: String) = submissions[(id.hashCode() and Int.MAX_VALUE) % submissions.size]
     private data class OAuthAttempt(val integration: String, val id: String, val provider: String, val directory: String?, val paste: Boolean)
     private val oauth = ConcurrentHashMap<String, OAuthAttempt>()
-    private val backgroundWork = OpenCodeV2BackgroundWork()
+    private val backgroundWork = OpenCodeV2BackgroundWork(clock)
     private val backgroundJobs = OpenCodeV2BackgroundJobs()
     private var backgroundGeneration = 0L
     private val backgroundServices = OpenCodeV2BackgroundServices(annotations, backgroundWork, classifyBackgroundProcess,
-        backgroundChanged, if (sampleTree == null) null else ::probeProcess)
+        backgroundChanged?.let { publish -> { id: String, directory: String? -> publish(id, directory, null) } },
+        if (sampleTree == null) null else ::probeProcess)
 
     private fun probeProcess(shell: JsonObject, directory: String?, previous: JsonObject?, cancelled: () -> Boolean): BackgroundProbe {
         val tree = shell.long("pid")?.let { sampleTree?.invoke(it) }?.takeIf { it.isNotEmpty() } ?: return BackgroundProbe(null)
@@ -78,8 +85,10 @@ internal class OpenCodeV2Adapter(
         childTasks.observe(type, data)
         val stepPart = stepFiles.observe(type, data, event.long("created"))
         if (type in setOf("shell.exited", "shell.deleted")) data.str("id")?.let(backgroundServices::forget)
-        backgroundWork.observe(type, data, event.obj("location").str("directory"))
+        val eventDirectory = event.obj("location").str("directory")
+        backgroundWork.observe(type, data, eventDirectory)
         val sessionID = data.str("sessionID")
+        sessionID?.let(backgroundWork::takeVerification)?.let { verifyBackgroundWait(sessionID, it.directory ?: eventDirectory) }
         val context = sessionID?.let { id -> contexts.compute(id) { _, old -> (old?.deepCopy() ?: Json.obj()).apply {
             (event.obj("location") ?: data.obj("location")).str("directory")?.let { addProperty("directory", it) }
             if (type == "session.agent.selected") add("agent", data.get("agent"))
@@ -216,10 +225,18 @@ internal class OpenCodeV2Adapter(
                     if (metadata.bool("persistent") == true) persistentIDs.add(id)
                     if (choices[metadata.str("sessionID")].isShellService(id, id in persistentIDs)) serviceIDs.add(id)
                 }
-                val waiting = synchronized(backgroundWork) {
+                val (previouslyWaiting, waiting) = synchronized(backgroundWork) {
                     options.checkCancelled()
                     check(generation == backgroundGeneration) { "OpenCode background status was reset" }
-                    backgroundWork.reconcile(shells, active.keySet(), directory, version, serviceIDs, jobs)
+                    backgroundWork.waitingIDs() to backgroundWork.reconcile(shells, active.keySet(), directory, version, serviceIDs, jobs)
+                }
+                // No server event announces that a wait ended, so publish it to views other than this caller.
+                for (id in previouslyWaiting) {
+                    if (id in waiting || active.has(id) || verifyingWaits.containsKey(id)) continue
+                    notifyBackgroundChange(id, directory, Json.obj("type" to "idle").apply {
+                        val count = backgroundWork.serviceCount(id)
+                        if (count > 0) addProperty("backgroundServices", count)
+                    })
                 }
                 shells.forEach { shell ->
                     val saved = choices[shell.obj("metadata").str("sessionID")] ?: return@forEach
@@ -311,6 +328,17 @@ internal class OpenCodeV2Adapter(
             "/experimental/worktree" -> if (method == "GET") {
                 val projectID = query["projectID"]?.takeIf { it.isNotBlank() } ?: error("Worktree inventory requires a project ID")
                 return result(raw("GET", "/api/worktree?projectID=${encode(projectID)}"))
+            } else if (method == "DELETE") {
+                // Never force: OpenCode then refuses to remove a worktree with uncommitted changes.
+                val projectID = query["projectID"]?.takeIf { it.isNotBlank() } ?: error("Worktree removal requires a project ID")
+                val target = input.str("directory") ?: error("Worktree removal requires a directory")
+                raw("DELETE", "/api/worktree", Json.obj("projectID" to projectID, "directory" to target, "force" to false))
+                return result(true)
+            }
+            "/experimental/worktree/refresh" -> if (method == "POST") {
+                val projectID = query["projectID"]?.takeIf { it.isNotBlank() } ?: error("Worktree refresh requires a project ID")
+                raw("POST", "/api/worktree/refresh", Json.obj("projectID" to projectID))
+                return result(true)
             }
             "/project" -> if (method == "GET") return result(raw("GET", "/api/project"))
             "/skill", "/vcs", "/vcs/status" -> return result(data("GET", scoped("/api$route")))
@@ -678,10 +706,30 @@ internal class OpenCodeV2Adapter(
         return result
     }
 
-    private fun notifyBackgroundChange(id: String, directory: String?) {
+    private fun notifyBackgroundChange(id: String, directory: String?, status: JsonObject? = null) {
         // The process mutation succeeded even if its status refresh fails.
-        runCatching { backgroundChanged?.invoke(id, directory) }.onFailure {
+        runCatching { backgroundChanged?.invoke(id, directory, status) }.onFailure {
             com.intellij.openapi.diagnostic.logger<OpenCodeV2Adapter>().warn("Could not publish background process status", it)
+        }
+    }
+
+    /** Re-reads a wait that relied on a job snapshot older than the turn that just ended. */
+    private fun verifyBackgroundWait(sessionID: String, directory: String?) {
+        verifyingWaits.merge(sessionID, 1, Int::plus)
+        val finish = { verifyingWaits.computeIfPresent(sessionID) { _, count -> (count - 1).takeIf { it > 0 } }; Unit }
+        val refresh = Runnable {
+            try {
+                // The published refresh carries this session's result, so the transition notice skips it.
+                val publish = backgroundChanged
+                if (publish != null) publish(sessionID, directory, null)
+                else request("GET", "/session/status", null, RequestOptions(directory = directory))
+            } catch (failure: Exception) {
+                com.intellij.openapi.diagnostic.logger<OpenCodeV2Adapter>().warn("Could not verify background work after the turn ended", failure)
+            } finally { finish() }
+        }
+        try { runAsync(refresh) } catch (failure: Exception) {
+            finish()
+            com.intellij.openapi.diagnostic.logger<OpenCodeV2Adapter>().warn("Could not verify background work after the turn ended", failure)
         }
     }
 
@@ -1044,6 +1092,10 @@ internal class OpenCodeV2Adapter(
     }
 
     companion object {
+        private val backgroundRefreshes: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "varro-background-wait-refresh").apply { isDaemon = true }
+        }
+
         /** Recent messages scanned for the user prompt that opens a requested reply's turn. */
         private const val DIFF_ANCHOR_SCAN_LIMIT = 200
 

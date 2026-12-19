@@ -39,6 +39,19 @@ class ApiRoutesTest {
         assertFalse(ApiRoutes.isAllowed("GET", "/project"))
     }
 
+    @Test fun `worktree removal is a scoped session delete with no native worktree access`() {
+        val path = "/varro/session/ses_fixture/worktree"
+        assertTrue(ApiRoutes.isAllowed("DELETE", path))
+        assertTrue(ApiRoutes.isAllowed("DELETE", "$path?directory=%2Fworktrees%2Ffeature"))
+        for (method in listOf("GET", "POST", "PATCH")) assertFalse(ApiRoutes.isAllowed(method, path))
+        for (query in listOf("directory=", "directory=/a&directory=/b", "projectID=other", "force=true")) {
+            assertFalse(ApiRoutes.isAllowed("DELETE", "$path?$query"))
+        }
+        assertFalse(ApiRoutes.isAllowed("DELETE", "/varro/session/a%2fb/worktree"))
+        assertFalse(ApiRoutes.isAllowed("DELETE", "/experimental/worktree?projectID=other"))
+        assertFalse(ApiRoutes.isAllowed("POST", "/experimental/worktree/refresh?projectID=other"))
+    }
+
     @Test fun `global permissions use named host routes without arbitrary file paths or native permission writes`() {
         val config = ApiRoutes.Endpoints.OPENCODE_GLOBAL_PERMISSIONS
         for (method in listOf("GET", "POST")) {

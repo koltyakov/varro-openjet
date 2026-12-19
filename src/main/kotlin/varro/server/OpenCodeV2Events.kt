@@ -76,6 +76,8 @@ internal object OpenCodeV2Events {
                 "error" to Json.obj("name" to "APIError", "data" to Json.obj("message" to (data.obj("error").str("message") ?: "Compaction failed"))))).apply { addProperty("id", "${event.str("id")}:error"); remove("seq") })
             "provider.updated", "model.updated", "agent.updated", "integration.updated", "credential.updated", "command.updated", "skill.updated" -> return listOf(emit("catalog.updated"))
             "config.updated" -> return listOf(emit("global.disposed"))
+            // OpenCode reconciled a project's saved worktrees; the host drops its cached inventory.
+            "worktree.updated" -> return listOf(emit(type))
         }
         if (Regex("^session\\.(text|reasoning)\\.").containsMatchIn(type)) {
             val id = data.str("assistantMessageID") ?: return emptyList()

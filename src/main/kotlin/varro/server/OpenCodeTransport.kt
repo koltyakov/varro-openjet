@@ -54,6 +54,8 @@ data class RequestOptions(
     /** Discovery must not teach the transport about sessions outside the selected scope. */
     val sessionDirectoriesOnly: Boolean = false,
     val sessionDirectoryFilter: ((String, String?) -> Boolean)? = null,
+    /** Optional work that logs its own outcome. Failures are recorded at info, not warn. */
+    val quietFailures: Boolean = false,
 ) {
     fun checkCancelled() {
         if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
@@ -120,10 +122,11 @@ class OpenCodeTransport(
 
     internal val savedPermissions = OpenCodeSavedPermissions({ apiVersion }, initialSavedPermissions, persistSavedPermissions, getUrl, ::request)
 
-    private fun publishBackgroundStatus(sessionID: String, directory: String?) {
+    /** Publishes [known] as the session's status, or reads `/session/status` when it is not given. */
+    private fun publishBackgroundStatus(sessionID: String, directory: String?, known: JsonObject?) {
         if (disposed.get() || isDisposing() || apiVersion != 2) return
-        val statuses = request("GET", "/session/status", options = RequestOptions(directory = directory)).data.asObjectOrNull()
-        val status = (statuses.obj(sessionID) ?: Json.obj("type" to "idle")).deepCopy().apply {
+        val current = known ?: request("GET", "/session/status", options = RequestOptions(directory = directory)).data.asObjectOrNull().obj(sessionID)
+        val status = (current ?: Json.obj("type" to "idle")).deepCopy().apply {
             addProperty("backgroundServices", v2.backgroundServiceCount(sessionID))
         }
         if (disposed.get() || isDisposing() || apiVersion != 2) return
@@ -285,7 +288,8 @@ class OpenCodeTransport(
             future.cancel(true)
             if (failure is java.util.concurrent.CancellationException) throw failure
             val cause = failure.cause ?: failure
-            log.warn("OpenCode request failed: $normalizedMethod ${diagnosticRoute(path)}: ${cause.message}")
+            val message = "OpenCode request failed: $normalizedMethod ${diagnosticRoute(path)}: ${cause.message}"
+            if (options.quietFailures) log.info(message) else log.warn(message)
             if (cause is HttpTimeoutException) {
                 throw OpenCodeRequestException("OpenCode request timed out: $normalizedMethod $path", cause)
             }

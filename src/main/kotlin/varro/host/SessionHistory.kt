@@ -76,6 +76,21 @@ internal class SessionHistory(
         return changed
     }
 
+    /**
+     * OpenCode changed [projectID]'s saved worktrees. Drops that project's cached inventories and
+     * returns whether this view had read any, so only lists that showed its worktrees reload.
+     */
+    @Synchronized fun worktreesUpdated(projectID: String): Boolean {
+        var changed = locations.invalidateProject(projectID)
+        for (state in states.values) {
+            if (state.project != projectID) continue
+            state.revision++
+            state.inventory = null
+            changed = true
+        }
+        return changed
+    }
+
     @Synchronized fun deleted(id: String) {
         for (state in states.values) {
             state.revision++

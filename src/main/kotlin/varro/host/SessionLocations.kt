@@ -22,13 +22,15 @@ class SessionLocations(
     private data class Grant(val connection: Any, val root: String, val directory: String, val projectID: String)
     private val inventories = ConcurrentHashMap<List<Any?>, Inventory>()
     private val grants = ConcurrentHashMap<String, Grant>()
+    private val refreshAttempts = ConcurrentHashMap<List<Any?>, Long>()
+    private val log = com.intellij.openapi.diagnostic.logger<SessionLocations>()
     private fun encode(value: String) = java.net.URLEncoder.encode(value, Charsets.UTF_8)
 
-    private fun options(root: String?, cancelled: () -> Boolean = { false }): RequestOptions {
+    private fun options(root: String?, cancelled: () -> Boolean = { false }, timeoutSeconds: Long = 5): RequestOptions {
         val key = connectionKey()
         val openRoots = roots().map(WorkspacePaths::normalizeIdentity)
-        val deadline = nanoTime() + TimeUnit.SECONDS.toNanos(5)
-        return RequestOptions(directory = root, unscoped = root == null, timeoutMs = 5_000,
+        val deadline = nanoTime() + TimeUnit.SECONDS.toNanos(timeoutSeconds)
+        return RequestOptions(directory = root, unscoped = root == null, timeoutMs = timeoutSeconds * 1_000,
             maxResponseBytes = 2 * 1024 * 1024, cancellableBody = true, isCancelled = {
                 check(key == connectionKey()) { "Connection changed while verifying conversation location" }
                 check(openRoots == roots().map(WorkspacePaths::normalizeIdentity)) { "Workspace folders changed while verifying conversation location" }
@@ -159,8 +161,11 @@ class SessionLocations(
         })
     }
 
-    fun location(id: String, directory: String?, retained: JsonObject?, historyScope: String,
-        hidden: Boolean = false, cancelled: () -> Boolean = { false }): JsonObject {
+    private data class Verified(val root: String, val directory: String, val projectID: String, val options: RequestOptions)
+
+    /** Reads a session's current location and checks that this project may act on it. */
+    private fun verifiedLocation(id: String, directory: String?, retained: JsonObject?, historyScope: String,
+        hidden: Boolean, cancelled: () -> Boolean): Verified {
         require(!hidden && id.matches(Regex("[A-Za-z0-9_-]{1,512}"))) { "404 Session not found" }
         val root = roots().firstOrNull() ?: error("Workspace folder is not open")
         val options = options(root, cancelled)
@@ -173,6 +178,86 @@ class SessionLocations(
         require(retained.str("id") == id && WorkspacePaths.isSame(retained.str("directory"), current) ||
             FileReferences.authorizeDirectory(id, current, roots(), historyScope, { session },
                 { open -> SessionCatalog.currentProject({ path, directory -> read(path, options.copy(directory = directory)) }, open) })) { "404 Session not found" }
+        return Verified(root, current, projectID, options)
+    }
+
+    /** Drops cached inventories of [projectID]. Returns whether any were cached. */
+    internal fun invalidateProject(projectID: String): Boolean {
+        val keys = inventories.keys.filter { it.getOrNull(1) == projectID }
+        keys.forEach(inventories::remove)
+        return keys.isNotEmpty()
+    }
+
+    private fun requestWorktreeRefresh(projectID: String, options: RequestOptions) {
+        options.checkCancelled()
+        request("POST", "/experimental/worktree/refresh?projectID=${encode(projectID)}", Json.obj("projectID" to projectID), options)
+        options.checkCancelled()
+    }
+
+    /**
+     * Asks OpenCode to reconcile the open projects' saved worktrees, at most once per interval per project.
+     * OpenCode announces changes with `worktree.updated`, which invalidates the inventory, so list reads
+     * never mutate it. Remote servers cannot reconcile worktrees, so failures stay informational.
+     */
+    fun refreshOpenProjectWorktrees() {
+        if (apiVersion() != 2) return
+        for (root in roots()) try {
+            val options = options(root)
+            val project = SessionCatalog.currentProject({ path, directory -> read(path, options.copy(directory = directory)) }, root)
+            val projectID = project.text("id")?.takeIf { project.str("vcs") == "git" && it != "global" } ?: continue
+            val key = listOf(connectionKey(), projectID)
+            val now = nanoTime()
+            var due = false
+            refreshAttempts.compute(key) { _, previous ->
+                if (previous != null && now - previous < TimeUnit.MILLISECONDS.toNanos(WORKTREE_REFRESH_INTERVAL_MS)) previous
+                else { due = true; now }
+            }
+            if (refreshAttempts.size > 256) refreshAttempts.keys.filter { it != key }.forEach(refreshAttempts::remove)
+            // Keep the cached inventory: its `worktree.updated` invalidation reloads affected lists.
+            if (due) requestWorktreeRefresh(projectID, options)
+        } catch (failure: Exception) {
+            log.info("Could not refresh project worktree inventory: ${failure.message}")
+        }
+    }
+
+    /**
+     * Removes the clean Git worktree a conversation runs in. OpenCode V1 force-removes worktrees and
+     * deletes their branches, so only V2 is supported. The saved inventory is refreshed and the
+     * worktree verified first; OpenCode refuses to remove one with uncommitted changes.
+     */
+    fun removeWorktree(id: String, directory: String?, retained: JsonObject?, historyScope: String,
+        hidden: Boolean = false, cancelled: () -> Boolean = { false }): Boolean {
+        check(apiVersion() == 2) { "Removing worktrees requires OpenCode V2" }
+        val target = verifiedLocation(id, directory, retained, historyScope, hidden, cancelled)
+        check(roots().none { WorkspacePaths.isSame(it, target.directory) }) {
+            "This worktree is open in this project. Close it before removing it."
+        }
+        try { requestWorktreeRefresh(target.projectID, target.options) }
+        catch (failure: Exception) {
+            target.options.checkCancelled()
+            if (failure is java.util.concurrent.CancellationException) throw failure
+            log.info("Could not refresh project worktree inventory: ${failure.message}")
+        } finally { invalidateProject(target.projectID) }
+        val verified = try {
+            WorkspacePaths.normalizeIdentity(target.directory) in gitWorktrees(target.projectID, target.root, cancelled)
+        } catch (failure: Exception) {
+            target.options.checkCancelled()
+            false
+        }
+        check(verified) { "The worktree could not be verified. Refresh before removing it." }
+        target.options.checkCancelled()
+        // Git can take a while to delete a large checkout.
+        val removal = options(target.root, cancelled, WORKTREE_REMOVAL_TIMEOUT_SECONDS)
+        try {
+            request("DELETE", "/experimental/worktree?projectID=${encode(target.projectID)}",
+                Json.obj("directory" to target.directory), removal)
+        } finally { invalidateProject(target.projectID) }
+        return true
+    }
+
+    fun location(id: String, directory: String?, retained: JsonObject?, historyScope: String,
+        hidden: Boolean = false, cancelled: () -> Boolean = { false }): JsonObject {
+        val (root, current, projectID, options) = verifiedLocation(id, directory, retained, historyScope, hidden, cancelled)
         val worktree = try {
             if (apiVersion() == 2) WorkspacePaths.normalizeIdentity(current) in gitWorktrees(projectID, root, cancelled)
             else {
@@ -201,5 +286,11 @@ class SessionLocations(
             }
             options.checkCancelled()
         }
+    }
+
+    private companion object {
+        /** Reconciling worktrees runs discovery in OpenCode, so focus changes share one attempt. */
+        const val WORKTREE_REFRESH_INTERVAL_MS = 30_000L
+        const val WORKTREE_REMOVAL_TIMEOUT_SECONDS = 120L
     }
 }

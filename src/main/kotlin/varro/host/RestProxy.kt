@@ -190,6 +190,9 @@ class RestProxy internal constructor(
         { LocalUsageDatabase.defaultPath(com.intellij.util.EnvironmentUtil.getEnvironmentMap()) },
         ::snapshotDirectory)
     private fun snapshotDirectory() = LocalUsageDatabase.defaultPath(com.intellij.util.EnvironmentUtil.getEnvironmentMap() - "OPENCODE_DB").parent
+    /** Asks OpenCode to reconcile the open projects' saved worktrees; `worktree.updated` reports changes. */
+    fun refreshOpenProjectWorktrees() = locations.refreshOpenProjectWorktrees()
+
     private val locations = SessionLocations(backend::request, { backend.apiVersion },
         { Triple(backend.requestGeneration(), backend.url(), store.sessionHistoryScope) }, ::workspaceRoots)
     internal val history = SessionHistory(backend, ::workspaceRoots, store, locations, catalog, transfers) { session ->
@@ -1089,6 +1092,8 @@ class RestProxy internal constructor(
         return when (action) {
             "location" -> locations.location(sessionId, directory, transfers?.get(sessionId), store.sessionHistoryScope,
                 sessionId in store.hiddenSessionIds, isCancelled)
+            "worktree" -> Json.toElement(locations.removeWorktree(sessionId, directory, transfers?.get(sessionId),
+                store.sessionHistoryScope, sessionId in store.hiddenSessionIds || trash.isHidden(sessionId), isCancelled))
             "session" -> {
                 require(sessionId !in store.hiddenSessionIds) { "404 Session not found" }
                 val linked = body.asObjectOrNull().obj("action").str("sessionId")

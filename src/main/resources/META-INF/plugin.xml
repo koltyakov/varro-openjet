@@ -58,6 +58,9 @@
     <change-notes><![CDATA[
         <h3>0.16.x</h3>
         <ul>
+            <li>Archive a folder's or worktree's chats in bulk. On OpenCode V2, remove a clean worktree from its group menu.</li>
+            <li>Clear Waiting once a woken turn has used its subagent's result.</li>
+            <li>Show full error details from a toast. Persistent reasoning now warns that a task can run for up to 24 hours and use much of your limits.</li>
             <li>Group chats by Git worktree. Search for * to see only other worktrees or only nested folders.</li>
             <li>Continue searching older chats without losing your place.</li>
             <li>Keep link icons highlighted while selecting text or writing an annotation.</li>

@@ -402,6 +402,15 @@ class VarroProjectService(private val project: Project) : Disposable {
 
         server.onEvent { event -> forwardServerEvent(event) }
 
+        // Worktrees removed outside OpenCode are reconciled when the user returns to this project.
+        ApplicationManager.getApplication().messageBus.connect(this)
+            .subscribe(com.intellij.openapi.application.ApplicationActivationListener.TOPIC,
+                object : com.intellij.openapi.application.ApplicationActivationListener {
+                    override fun applicationActivated(ideFrame: com.intellij.openapi.wm.IdeFrame) {
+                        if (ideFrame.project === project) proxies.keys.toList().forEach(::refreshOpenProjectWorktrees)
+                    }
+                })
+
         ApplicationManager.getApplication().messageBus.connect(this)
             .subscribe(VarroSettings.TOPIC, VarroSettings.Listener {
                 notifications.settingsChanged()
@@ -477,6 +486,13 @@ class VarroProjectService(private val project: Project) : Disposable {
         broadcastEditorTabs()
         host.reload()
         return host
+    }
+
+    private fun refreshOpenProjectWorktrees(host: WebviewHost) {
+        val proxy = proxies[host] ?: return
+        ApplicationManager.getApplication().executeOnPooledThread {
+            if (!project.isDisposed) proxy.refreshOpenProjectWorktrees()
+        }
     }
 
     private fun historyChanged(scopeChanged: Boolean) {
@@ -676,6 +692,10 @@ class VarroProjectService(private val project: Project) : Disposable {
             }
             return
         }
+        // Reload only lists that showed this project's worktree labels.
+        if (parsed.type == "worktree.updated") parsed.properties.text("projectID")?.let { projectID ->
+            proxies.forEach { (host, proxy) -> if (proxy.history.worktreesUpdated(projectID)) host.post("session/catalog-invalidated") }
+        }
         // A new checkout can populate an option before this window is allowed to receive its events.
         if (parsed.type == "session.created") {
             val info = parsed.properties.obj("info")
@@ -849,6 +869,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                     schedules.refresh()
                     quotaContinuations.wake()
                     ensureServerStarted()
+                    host?.let(::refreshOpenProjectWorktrees)
                 }
 
                 "api/request" -> payload?.let { request ->

@@ -35,6 +35,8 @@ internal class SchedulesDialog(
     private var source: Schedules.Connection? = null
     private var pending: Schedules.Connection? = null
     private var rendering = false
+    /** Run now clicks by schedule id. An instant job would otherwise flash by unseen. */
+    private val runStartedAt = mutableMapOf<String, Long>()
 
     init {
         title = "OpenCode Schedules"
@@ -97,7 +99,7 @@ internal class SchedulesDialog(
         rows.forEach { row ->
             val trigger = row.obj("trigger")
             model.addRow(arrayOf<Any?>(row.text("name") ?: row.str("id"), row.str("directory"),
-                if (row.bool("running") == true) "Running" else row.str("status"),
+                if (row.bool("running") == true || row.str("id") in runStartedAt) "Running" else row.str("status"),
                 Schedules.lastRunLabel(row),
                 when (trigger.str("type")) {
                     "every" -> "Every ${trigger.str("every")}"
@@ -147,19 +149,31 @@ internal class SchedulesDialog(
                 "Delete \"${row.text("name") ?: row.str("id")}\"? This cannot be undone.",
                 "Delete schedule", Messages.getWarningIcon()) != Messages.YES) return
         if (isDisposed || !schedules.isCurrent(target)) return
+        val id = row.text("id")!!
         pending = target
-        updateSelection()
+        if (action == "run") {
+            runStartedAt[id] = System.currentTimeMillis()
+            render(schedules.state)
+        } else updateSelection()
         ApplicationManager.getApplication().executeOnPooledThread {
-            val failure = runCatching { schedules.control(row.text("id")!!, action, target) }.exceptionOrNull()
+            val failure = runCatching { schedules.control(id, action, target) }.exceptionOrNull()
             ApplicationManager.getApplication().invokeLater {
-                if (!isDisposed && pending == target) {
-                    pending = null
-                    updateSelection()
-                    if (failure != null && schedules.isCurrent(target))
-                        Messages.showErrorDialog(project, failure.message ?: "Schedule action failed", "OpenCode Schedules")
+                if (isDisposed) return@invokeLater
+                val settle = {
+                    if (!isDisposed && pending == target) {
+                        pending = null
+                        if (runStartedAt.remove(id) != null) render(schedules.state) else updateSelection()
+                        if (failure != null && schedules.isCurrent(target))
+                            Messages.showErrorDialog(project, failure.message ?: "Schedule action failed", "OpenCode Schedules")
+                    } else runStartedAt.remove(id)?.let { render(schedules.state) }
                 }
+                // A successful Run now reads Running for at least MIN_RUN_FEEDBACK_MS.
+                val wait = runStartedAt[id]?.takeIf { failure == null }?.let { MIN_RUN_FEEDBACK_MS - (System.currentTimeMillis() - it) } ?: 0
+                if (wait > 0) Timer(wait.toInt()) { settle() }.apply { isRepeats = false; start() } else settle()
             }
         }
     }
     override fun dispose() { schedules.setPanelVisible(false); super.dispose() }
+
+    private companion object { const val MIN_RUN_FEEDBACK_MS = 1_200L }
 }
