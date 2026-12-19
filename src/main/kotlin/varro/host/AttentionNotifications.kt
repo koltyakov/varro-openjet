@@ -12,6 +12,8 @@ internal class AttentionNotifications(
     private val inScope: (String) -> Boolean?,
     private val now: () -> Long = System::currentTimeMillis,
     private val dismiss: () -> Unit = {},
+    /** When the chat was last read in any window, including other projects. */
+    private val readAt: (String) -> Long? = { null },
 ) {
     enum class Kind(val label: String) {
         PERMISSION("Permission approval needed"), QUESTION("Your answer is needed"),
@@ -98,7 +100,10 @@ internal class AttentionNotifications(
                     awaitingMetadata.remove(sessionId)
                     runs.getOrPut(sessionId) { Run() }.apply { serverBusy = true; failed = false }
                 }
-                "idle" -> if (props.bool("interrupted") == true) aborted(sessionId) else finish(sessionId)
+                "idle" -> if (props.bool("interrupted") == true) aborted(sessionId) else {
+                    props.long("timestamp")?.takeIf { it > 0 }?.let { idleAt(sessionId, it) }
+                    finish(sessionId)
+                }
             }
             "session.idle" -> sessionId?.let(::finish)
             "session.error", "session.next.step.failed" -> sessionId?.let(::cancelCompletion)
@@ -223,6 +228,23 @@ internal class AttentionNotifications(
         update()
     }
 
+    /** Reads elsewhere may cover a completion before this window delivers its alert. */
+    fun read() = update()
+
+    /** V2 can finish without a message update. Its server idle time is then the completion time. */
+    private fun idleAt(sessionId: String, timestamp: Long) {
+        if (sessionId !in runs) return
+        val previous = completions[sessionId]
+        if (previous?.completedAt != null) return
+        completions[sessionId] = Completion(previous?.messageId, timestamp, previous?.observedAt ?: now())
+        if (completions.size > 4096) completions.remove(completions.keys.first())
+    }
+
+    private fun isRead(sessionId: String): Boolean {
+        val completedAt = completions[sessionId]?.completedAt ?: return false
+        return completedAt <= (readAt(sessionId) ?: return false)
+    }
+
     private fun terminal(sessionId: String, messageId: String? = null, completedAt: Long? = null) {
         val run = runs[sessionId] ?: return
         val previous = completions[sessionId]
@@ -249,7 +271,7 @@ internal class AttentionNotifications(
 
     private fun complete(sessionId: String) {
         val session = sessions[sessionId] ?: return
-        if (!canComplete(sessionId)) return
+        if (!canComplete(sessionId) || isRead(sessionId)) return
         val kind = if (session.agent == "plan") Kind.PLAN_READY else Kind.COMPLETED
         if (shouldNotify(sessionId, kind)) queued["completion:$sessionId"] = Notice(sessionId, kind)
     }
@@ -324,7 +346,7 @@ internal class AttentionNotifications(
         focused = currentFocus
         queued.entries.removeIf {
             !shouldNotify(it.value.sessionId, it.value.kind) ||
-                it.key.startsWith("completion:") && !canComplete(it.value.sessionId)
+                it.key.startsWith("completion:") && (!canComplete(it.value.sessionId) || isRead(it.value.sessionId))
         }
         for ((id, request) in pending) {
             if (request.observed || request.revealAt > now()) continue

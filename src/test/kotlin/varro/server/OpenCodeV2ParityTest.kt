@@ -73,6 +73,20 @@ class OpenCodeV2ParityTest {
         assertFalse(finished.last().has("seq"))
     }
 
+    @Test fun `successful execution idles with the server completion time`() {
+        val native = OpenCodeV2Adapter({ _, _, _, _ -> OpenCodeResponse(Json.obj()) }, OpenCodeV2SessionState(temporary.newFolder().toPath()))
+        fun event(created: Long?) = native.events(Json.obj("id" to "evt_done_$created", "type" to "session.execution.succeeded",
+            "durable" to Json.obj("seq" to 8), "location" to Json.obj("directory" to "/one"), "data" to Json.obj("sessionID" to "ses_one")).apply {
+            created?.let { addProperty("created", it) }
+        }).single()
+        val idle = event(51)
+        assertEquals("session.status", idle.str("type"))
+        assertEquals(8L, idle.long("seq"))
+        assertEquals("idle", idle.obj("properties").obj("status").str("type"))
+        assertEquals(51L, idle.obj("properties").long("timestamp"))
+        assertFalse(event(null).obj("properties")!!.has("timestamp"))
+    }
+
     @Test fun `OAuth callbacks isolate attempts by id and directory and clean up cancellation`() {
         var next = 0
         var cancelled = false

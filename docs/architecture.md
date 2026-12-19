@@ -290,6 +290,7 @@ Other JetBrains plugins can call `VarroProjectService.getInstance(project).openS
 | --- | --- |
 | IDE settings and shared model preferences | Application-level `VarroSettings` and `VarroModelStore`, in the IDE configuration's `varro-openjet.xml` |
 | Session models, permission modes, pins, ToDo marks, plan state, unread state and project UI preferences | Project-level `VarroStore`, in the project's workspace file (`.idea/workspace.xml`). Earlier versions used the shared `.idea/varro-openjet.xml`, which is migrated on first load |
+| Shared session read times | Application-level `SessionReadStore`, in the IDE configuration's `varro-openjet-session-reads.xml` (not roamed). Monotonic per-session timestamps from `session-read-state/update`, bounded to the newest 8,192. Every project window receives changes as `session-read-state/sync` and suppresses completion alerts the read already covers |
 | Drafts and view snapshots | `VarroStore.viewStates`, keyed by view ID, through `host/view-state` |
 | Editor chat routes | `VarroStore.editorRoutes` |
 | Queued dispatches, Ralph runs and recycle-bin entries | JSON journals under `<IDE config>/varro/<project location hash>/`, with project-store snapshots |

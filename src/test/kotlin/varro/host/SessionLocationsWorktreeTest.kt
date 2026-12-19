@@ -110,6 +110,25 @@ class SessionLocationsWorktreeTest {
         assertEquals(listOf("GET /experimental/worktree?projectID=project"), f.calls)
     }
 
+    @Test fun `labels survive inventory eviction until an update invalidates them`() {
+        val f = Fixture()
+        // Saved-inventory reads that never reach a view do not mark labels.
+        f.locations.gitWorktrees("project", "/origin", { false })
+        assertFalse(f.locations.invalidateLabels("project"))
+        // A labeled list read marks the project even after removal drops the cache.
+        f.locations.annotate(Json.array(listOf(f.session))) { false }
+        assertTrue(f.remove())
+        assertFalse(f.locations.invalidateProject("project"))
+        assertTrue(f.locations.invalidateLabels("project"))
+        assertFalse(f.locations.invalidateLabels("project"))
+        // Location labels mark it as well, and an update during a failed read still counts.
+        f.locations.location("ses_tree", "/worktrees/feature", f.session, "project")
+        assertTrue(f.locations.invalidateLabels("project"))
+        f.inventory = Json.obj("data" to f.inventory)
+        assertTrue(f.locations.annotate(Json.array(listOf(f.session))) { false }.single().asJsonObject.bool("isGitWorktree") == null)
+        assertTrue(f.locations.invalidateLabels("project"))
+    }
+
     @Test fun `open project worktrees are reconciled at most once per interval and only for Git V2 projects`() {
         val f = Fixture()
         f.locations.gitWorktrees("project", "/origin", { false })

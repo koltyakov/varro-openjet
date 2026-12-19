@@ -58,12 +58,44 @@ class AttentionNotificationsTest {
         f.status("idle")
         assertNull(f.deliver(10_000))
     }
+    @Test fun `a reply read in another window does not alert and idle time stands in for completion`() {
+        val f = Fixture()
+        f.session()
+        fun idle(at: Long?) = f.event("session.status", Json.obj("sessionID" to "root", "status" to Json.obj("type" to "idle")).apply {
+            at?.let { addProperty("timestamp", it) }
+        })
+        // V2 can finish without a message update; its idle time is the completion time.
+        f.status("busy")
+        f.reads["root"] = 5000
+        idle(5000)
+        assertNull(f.deliver(10_000))
+        // A newer completion than the read still alerts.
+        f.event("message.updated", Json.obj("info" to Json.obj("id" to "u2", "sessionID" to "root", "role" to "user", "time" to Json.obj("created" to 5500))))
+        f.status("busy")
+        idle(6000)
+        assertNotNull(f.deliver())
+        // A read that lands before delivery cancels the queued alert.
+        f.event("message.updated", Json.obj("info" to Json.obj("id" to "u3", "sessionID" to "root", "role" to "user", "time" to Json.obj("created" to 6500))))
+        f.status("busy")
+        idle(7000)
+        f.reads["root"] = 7000
+        f.state.read()
+        assertNull(f.deliver(10_000))
+        // Without completion evidence a read cannot prove the reply was seen.
+        f.event("message.updated", Json.obj("info" to Json.obj("id" to "u4", "sessionID" to "root", "role" to "user", "time" to Json.obj("created" to 7500))))
+        f.status("busy")
+        f.reads["root"] = 9000
+        idle(null)
+        assertNotNull(f.deliver())
+    }
+
     private class Fixture {
         var time = 1_000L
         var focused = false
         var settings = AttentionNotifications.Settings(native = true, sounds = Kind.entries.toSet())
         val excluded = mutableSetOf<String>()
-        val state = AttentionNotifications({ settings }, { focused }, { it !in excluded }, { time })
+        val reads = mutableMapOf<String, Long>()
+        val state = AttentionNotifications({ settings }, { focused }, { it !in excluded }, { time }, readAt = { reads[it] })
 
         fun session(id: String = "root", parent: String? = null, agent: String = "build") = state.observeSession(Json.obj(
             "id" to id, "title" to "Chat $id", "parentID" to parent,

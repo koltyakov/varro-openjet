@@ -62,6 +62,7 @@ export type SessionStatusSnapshotOptions = {
 };
 
 const sessionStatusLocalUpdatedAt = new Map<string, number>();
+const completionBeforeRun = new Map<string, number | undefined>();
 const backgroundServicesUpdatedAt = new Map<string, number>();
 const scheduledProviderRetries = new Map<string, Extract<SessionStatus, { type: 'retry' }>>();
 const providerRetryCancellations = new Map<string, () => void>();
@@ -74,6 +75,7 @@ export function captureSessionStatusSnapshotTime() {
 
 export function resetSessionStatusSnapshotTracking() {
   sessionStatusLocalUpdatedAt.clear();
+  completionBeforeRun.clear();
   backgroundServicesUpdatedAt.clear();
   scheduledProviderRetries.clear();
   providerRetryCancellations.clear();
@@ -272,6 +274,13 @@ export const sessionStore = {
         return reconciledStatuses;
       })
     );
+    for (const id of completionBeforeRun.keys()) {
+      if (!isRunningSessionStatus(reconciledStatuses[id])) completionBeforeRun.delete(id);
+    }
+    for (const [id, status] of Object.entries(reconciledStatuses)) {
+      if (isRunningSessionStatus(status) && !completionBeforeRun.has(id))
+        completionBeforeRun.set(id, latestCompletion(id));
+    }
     for (let index = state.questionResponsePendingSessionIds.length - 1; index >= 0; index -= 1) {
       clearQuestionResponsePending(
         state.questionResponsePendingSessionIds[index]!,
@@ -281,7 +290,7 @@ export const sessionStore = {
     traceQueue('status.applied', undefined, { snapshotStartedAt });
     return reconciledStatuses;
   },
-  setSessionStatusEntry(sessionId: string, status: SessionStatus) {
+  setSessionStatusEntry(sessionId: string, status: SessionStatus, idleAt?: number) {
     const incomingServiceCount =
       status.type === 'idle' || status.type === 'busy' ? status.backgroundServices : undefined;
     const previousServiceCount = sessionStore.getBackgroundServiceCount(sessionId);
@@ -302,7 +311,7 @@ export const sessionStore = {
         }
       );
     }
-    recordStatusCompletionTransition(sessionId, prev, status);
+    recordStatusCompletionTransition(sessionId, prev, status, idleAt);
     const count = incomingServiceCount ?? retainedServiceCount;
     if (count !== undefined && Number.isSafeInteger(count) && count >= 0) {
       if (incomingServiceCount !== undefined)
@@ -320,6 +329,7 @@ export const sessionStore = {
     clearQuestionResponsePending(sessionId);
   },
   clearSessionStatusEntry(sessionId: string) {
+    completionBeforeRun.delete(sessionId);
     sessionStore.cancelProviderRetry(sessionId);
     scheduledProviderRetries.delete(sessionId);
     sessionStatusLocalUpdatedAt.set(sessionId, captureSessionStatusSnapshotTime());
@@ -374,11 +384,28 @@ function areEqualSessionStatusRecords(
   return true;
 }
 
+// Message and idle events can arrive before Solid commits the pending reply marker.
+function latestCompletion(sessionId: string) {
+  let timestamp: number | undefined;
+  setState((draft) => {
+    timestamp = draft.completedSessionResponses[sessionId];
+  });
+  return timestamp;
+}
+
 function recordStatusCompletionTransition(
   sessionId: string,
   prev: SessionStatus | undefined,
-  next: SessionStatus
+  next: SessionStatus,
+  idleAt?: number
 ) {
+  if (isRunningSessionStatus(next)) {
+    if (!completionBeforeRun.has(sessionId))
+      completionBeforeRun.set(sessionId, latestCompletion(sessionId));
+    return;
+  }
+  const previousCompletion = completionBeforeRun.get(sessionId);
+  completionBeforeRun.delete(sessionId);
   if (!isRunningSessionStatus(prev) || next.type !== 'idle') return;
   if (state.failedSessionIds.includes(sessionId)) return;
   if (hasActiveUsageLimit(sessionId)) return;
@@ -387,6 +414,9 @@ function recordStatusCompletionTransition(
   const isActiveSessionVisible =
     state.activeSessionId === sessionId &&
     (readWebviewInstanceContext()?.surface === 'editor' || !sessionListOwnsComposer());
-  if (isActiveSessionVisible) markSessionSeen(sessionId);
-  else markSessionResponseCompleted(sessionId);
+  // V2 can finish without a message update. Use the same server time in every
+  // window, even when one receives the idle event after another has read it.
+  if (isActiveSessionVisible) markSessionSeen(sessionId, idleAt);
+  else if (latestCompletion(sessionId) === previousCompletion)
+    markSessionResponseCompleted(sessionId, idleAt);
 }

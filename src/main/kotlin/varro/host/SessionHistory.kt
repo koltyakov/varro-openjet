@@ -78,10 +78,11 @@ internal class SessionHistory(
 
     /**
      * OpenCode changed [projectID]'s saved worktrees. Drops that project's cached inventories and
-     * returns whether this view had read any, so only lists that showed its worktrees reload.
+     * returns whether this view received labels or options derived from them, so only lists that
+     * showed its worktrees reload. A removal that already dropped the cache still counts.
      */
     @Synchronized fun worktreesUpdated(projectID: String): Boolean {
-        var changed = locations.invalidateProject(projectID)
+        var changed = locations.invalidateLabels(projectID)
         for (state in states.values) {
             if (state.project != projectID) continue
             state.revision++
@@ -158,7 +159,8 @@ internal class SessionHistory(
     private fun matcher(root: String, project: JsonObject, batch: SessionHistoryBatch): Matcher {
         val git = project.gitID()
         val trees = if (git != null && backend.apiVersion == 2) try {
-            locations.gitWorktrees(git, root, { false }, batch.options(root))
+            // Scope options and history results derive from this inventory.
+            locations.labeledWorktrees(git, root, { false }, batch.options(root))
         } catch (failure: Exception) {
             batch.checkCaller()
             if (failure is HttpTimeoutException) throw failure

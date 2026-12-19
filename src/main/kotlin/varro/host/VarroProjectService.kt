@@ -96,6 +96,9 @@ class VarroProjectService(private val project: Project) : Disposable {
         com.intellij.openapi.application.PathManager.getConfigPath(), "varro", project.locationHash, "queued-dispatches.json",
     ), store.queuedMessages)
     private val modelStore = VarroModelStore.getInstance()
+    private val sessionReads = varro.store.SessionReadStore.getInstance()
+    /** Reads embedded in each view's page, so `ready` sends only those that landed since. */
+    private val embeddedReads = java.util.concurrent.ConcurrentHashMap<String, Map<String, Long>>()
     val editor: EditorIntegration = EditorIntegration(project)
     val terminal: TerminalService = TerminalService(project)
     private val attachments = AttachmentStore(
@@ -357,6 +360,11 @@ class VarroProjectService(private val project: Project) : Disposable {
             broadcast("todo-sessions/sync", Json.obj("sessionIds" to ids))
         }
         Disposer.register(this, Disposable { removeTodoListener() })
+        // Reads in any project window clear the same chat's unread marker here.
+        ApplicationManager.getApplication().messageBus.connect(this)
+            .subscribe(varro.store.SessionReadStore.TOPIC, varro.store.SessionReadStore.Listener { changes ->
+                broadcast("session-read-state/sync", Json.obj("state" to varro.store.SessionReadStore.toJson(changes)))
+            })
         ApplicationManager.getApplication().messageBus.connect(this)
             .subscribe(VarroModelStore.TOPIC, VarroModelStore.Listener {
                 broadcast("model-preferences/sync", modelStore.modelPreferences)
@@ -479,6 +487,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             proxies.remove(host)?.dispose()
             if (focusedHost === host) focusedHost = null
             queue.detach(viewId)
+            embeddedReads.remove(viewId)
             reconcilePermissionOwner()
             broadcastEditorTabs()
         }
@@ -524,6 +533,13 @@ class VarroProjectService(private val project: Project) : Disposable {
         ))
     }
 
+    /** A read in another window may have landed since this view's page was generated. */
+    private fun syncNewerReads(host: WebviewHost) {
+        val embedded = embeddedReads.remove(host.viewId).orEmpty()
+        val newer = sessionReads.list().filter { (id, seenAt) -> seenAt > (embedded[id] ?: -1) }
+        if (newer.isNotEmpty()) host.post("session-read-state/sync", Json.obj("state" to varro.store.SessionReadStore.toJson(newer)))
+    }
+
     private fun broadcastModelPreferences() {
         ApplicationManager.getApplication().messageBus.syncPublisher(VarroModelStore.TOPIC).preferencesChanged()
     }
@@ -567,6 +583,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             addProperty("remoteExtensionHost", IdeHostEnvironment.current.isRemoteHost())
             addProperty("supportsDetachedEditors", ChatEditorCompatibility.supportsDetachedEditors())
             add("browserStorage", store.browserStorage())
+            add("sessionReadState", varro.store.SessionReadStore.toJson(sessionReads.list().also { embeddedReads[viewId] = it }))
 
             add(
                 "webviewContext",
@@ -863,6 +880,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                         Json.obj("state" to store.sessionPlanState, "agents" to store.sessionPlanAgents),
                     )
                     broadcast("model-preferences/sync", modelStore.modelPreferences)
+                    host?.let(::syncNewerReads)
                     broadcastQueue()
                     host?.post("quota-continuations/sync", quotaContinuations.list())
                     schedulesChanged(schedules.state)
@@ -1069,6 +1087,13 @@ class VarroProjectService(private val project: Project) : Disposable {
                         }
                         store.sessionUnreadState = unread
                     }
+                }
+
+                "session-read-state/update" -> {
+                    val sessionId = payload.str("sessionId")?.takeIf(varro.store.SessionReadStore::isSessionId) ?: return
+                    val seenAt = varro.store.SessionReadStore.timestamp(payload?.get("seenAt")) ?: return
+                    // Every window, including this one, receives the change through the store's topic.
+                    sessionReads.merge(mapOf(sessionId to seenAt))
                 }
 
                 "session-unread-state/sync" -> {

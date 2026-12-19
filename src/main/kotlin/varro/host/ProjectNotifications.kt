@@ -51,7 +51,7 @@ internal class ProjectNotifications(
     private val state = AttentionNotifications(::preferences, ::isFocused, ::inScope, dismiss = {
         runCatching { lastNotification?.expire() }.onFailure { log.warn("Could not dismiss Varro IDE notification", it) }
         lastNotification = null
-    })
+    }, readAt = { varro.store.SessionReadStore.getInstance().seenAt(it) })
 
     init {
         app.messageBus.connect(this).subscribe(ApplicationActivationListener.TOPIC, object : ApplicationActivationListener {
@@ -63,6 +63,9 @@ internal class ProjectNotifications(
         val listener = java.beans.PropertyChangeListener { onEdt { state.update() } }
         focus.addPropertyChangeListener("activeWindow", listener)
         com.intellij.openapi.util.Disposer.register(this, Disposable { focus.removePropertyChangeListener("activeWindow", listener) })
+        // A reply read in another project window is no longer news here.
+        app.messageBus.connect(this).subscribe(varro.store.SessionReadStore.TOPIC,
+            varro.store.SessionReadStore.Listener { onEdt { state.read() } })
     }
 
     private fun preferences() = AttentionNotifications.Settings(settings.notificationsNative, buildSet {

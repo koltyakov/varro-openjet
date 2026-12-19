@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `856776d493c5`, version 1.2.0. Tested baselines are V1 1.19.6 and V2 2.6.4. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `8817ef1d6a17`, version 1.2.0. Tested baselines are V1 1.19.6 and V2 2.6.4. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4707,6 +4707,39 @@ client accepts gzip and adds weak ETags to catalog reads. OpenJet sends neither
 The published 2.6.4 adapter, managed-service and moved-session suites passed
 without skips. Unit fixtures cover worktree removal and refresh, the
 `worktree.updated` path, and stale-wait verification for a woken turn.
+
+## Varro 1.2.0 follow-up sync
+
+Reviewed Varro `856776d493c5..8817ef1d6a17`. The OpenCode SDK and client
+baselines are unchanged at V1 1.19.6 and V2 2.6.4.
+
+Reading a reply in one project window now clears its unread marker in other
+windows. OpenJet had kept read markers only in each project's browser storage
+and ignored the webview's `session-read-state/update`. The application-level
+`SessionReadStore` now records monotonic read times, embeds them as
+`sessionReadState`, sends reads that landed after a page was generated on
+`ready`, and broadcasts each change to every project's views as
+`session-read-state/sync`. Upstream shares reads across VS Code windows through
+a locked file in profile storage. OpenJet's project windows share one JVM, so
+an application service and message-bus topic replace the file and its watcher.
+Separate IDE products do not share reads.
+
+`session.execution.succeeded` now projects its server `created` time as the
+`session.status` `timestamp`, so every window marks the same completion time.
+Attention notifications use it as the completion time when no assistant
+message reported one, and skip or cancel a completion alert that a read in any
+window already covers, matching upstream's `sessionReadAt` check.
+
+A removed worktree dropped the cached inventory, so a later
+`worktree.updated` found nothing cached and left stale worktree labels.
+`SessionLocations` now remembers projects whose labels or scope options a view
+received, marking them before and after each labeled read, and
+`worktree.updated` reloads those views even after removal or eviction.
+
+Upstream also queues catalog reloads behind in-flight snapshots and remembers
+the last manual model per agent for **New Chat**. Both are vendored webview
+changes with no host counterpart. Unit fixtures cover the read store, read
+suppression of alerts, the idle timestamp and label tracking after removal.
 
 ## Verification
 

@@ -23,6 +23,9 @@ class SessionLocations(
     private val inventories = ConcurrentHashMap<List<Any?>, Inventory>()
     private val grants = ConcurrentHashMap<String, Grant>()
     private val refreshAttempts = ConcurrentHashMap<List<Any?>, Long>()
+    // Projects whose worktree labels or scope options this view received. Tracked apart from the
+    // inventory cache because removal and eviction drop that cache without reloading the list.
+    private val labelProjects = ConcurrentHashMap.newKeySet<String>()
     private val log = com.intellij.openapi.diagnostic.logger<SessionLocations>()
     private fun encode(value: String) = java.net.URLEncoder.encode(value, Charsets.UTF_8)
 
@@ -148,7 +151,7 @@ class SessionLocations(
         val root = roots().firstOrNull() ?: return items
         val projects = items.mapNotNull { it.asObjectOrNull().text("projectID") }.filter { it != "global" }.distinct()
         val known = projects.mapNotNull { project ->
-            try { project to gitWorktrees(project, root, cancelled) }
+            try { project to labeledWorktrees(project, root, cancelled) }
             catch (failure: Exception) {
                 if (cancelled() || failure is java.util.concurrent.CancellationException) throw failure
                 null
@@ -186,6 +189,28 @@ class SessionLocations(
         val keys = inventories.keys.filter { it.getOrNull(1) == projectID }
         keys.forEach(inventories::remove)
         return keys.isNotEmpty()
+    }
+
+    internal fun rememberLabels(projectID: String) {
+        labelProjects.add(projectID)
+    }
+
+    /**
+     * Reads an inventory whose result reaches the view as labels or scope options. Marks before the
+     * read so a change while it is pending still reloads, and again after a change consumed the mark.
+     */
+    internal fun labeledWorktrees(projectID: String, root: String, cancelled: () -> Boolean, bounded: RequestOptions? = null): Set<String> {
+        rememberLabels(projectID)
+        return gitWorktrees(projectID, root, cancelled, bounded).also { rememberLabels(projectID) }
+    }
+
+    /**
+     * Drops [projectID]'s inventories and returns whether this view received labels derived from
+     * them. The next labeled read marks the project again.
+     */
+    internal fun invalidateLabels(projectID: String): Boolean {
+        invalidateProject(projectID)
+        return labelProjects.remove(projectID)
     }
 
     private fun requestWorktreeRefresh(projectID: String, options: RequestOptions) {
@@ -259,7 +284,7 @@ class SessionLocations(
         hidden: Boolean = false, cancelled: () -> Boolean = { false }): JsonObject {
         val (root, current, projectID, options) = verifiedLocation(id, directory, retained, historyScope, hidden, cancelled)
         val worktree = try {
-            if (apiVersion() == 2) WorkspacePaths.normalizeIdentity(current) in gitWorktrees(projectID, root, cancelled)
+            if (apiVersion() == 2) WorkspacePaths.normalizeIdentity(current) in labeledWorktrees(projectID, root, cancelled)
             else {
                 val worktrees = read("/experimental/worktree?projectID=${encode(projectID)}", options).asArrayOrNull()
                 worktrees?.any {

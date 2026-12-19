@@ -40,7 +40,11 @@ internal object OpenCodeV2Events {
                 if (context.bool("backgroundPending") == true && data.obj("status").str("type") == "idle") add("status", background)
             }))
             "session.execution.started" -> return listOf(emit("session.status", Json.obj("sessionID" to sessionID, "status" to if (context.bool("backgroundPending") == true) background else status("busy"))))
-            "session.execution.succeeded" -> return listOf(emit("session.status", Json.obj("sessionID" to sessionID, "status" to if (context.bool("backgroundPending") == true) background else status("idle"))))
+            // The server's completion time lets every window agree on the same read marker.
+            "session.execution.succeeded" -> return listOf(emit("session.status", Json.obj("sessionID" to sessionID,
+                "status" to if (context.bool("backgroundPending") == true) background else status("idle")).apply {
+                event.long("created")?.let { addProperty("timestamp", it) }
+            }))
             "session.execution.interrupted" -> return listOf(
                 emit("session.error", Json.obj("sessionID" to sessionID, "error" to Json.obj("name" to "MessageAbortedError", "data" to Json.obj()))),
                 emit("session.status", Json.obj("sessionID" to sessionID, "status" to if (context.bool("backgroundPending") == true) background else status("idle"))).apply {
