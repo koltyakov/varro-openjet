@@ -61,6 +61,7 @@ internal class OpenCodeV2Adapter(
     @Volatile private var apiCapabilities: OpenCodeApiCapabilities? = null
     @Volatile private var nativeModelExclusions = false
     @Volatile private var nativeChatCatalog = false
+    @Volatile private var steeringResumeKeepsQueue = false
     private val cyberModel = Regex("^gpt-\\d+(?:\\.\\d+)?-cyber(?:-|$)")
 
     fun setServerVersion(version: String?) {
@@ -70,12 +71,13 @@ internal class OpenCodeV2Adapter(
         nativeModelExclusions = comparison != null && (comparison > 0 || (comparison == 0 && '-' !in release))
         val catalogComparison = release?.let { OpenCodeCli.compareVersions(it, "2.2.0") }
         nativeChatCatalog = catalogComparison != null && (catalogComparison > 0 || (catalogComparison == 0 && '-' !in release))
+        steeringResumeKeepsQueue = release?.let { OpenCodeCli.compareVersions(it, "2.6.5") < 0 } == true
     }
 
     fun reset() {
         stepFiles.reset()
         synchronized(backgroundWork) { backgroundGeneration++; backgroundJobs.reset(); backgroundWork.reset() }
-        nativeChatCatalog = false; nativeModelExclusions = false; apiCapabilities = null; childTasks.reset(); backgroundServices.reset(); permissions.clear(); forms.clear(); contexts.clear(); inputTypes.clear(); failures.clear(); parents.clear(); oauth.clear()
+        nativeChatCatalog = false; nativeModelExclusions = false; steeringResumeKeepsQueue = false; apiCapabilities = null; childTasks.reset(); backgroundServices.reset(); permissions.clear(); forms.clear(); contexts.clear(); inputTypes.clear(); failures.clear(); parents.clear(); oauth.clear()
     }
 
     fun events(event: JsonObject): List<JsonObject> {
@@ -527,7 +529,13 @@ internal class OpenCodeV2Adapter(
                     val pending = inbox.firstOrNull { it.asObjectOrNull().str("type") == "user" && it.asObjectOrNull().str("delivery") == "steer" }
                         .asObjectOrNull() ?: return result(false)
                     check(pending.text("id") != null) { "Invalid OpenCode v2 steering message id" }
-                    // Prompt wakes also drain queued input. Interrupt resumes only existing steering.
+                    // Since 2.6.5, interrupt?resume=true also runs queued prompts after steering.
+                    // Only resume a mixed inbox on servers known to keep those prompts parked.
+                    check(steeringResumeKeepsQueue || inbox.none {
+                        it.asObjectOrNull().str("type") == "user" && it.asObjectOrNull().str("delivery") == "queue"
+                    }) {
+                        "Cannot resume steering separately while OpenCode has queued prompts. Review and clear the queue in OpenCode, then retry."
+                    }
                     raw("POST", "$endpoint/interrupt?resume=true", Json.obj())
                     return result(true)
                 }

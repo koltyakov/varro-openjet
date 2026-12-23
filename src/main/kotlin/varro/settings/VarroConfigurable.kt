@@ -106,6 +106,11 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                     .bindItem(settings::chatBusySendMode.toNullableProperty())
                     .comment("Enter and Send use this action. Ctrl+Enter or Cmd+Enter uses the other. Both queue when steering is unavailable.")
             }
+            row("Unsent drafts:") {
+                comboBox(listOf("shared", "perSession"))
+                    .bindItem(settings::chatDraftScope.toNullableProperty())
+                    .comment("shared keeps one draft as you switch chats. perSession restores each chat's own draft, with a separate one for New Chat. Each mode keeps its own drafts.")
+            }
             row {
                 checkBox("Show line-by-line edits in file-change cards")
                     .bindSelected(settings::chatShowFileDiffs)

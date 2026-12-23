@@ -15,7 +15,7 @@ For installation and your first chat, see [Getting started](../README.md#getting
 
 ## Chat and shortcuts
 
-Chat in the tool window or an editor tab. To detach a chat, choose **Open in Window** on IDE 2026.1 or later. On older IDEs, drag an editor tab into a separate window. Your draft follows you when you switch sessions. Each view and workspace keeps a separate draft.
+Chat in the tool window or an editor tab. To detach a chat, choose **Open in Window** on IDE 2026.1 or later. On older IDEs, drag an editor tab into a separate window. Your draft follows you when you switch sessions. To give each chat its own draft, set **Chat > Unsent drafts** to `perSession`. Each view and workspace keeps separate drafts.
 
 Select a suggestion in an empty chat to start an editable draft. Suggestions use the current file, project markers and local Git status.
 
@@ -72,11 +72,13 @@ Use the commit toolbar to generate a commit message. This leaves staging and com
 ## Sessions and worktrees
 
 - Choose **Mark as ToDo** in the session menu to flag a chat for later. The next prompt or deletion clears the mark.
-- Reading a reply in one project window clears its unread marker in the other windows.
+- Reading a reply in one project window clears its unread marker in the other windows. Replies that arrive while you are away stay unread.
 - Expand **Archive** to browse archived chats. It appears when the selected scope has archived chats.
 - Restore deleted sessions from the recycle bin for up to seven days.
 
 Choose **Nested** to include subfolders or **Worktree** to group chats by Git checkout. Search for `*` on its own to show only subfolders or only other worktrees. The picker appears when another scope has chats or there is older history to check.
+
+From a chat or group menu, open a terminal in its folder. For a worktree outside the project, **Worktree Files** browses its files in a separate tool window. Neither works with an attached server.
 
 Use the group menu to archive all chats in a folder or worktree. On OpenCode V2, **Remove worktree…** archives the chats and removes the clean worktree. Varro keeps worktrees with uncommitted changes or running chats, and any worktree open in this project.
 

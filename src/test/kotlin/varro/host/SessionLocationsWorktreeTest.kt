@@ -64,6 +64,35 @@ class SessionLocationsWorktreeTest {
         assertEquals(listOf("GET /experimental/worktree?projectID=project"), f.calls)
     }
 
+    @Test fun `local views of the worktree close after verification and before deletion`() {
+        val f = Fixture()
+        val closed = mutableListOf<String>()
+        f.locations.removeWorktree("ses_tree", "/worktrees/feature", f.session, "project") {
+            closed += it
+            assertEquals("GET /experimental/worktree?projectID=project", f.calls.last())
+        }
+        assertEquals(listOf("/worktrees/feature"), closed)
+        assertEquals("DELETE /experimental/worktree?projectID=project", f.calls.last())
+
+        val unverified = Fixture().apply { inventory = com.google.gson.JsonArray() }
+        assertThrows(IllegalStateException::class.java) {
+            unverified.locations.removeWorktree("ses_tree", "/worktrees/feature", unverified.session, "project") { fail("Kept views must stay open") }
+        }
+    }
+
+    @Test fun `only registered Git worktrees of a project scoped root count as project worktrees`() {
+        fun check(directory: String = "/worktrees/feature", scope: String = "project", change: Fixture.() -> Unit = {}) =
+            Fixture().apply(change).locations.isProjectWorktree(directory, scope)
+        assertTrue(check())
+        assertFalse(check("/worktrees/other"))
+        assertFalse(check("/worktrees/feature/nested"))
+        assertFalse(check(scope = "directory"))
+        assertFalse(check(scope = "nested"))
+        assertFalse(check { version = 1 })
+        assertFalse(check { project.addProperty("vcs", "none") })
+        assertFalse(check { inventory = Json.obj("malformed" to true) })
+    }
+
     @Test fun `a failed refresh still verifies against a fresh inventory`() {
         val f = Fixture()
         f.refreshFailure = IllegalStateException("remote server")

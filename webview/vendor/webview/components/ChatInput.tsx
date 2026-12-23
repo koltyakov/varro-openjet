@@ -23,6 +23,7 @@ import { hostMetadata } from '../host/extensions';
 import { isSameWorkspacePath } from '../../shared/workspace-path';
 import { requestWorkspaceSelection } from '../lib/workspace-selection';
 import { toggleIssuesEnabled } from '../lib/state-attachments';
+import { attachmentDraftKey } from '../lib/input-draft-persistence';
 import type { DroppedFile, DatabaseTableReference, ExtensionMessage } from '../../shared/protocol';
 import {
   PROBLEMS_REFERENCE,
@@ -33,6 +34,7 @@ import {
   state,
   inputText,
   currentDraftKey,
+  defaultAppState,
   draftSessionId,
   onBeforeDraftSwitch,
   writeOwnedDraft,
@@ -522,6 +524,7 @@ export function ChatInput(
   const compressionOwner = createMemo(() =>
     JSON.stringify([
       composerSessionId(),
+      state.draftScope,
       getFileSearchScopeKey(),
       getNewChatDraftGeneration(),
       composerEditingMessage()?.messageId,
@@ -706,6 +709,7 @@ export function ChatInput(
 
   const commands = createComposerCommands({
     props,
+    isPastedPath: history.isPastedPath,
     ownsQueuedMessage,
     setShowBusyMenu,
     setShowMcpPicker,
@@ -728,6 +732,7 @@ export function ChatInput(
   const completions = createComposerCompletions({
     attachments,
     commands,
+    isPastedPath: history.isPastedPath,
     get richEditorRef() {
       return richEditorRef;
     },
@@ -897,35 +902,42 @@ export function ChatInput(
         return;
       }
       if (msg.type === 'pdfs/picked') {
+        if ((msg.draftKey ?? null) !== attachmentDraftKey(currentDraftKey())) return;
         const rejected = msg.payload.filter((pdf) => !addNativePdf(pdf));
         if (rejected.length > 0) {
           showSessionActionFeedback('PDFs must total 20 MiB or less', 'warning');
         }
         return;
       }
-      if (msg.type === 'pdfs/stored') {
-        if (!setNativePdfContextFile(msg.payload.id, msg.payload.contextFile)) {
+      if (msg.type === 'images/stored' || msg.type === 'pdfs/stored') {
+        const { id, contextFile } = msg.payload;
+        const image = msg.type === 'images/stored';
+        const storedUrl = image ? pendingImageStores.get(id) : undefined;
+        if (image) pendingImageStores.delete(id);
+        let applied = false;
+        if ((msg.draftKey ?? null) === attachmentDraftKey(currentDraftKey())) {
+          const current = state.clipboardImages.find((item) => item.id === id);
+          applied = image
+            ? (storedUrl === undefined || current?.url === storedUrl) &&
+              setClipboardImageContextFile(id, contextFile)
+            : setNativePdfContextFile(id, contextFile);
+        } else {
+          const tray = defaultAppState.parkedDraft(msg.draftKey ?? null);
+          const items = image ? tray?.clipboardImages : tray?.nativePdfs;
+          const index = items?.findIndex((item) => item.id === id) ?? -1;
+          const item = items?.[index];
+          if (items && item && (storedUrl === undefined || storedUrl === item.url)) {
+            items[index] = { ...item, contextFile: { ...contextFile, type: 'file' } };
+            applied = true;
+          }
+        }
+        if (!applied) {
           postMessage({
             type: 'images/release',
-            payload: { paths: [msg.payload.contextFile.path], deferred: false },
+            payload: { paths: [contextFile.path], deferred: false },
           });
         }
-        return;
-      }
-      if (msg.type === 'images/stored') {
-        const storedUrl = pendingImageStores.get(msg.payload.id);
-        pendingImageStores.delete(msg.payload.id);
-        const current = state.clipboardImages.find((image) => image.id === msg.payload.id);
-        if (
-          (storedUrl !== undefined && current?.url !== storedUrl) ||
-          !setClipboardImageContextFile(msg.payload.id, msg.payload.contextFile)
-        ) {
-          postMessage({
-            type: 'images/release',
-            payload: { paths: [msg.payload.contextFile.path], deferred: false },
-          });
-        }
-        setImageStoreRevision((revision) => revision + 1);
+        if (image) setImageStoreRevision((revision) => revision + 1);
         return;
       }
       if (msg.type === 'database/attached') {
@@ -1143,13 +1155,17 @@ export function ChatInput(
     };
   });
 
-  createEffect(composerSessionId, () => {
-    pastedFileChipText.clear();
-    setHistoryIndex(null);
-    setHistoryDraft('');
-    setCompletionIndex(0);
-    composerHistory.reset(untrack(captureComposerSnapshot));
-  });
+  createEffect(
+    () => [composerSessionId(), state.draftScope, state.editorContext.workspacePath],
+    () => {
+      pastedFileChipText.clear();
+      history.setPastedPath(undefined);
+      setHistoryIndex(null);
+      setHistoryDraft('');
+      setCompletionIndex(0);
+      composerHistory.reset(untrack(captureComposerSnapshot));
+    }
+  );
 
   createEffect(
     () => {
@@ -1171,6 +1187,7 @@ export function ChatInput(
         pastedFileChipText.has(path)
       );
       if (history.applyingComposerHistory) return;
+      if (!snapshot.pastedPath) history.setPastedPath(undefined);
       untrack(() => composerHistory.record(snapshot));
     }
   );
@@ -1280,6 +1297,8 @@ export function ChatInput(
   }
   onCleanup(
     onBeforeDraftSwitch(() => {
+      invalidatePendingPdfAttachments();
+      clearPendingTableAttachments();
       if (queuedMessageEdit()?.sessionId === composerSessionId()) cancelQueuedMessageEdit();
       if (editingMessage()?.sessionId === composerSessionId()) cancelMessageEdit();
     })
@@ -2304,7 +2323,13 @@ export function ChatInput(
             onKeyDown={handleKeydown}
             onHistory={applyComposerHistoryAction}
             onPaste={handlePaste}
-            onPasteInsertion={handlePasteInsertion}
+            onPasteInsertion={(event, insertion) => {
+              if (insertion && !insertion.value.slice(0, insertion.start).trim()) {
+                const path = insertion.text.trimStart().match(/^\/[^\s/]+\/\S*/)?.[0];
+                if (path) history.setPastedPath(path);
+              }
+              return handlePasteInsertion(event, insertion);
+            }}
             onFocus={() => {
               setIsFocused(true);
             }}

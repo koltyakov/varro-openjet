@@ -636,9 +636,38 @@ class OpenCodeV2Test {
                 else -> error("Unexpected request $path")
             }
         }
+        native.setServerVersion("2.6.4")
         assertTrue(native.request("POST", "/session/ses_test/resume-steering", null, RequestOptions()).data!!.asBoolean)
         assertEquals(listOf("/api/session/ses_test/inbox", "/api/session/ses_test/interrupt?resume=true"), calls.map { it.first })
         assertEquals(Json.obj(), calls.last().second)
+    }
+
+    @Test fun `steering and queued prompts stay pending where a separate resume is unsafe`() {
+        for (version in listOf("2.6.5", "2.7.0", null)) {
+            val calls = mutableListOf<String>()
+            val native = adapter { method, path, _ ->
+                calls.add("$method $path")
+                Json.obj("data" to listOf(Json.obj("id" to "msg_steer", "type" to "user", "delivery" to "steer"),
+                    Json.obj("id" to "msg_queue", "type" to "user", "delivery" to "queue")))
+            }
+            native.setServerVersion(version)
+            val failure = assertThrows(IllegalStateException::class.java) {
+                native.request("POST", "/session/ses_test/resume-steering", null, RequestOptions())
+            }
+            assertTrue(failure.message!!.startsWith("Cannot resume steering separately"))
+            assertEquals(listOf("GET /api/session/ses_test/inbox"), calls)
+        }
+    }
+
+    @Test fun `steering without queued prompts resumes on current servers`() {
+        val calls = mutableListOf<String>()
+        val native = adapter { method, path, _ ->
+            calls.add("$method $path")
+            if (method == "GET") Json.obj("data" to listOf(Json.obj("id" to "msg_steer", "type" to "user", "delivery" to "steer"))) else null
+        }
+        native.setServerVersion("2.6.7")
+        assertTrue(native.request("POST", "/session/ses_test/resume-steering", null, RequestOptions()).data!!.asBoolean)
+        assertEquals("POST /api/session/ses_test/interrupt?resume=true", calls.last())
     }
 
     @Test fun `steering resume is a no-op when only queued or non-user input remains`() {

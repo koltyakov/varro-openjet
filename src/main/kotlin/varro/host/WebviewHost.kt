@@ -91,10 +91,13 @@ class WebviewHost(
     private val ready = AtomicBoolean(false)
     private val disposed = AtomicBoolean(false)
     private val windowChatThemeReversed = AtomicBoolean(VarroSettings.getInstance().windowChatThemeReversed)
+    private val chatFocused = AtomicBoolean(false)
+    private var postedAttention: JsonObject? = null
     private val messages = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "Varro messages $viewId").apply { isDaemon = true }
     }
     private val tasks = ViewTasks()
+    internal val drafts = DraftAttachments(::post)
     internal val starters = StarterWatch(project) { post("starters/update", it) }
 
     fun runTask(latest: Boolean = false, work: (() -> Boolean) -> Unit) = tasks.submit(latest, work)
@@ -108,8 +111,10 @@ class WebviewHost(
         component.addHierarchyListener { event ->
             if (event.changeFlags and java.awt.event.HierarchyEvent.SHOWING_CHANGED.toLong() != 0L && !disposed.get()) {
                 onReadinessChanged()
+                postAttention()
             }
         }
+        ViewAttention.getInstance().listen(this, ::postAttention)
         Disposer.register(this, browser)
         installMessageChannel()
         installAssetHandler()
@@ -207,6 +212,25 @@ class WebviewHost(
         if (changed) metrics?.ready()
         outbound.markReady()
         if (changed) onReadinessChanged()
+        // A reloaded document starts from the attended default, so send it the current state again.
+        ApplicationManager.getApplication().invokeLater {
+            postedAttention = null
+            postAttention()
+        }
+    }
+
+    fun setChatFocused(focused: Boolean) {
+        if (chatFocused.getAndSet(focused) != focused) ApplicationManager.getApplication().invokeLater { postAttention() }
+    }
+
+    /** Lets the view leave replies unread while nobody is there to see them. Runs on the EDT. */
+    private fun postAttention() {
+        if (disposed.get() || project.isDisposed) return
+        val next = ViewAttention.payload(isReady, component.isShowing, ViewAttention.isWindowActive(project),
+            chatFocused.get(), ViewAttention.getInstance().isActive) ?: return
+        if (next == postedAttention) return
+        postedAttention = next
+        post("view-attention/update", next)
     }
 
     // --- Asset serving --------------------------------------------------------
@@ -338,6 +362,7 @@ class WebviewHost(
         metrics?.loading()
         if (ready.getAndSet(false)) onReadinessChanged()
         outbound.reset()
+        drafts.reset()
         browser.loadURL(WebviewAssets.INDEX_URL)
     }
 

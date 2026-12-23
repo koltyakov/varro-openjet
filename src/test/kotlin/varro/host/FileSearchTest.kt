@@ -17,8 +17,22 @@ class FileSearchTest {
         assertEquals(listOf("src/main/App.kt", "src/main/app.ts"), search("src\\main"))
     }
 
+    @Test fun `ranking follows upstream's exact prefix contiguous and fuzzy tiers`() {
+        fun ranked(query: String, limit: Int, paths: List<String>) = FileSearch<String>(query, limit)
+            .also { search -> paths.forEach { search.offer(it, it) } }.results()
+
+        val tiers = listOf("src/Var", "src/various.ts", "src/myVar.ts", "src/v-a-r.ts")
+        assertEquals(tiers, ranked("VaR", 12, listOf("src/v-r-a.ts") + tiers.reversed()))
+        val scattered = listOf(".agents/grill-me/SKILL.md", "docs/knowledge/research/labubu.md")
+        assertEquals(scattered, ranked("grsl", 12, listOf("docs/grill/s.md") + scattered.reversed()))
+        // Contiguous matches must win before the limit drops scattered ones.
+        assertEquals(listOf("README.md", "src/session-read-state.ts"),
+            ranked("ReAd", 2, listOf("src/render/a/d.ts", "src/session-read-state.ts", "README.md")))
+        assertEquals(emptyList<String>(), ranked("z", 12, tiers))
+    }
+
     @Test fun `ranking is bounded deterministic and prefers filenames over path matches`() {
-        assertEquals(listOf("docs/app-guide.md", "src/main/App.kt"), search("app", 2))
+        assertEquals(listOf("src/main/App.kt", "src/main/app.ts"), search("app", 2))
         assertEquals(1, search("app", -5).size)
         val rank = FileSearch<Int>("file", 10)
         repeat(100_000) { rank.offer(it, "file-$it.kt") }

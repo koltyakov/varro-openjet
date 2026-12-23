@@ -73,6 +73,7 @@ class RestProxy internal constructor(
     private val openContextInspector: (ContextInspection) -> Unit = { error("Context inspector unavailable") },
     private val onPromptRequested: (String) -> Unit = {},
     private val historyChanged: (Boolean) -> Unit = {},
+    private val folders: SessionFolders = SessionFolders.Unavailable,
 ) {
     internal constructor(
         project: Project,
@@ -95,10 +96,11 @@ class RestProxy internal constructor(
         openContextInspector: (ContextInspection) -> Unit = { error("Context inspector unavailable") },
         onPromptRequested: (String) -> Unit = {},
         historyChanged: (Boolean) -> Unit = {},
+        folders: SessionFolders = SessionFolders.Unavailable,
     ) : this(ServerBackend(server), ProjectWorkspace(project, context), store, services, postResponse, admitQueuedDispatch,
         completeQueuedDispatch, selections, isPermissionAutomationLeaseCurrent, transfers, grants, catalog,
         titleFallback = titleFallback, setupGuides = setupGuides, openContextInspector = openContextInspector, onPromptRequested = onPromptRequested,
-        historyChanged = historyChanged)
+        historyChanged = historyChanged, folders = folders)
 
     /** The OpenCode server as the proxy uses it. Tests supply a recording fake. */
     interface Backend {
@@ -392,7 +394,10 @@ class RestProxy internal constructor(
         }
         val varroSession = ApiRoutes.varroSessionId(path)
         val sessionId = varroSession ?: request.segments.takeIf { it.size >= 2 && it[0] == "session" }?.get(1)?.takeIf { it != "status" }
-        request.query["directory"]?.firstOrNull()?.let { requestDirectories.require(sessionId, it) }
+        request.query["directory"]?.firstOrNull()?.let {
+            if (method != "POST" || request.pathname != "/session" || requestDirectories.isAuthorized(null, it) || !locations.isProjectWorktree(it, store.sessionHistoryScope))
+                requestDirectories.require(sessionId, it)
+        }
         if (varroSession != null && request.segments.lastOrNull() == "activate") {
             body.asObjectOrNull().text("directory")?.let { requestDirectories.require(varroSession, it) }
         }
@@ -1093,7 +1098,13 @@ class RestProxy internal constructor(
             "location" -> locations.location(sessionId, directory, transfers?.get(sessionId), store.sessionHistoryScope,
                 sessionId in store.hiddenSessionIds, isCancelled)
             "worktree" -> Json.toElement(locations.removeWorktree(sessionId, directory, transfers?.get(sessionId),
-                store.sessionHistoryScope, sessionId in store.hiddenSessionIds || trash.isHidden(sessionId), isCancelled))
+                store.sessionHistoryScope, sessionId in store.hiddenSessionIds || trash.isHidden(sessionId), isCancelled, folders::closeFiles))
+            "terminal", "files" -> {
+                val folder = locations.folder(sessionId, directory, transfers?.get(sessionId), store.sessionHistoryScope,
+                    sessionId in store.hiddenSessionIds || trash.isHidden(sessionId), isCancelled)
+                if (action == "terminal") folders.openTerminal(folder) else folders.showFiles(folder)
+                Json.toElement(true)
+            }
             "session" -> {
                 require(sessionId !in store.hiddenSessionIds) { "404 Session not found" }
                 val linked = body.asObjectOrNull().obj("action").str("sessionId")

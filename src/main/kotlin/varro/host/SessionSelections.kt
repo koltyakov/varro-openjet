@@ -4,6 +4,7 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import varro.protocol.*
+import varro.server.ReadOrder
 import varro.store.VarroStore
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.locks.ReentrantLock
@@ -33,13 +34,26 @@ class SessionSelections(
         try { return entry.lock.withLock(action) } finally { release(id) }
     }
 
-    fun observe(session: JsonObject) {
+    /** Newest read or confirmed write each session's selections came from. */
+    private val orders = ConcurrentHashMap<String, Long>()
+
+    fun forget(id: String) { orders.remove(id) }
+
+    /** [readOrder] is the [ReadOrder] taken before the session was requested; live events have none. */
+    fun observe(session: JsonObject, readOrder: Long? = null) {
         val id = session.text("id") ?: return
         val entry = retain(id)
         try {
             // A response/event during a local write must not publish an unconfirmed selection.
             if (entry.lock.isHeldByCurrentThread || !entry.lock.tryLock()) return
-            try { restore(id, session.obj("metadata")) } finally { entry.lock.unlock() }
+            try {
+                // A read sent before the current selection was confirmed can return after it.
+                if (readOrder != null) {
+                    if (readOrder < (orders[id] ?: 0)) return
+                    if (session.obj("metadata").obj("varro") != null) orders[id] = readOrder
+                }
+                restore(id, session.obj("metadata"))
+            } finally { entry.lock.unlock() }
         } finally { release(id) }
     }
 
@@ -110,6 +124,7 @@ class SessionSelections(
             request("PATCH", path, body, directory).asObjectOrNull()
                 ?: error("Could not save session selection metadata")
         } else session!!
+        orders[id] = ReadOrder.next()
         restore(id, metadata, selectionId)
         return confirmed
     }

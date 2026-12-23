@@ -47,7 +47,7 @@ import {
 } from '../../lib/state';
 import { WindowedSessionItems } from './WindowedSessionItems';
 import { SessionListEmpty } from './SessionListEmpty';
-import { setHostDragImage } from '../../host/extensions';
+import { setHostDragImage, supportsEditors, supportsTerminals } from '../../host/extensions';
 import {
   applySessionListAction,
   selectSession,
@@ -82,6 +82,10 @@ import {
 } from '../../lib/background-session-status';
 import { onMessage, postMessage } from '../../lib/bridge';
 import { setManualWorkspaceSelection } from '../../lib/app-state';
+import { STORAGE_KEYS, writeStored } from '../../lib/state-storage';
+import { isViewAttended } from '../../lib/view-attention';
+import { readStoredStringArray } from '../../lib/state-stored-values';
+import { startNewChatDraft } from '../../lib/new-chat-draft';
 import { requestWorkspaceSelection } from '../../lib/workspace-selection';
 import { ralphStore } from '../../lib/stores/ralph-store';
 import { isEmptySession, shouldHideEmptySessionFromList } from '../../lib/empty-session';
@@ -121,6 +125,7 @@ import {
 import { SharedSessionIcon } from './SharedSessionIcon';
 import { isNumber, isString, type UnknownRecord, isObject } from '../../lib/runtime-values';
 import { UiIcon } from '../UiIcon';
+import { PlusIcon } from '../PlusIcon';
 import {
   FormattedModelName,
   getWorkspaceCompactLabel,
@@ -129,7 +134,13 @@ import {
 import { Tooltip } from '../Tooltip';
 import { clampPopupToViewport } from '../../lib/popup-position';
 import { sessionDiffSummaries } from './session-diff-summaries';
-import { copySessionFolderPath, deleteSessionWorktree } from './session-location-actions';
+import {
+  canShowWorktreeFiles,
+  copySessionFolderPath,
+  deleteSessionWorktree,
+  openSessionTerminal,
+  showWorktreeFiles,
+} from './session-location-actions';
 import { sessionStore } from '../../lib/stores/session-store';
 import { sessionGoalStore } from '../../lib/stores/session-goal-store';
 import { isSessionTransferHidden } from '../../lib/session-transfer';
@@ -178,7 +189,7 @@ const SESSION_HISTORY_SCOPE_OPTIONS = [
   {
     scope: 'project',
     label: 'Worktree',
-    description: 'Group by worktree. Search for * to show only other worktrees.',
+    description: 'Group by worktree.',
     icon: gitIcon,
   },
 ] as const;
@@ -1412,9 +1423,6 @@ export function SessionListView(props: {
   const [activeGroupedSection, setActiveGroupedSection] = createSignal<
     SessionListGroupedSection | 'collapsed' | null
   >(null);
-  const [expandedWorktreeGroups, setExpandedWorktreeGroups] = createSignal<
-    ReadonlyMap<string, boolean>
-  >(new Map());
   const [worktreeMenu, setWorktreeMenu] = createSignal<{
     x: number;
     y: number;
@@ -1509,12 +1517,20 @@ export function SessionListView(props: {
     return [...folders.values()];
   });
   const worktreeGrouped = createMemo(() => sessionHistoryScope() === 'project');
+  const worktreeExpansionKey = createMemo(() => {
+    const directory = normalizeWorkspaceIdentity(sessionHistoryDirectory());
+    if (directory) return `${STORAGE_KEYS.expandedWorktreeGroups}:${directory}`;
+    const roots = (state.editorContext.workspaceFolders ?? []).map((folder) =>
+      normalizeWorkspaceIdentity(folder.path)
+    );
+    return `${STORAGE_KEYS.expandedWorktreeGroups}:${JSON.stringify(roots.toSorted())}`;
+  });
+  const [expandedWorktreeGroups, setExpandedWorktreeGroups] = createSignal<ReadonlySet<string>>(
+    () => new Set(worktreeGrouped() ? readStoredStringArray(worktreeExpansionKey()) : [])
+  );
   const isWorktreeGroupExpanded = (group: WorktreeSessionGroup) =>
-    expandedWorktreeGroups().get(group.key) ?? group.isMain;
-  const arrangeWorktreeRows = (
-    sessions: readonly Session[],
-    expandedGroups: ReadonlyMap<string, boolean>
-  ) => {
+    expandedWorktreeGroups().has(group.key);
+  const arrangeWorktreeRows = (sessions: readonly Session[]) => {
     const mainDirectory = sessionHistoryDirectory() ?? state.editorContext.workspacePath ?? null;
     const pinnedIds = new Set(state.pinnedSessionIds);
     const pinnedSessions: Session[] = [];
@@ -1554,7 +1570,7 @@ export function SessionListView(props: {
     const visibleSessions = [...pinnedSessions];
     for (const group of orderedGroups) {
       rows.push({ kind: 'worktree', key: `worktree:${group.key}`, group });
-      if (!(expandedGroups.get(group.key) ?? group.isMain)) continue;
+      if (!isWorktreeGroupExpanded(group)) continue;
       for (const session of group.sessions) {
         rows.push({ kind: 'session', key: session.id, session });
         visibleSessions.push(session);
@@ -1564,14 +1580,14 @@ export function SessionListView(props: {
   };
   const toggleWorktreeGroup = (group: WorktreeSessionGroup) =>
     setExpandedWorktreeGroups((current) => {
-      const next = new Map(current);
-      next.set(group.key, !(current.get(group.key) ?? group.isMain));
+      const next = new Set(current);
+      if (next.has(group.key)) next.delete(group.key);
+      else next.add(group.key);
+      writeStored(worktreeExpansionKey(), next.size ? [...next] : null);
       return next;
     });
   const arrangeSection = (sessions: Session[]) =>
-    worktreeGrouped()
-      ? arrangeWorktreeRows(sessions, expandedWorktreeGroups()).visibleSessions
-      : sessions;
+    worktreeGrouped() ? arrangeWorktreeRows(sessions).visibleSessions : sessions;
   const getSessionFolderLabel = (session: Session): string | null => {
     if (session.isGitWorktree)
       return (
@@ -2381,13 +2397,6 @@ export function SessionListView(props: {
   });
 
   createEffect(
-    () => [sessionHistoryDirectory(), worktreeGrouped()],
-    () => {
-      setExpandedWorktreeGroups(new Map());
-    }
-  );
-
-  createEffect(
     () => {
       const selected = folderFilter();
       return (
@@ -2461,7 +2470,7 @@ export function SessionListView(props: {
     });
     const rows = createMemo<SessionListRowData[]>(() =>
       grouped
-        ? arrangeWorktreeRows(orderedSessions(), expandedWorktreeGroups()).rows
+        ? arrangeWorktreeRows(orderedSessions()).rows
         : orderedSessions().map((session) => ({
             kind: 'session' as const,
             key: session.id,
@@ -2507,6 +2516,12 @@ export function SessionListView(props: {
                 onToggle={() => {
                   const current = rowsByKey().get(rowKey);
                   if (current?.kind === 'worktree') toggleWorktreeGroup(current.group);
+                }}
+                onNewSession={() => {
+                  const current = rowsByKey().get(rowKey);
+                  if (current?.kind === 'worktree') {
+                    startNewChatDraft(current.group.directory, current.group.isWorktree);
+                  }
                 }}
                 onContextMenu={(event, group) => {
                   event.preventDefault();
@@ -3146,25 +3161,41 @@ export function SessionListView(props: {
                 when={menu().confirming}
                 fallback={
                   <>
-                    <button
-                      type="button"
-                      role="menuitem"
-                      onClick={() => {
-                        const current = menu();
-                        setWorktreeMenu(null);
-                        postMessage({
-                          type: 'vscode/open-folder',
-                          payload: {
-                            sessionId: current.group.sessions[0]!.id,
-                            directory: current.group.directory,
-                          },
-                        });
-                      }}
-                    >
-                      {menu().group.isWorktree
-                        ? 'Open worktree in new window'
-                        : 'Open folder in new window'}
-                    </button>
+                    <Show when={!menu().group.isMain && supportsEditors()}>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          const current = menu();
+                          setWorktreeMenu(null);
+                          postMessage({
+                            type: 'vscode/open-folder',
+                            payload: {
+                              sessionId: current.group.sessions[0]!.id,
+                              directory: current.group.directory,
+                            },
+                          });
+                        }}
+                      >
+                        Open in Editor
+                      </button>
+                    </Show>
+                    <Show when={supportsTerminals()}>
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          const current = menu();
+                          setWorktreeMenu(null);
+                          void openSessionTerminal(
+                            current.group.sessions[0]!.id,
+                            current.group.directory
+                          );
+                        }}
+                      >
+                        Open in Terminal
+                      </button>
+                    </Show>
                     <button
                       type="button"
                       role="menuitem"
@@ -3174,8 +3205,27 @@ export function SessionListView(props: {
                         void copySessionFolderPath(directory);
                       }}
                     >
-                      {menu().group.isWorktree ? 'Copy worktree path' : 'Copy folder path'}
+                      Copy path
                     </button>
+                    <Show
+                      when={menu().group.isWorktree && canShowWorktreeFiles(menu().group.directory)}
+                    >
+                      <div class="session-item-actions-separator" role="separator" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          const current = menu();
+                          setWorktreeMenu(null);
+                          void showWorktreeFiles(
+                            current.group.sessions[0]!.id,
+                            current.group.directory
+                          );
+                        }}
+                      >
+                        Worktree files
+                      </button>
+                    </Show>
                     <Show when={canArchiveGroup(menu().group) || canRemoveWorktree(menu().group)}>
                       <div class="session-item-actions-separator" role="separator" />
                       <Show when={canArchiveGroup(menu().group)}>
@@ -3262,8 +3312,10 @@ function SessionWorktreeGroupHeader(props: {
   group: () => WorktreeSessionGroup;
   collapsed: () => boolean;
   onToggle: () => void;
+  onNewSession: () => void;
   onContextMenu: (event: MouseEvent, group: WorktreeSessionGroup) => void;
 }) {
+  const newSessionLabel = () => `New session in ${getDirectoryName(props.group().directory)}`;
   return (
     <div
       ref={(element) => props.observe(element)}
@@ -3289,11 +3341,23 @@ function SessionWorktreeGroupHeader(props: {
           width={14}
           height={14}
         />
-        <span class="session-worktree-group-name" title={props.group().directory}>
-          {getDirectoryName(props.group().directory)}
+        <span class="session-worktree-group-label">
+          <span class="session-worktree-group-name" title={props.group().directory}>
+            {getDirectoryName(props.group().directory)}
+          </span>{' '}
+          <span class="session-worktree-group-count">({props.group().sessions.length})</span>
         </span>
-        <span class="session-worktree-group-count">{props.group().sessions.length}</span>
       </button>
+      <Tooltip content={newSessionLabel()} delay={500}>
+        <button
+          type="button"
+          class="session-worktree-group-new"
+          aria-label={newSessionLabel()}
+          onClick={props.onNewSession}
+        >
+          <PlusIcon class="session-worktree-group-new-icon" strokeWidth={1} />
+        </button>
+      </Tooltip>
     </div>
   );
 }
@@ -4250,6 +4314,7 @@ function SessionListItem(props: {
           isPinned={props.isPinned}
           showOpenInSidebar
           showOpenAsEditor
+          showLocationActions
           inputIdPrefix="session-rename"
           onMenuRef={(element) => {
             actionsMenuRef = element;
@@ -4420,7 +4485,10 @@ export function deriveSessionIndicators(
       }
       continue;
     }
-    if (editorSessionIds.has(displaySessionId)) continue;
+    const completedUnread =
+      sessionReadState?.completedUnread ?? isSessionCompletedResponseUnread(sessionId);
+    // An editor tab already shows its chat, unless the reply arrived with nobody there to read it.
+    if (editorSessionIds.has(displaySessionId) && (!completedUnread || isViewAttended())) continue;
     const selectedAgent = sessionReadState
       ? sessionReadState.selectedAgent
       : getSelectedAgentForSession(sessionId);
@@ -4435,9 +4503,7 @@ export function deriveSessionIndicators(
       }
       continue;
     }
-    if (!(sessionReadState?.completedUnread ?? isSessionCompletedResponseUnread(sessionId))) {
-      continue;
-    }
+    if (!completedUnread) continue;
     newlyCompletedIds.add(sessionId);
   }
 

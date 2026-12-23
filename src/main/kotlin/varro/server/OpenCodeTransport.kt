@@ -187,7 +187,8 @@ class OpenCodeTransport(
     /** Directory each observed session belongs to, learned from the event stream. */
     private val observedSessionDirectories = ConcurrentHashMap<String, String>()
 
-    var onSessionObserved: (com.google.gson.JsonObject) -> Unit = {}
+    /** Receives the session and the [ReadOrder] taken before its request was sent. */
+    var onSessionObserved: (com.google.gson.JsonObject, Long) -> Unit = { _, _ -> }
     var onRequestSucceeded: (String, String) -> Unit = { _, _ -> }
 
     private class StreamHandle(val generation: Int) {
@@ -212,6 +213,7 @@ class OpenCodeTransport(
             options.timeoutMs ?: requestTimeoutMs(method.uppercase(), path))
         val bounded = options.copy(deadlineNanos = minOf(options.deadlineNanos ?: requestedDeadline, requestedDeadline))
         bounded.checkCancelled()
+        val order = ReadOrder.next()
         if (method.equals("POST", true) && path.substringBefore('?') == "/global/dispose") {
             beforeReload()
             bounded.checkCancelled()
@@ -222,10 +224,10 @@ class OpenCodeTransport(
             val allowances = savedPermissions.prepare(method.uppercase(), path, body, bounded)
             val response = if (apiVersion == 2) v2.request(method.uppercase(), path, body,
                 bounded.copy(directory = bounded.directory ?: if (bounded.unscoped) null else workspaceDirectoryForRequest(method, path)))
-            else performRequest(method, path, body, bounded)
+            else performRequest(method, path, body, bounded, order)
             if (allowances.isNotEmpty()) savedPermissions.approved(allowances, bounded)
             if (apiVersion == 2 && !bounded.nativePaths && !bounded.sessionDirectoriesOnly && bounded.sessionDirectoryFilter == null)
-                observeSessions(method, path, response.data)
+                observeSessions(method, path, response.data, order)
             runCatching { onRequestSucceeded(method, path) }
                 .onFailure { log.warn("Request observer failed", it) }
             return response
@@ -233,7 +235,7 @@ class OpenCodeTransport(
         finally { activeRequestCount.decrementAndGet() }
     }
 
-    private fun performRequest(method: String, path: String, body: JsonElement?, options: RequestOptions): OpenCodeResponse {
+    private fun performRequest(method: String, path: String, body: JsonElement?, options: RequestOptions, order: Long = ReadOrder.next()): OpenCodeResponse {
         val timeoutMs = if (method == "POST" && SESSION_GENERATE_ROUTE.matches(path.substringBefore('?')))
             minOf(options.timeoutMs ?: SESSION_GENERATE_TIMEOUT_MS, SESSION_GENERATE_TIMEOUT_MS)
         else options.timeoutMs ?: requestTimeoutMs(method, path)
@@ -353,7 +355,7 @@ class OpenCodeTransport(
                 val id = session.str("id")
                 if (id != null) {
                     session.str("directory")?.let { observedSessionDirectories[id] = it }
-                    onSessionObserved(session)
+                    onSessionObserved(session, order)
                 }
             } }
         }
@@ -476,13 +478,13 @@ class OpenCodeTransport(
         return HealthInfo(false)
     }
 
-    private fun observeSessions(method: String, path: String, data: JsonElement?) {
+    private fun observeSessions(method: String, path: String, data: JsonElement?, order: Long) {
         val route = path.substringBefore('?')
         if (route != "/session" && !SESSION_BY_ID_ROUTE.matches(route) && !(method == "POST" && route.endsWith("/fork"))) return
         val sessions = if (data?.isJsonArray == true) data.asJsonArray.toList() else listOfNotNull(data)
         sessions.forEach { value -> value.asObjectOrNull()?.let { session -> session.str("id")?.let { id ->
             session.str("directory")?.let { observedSessionDirectories[id] = it }
-            onSessionObserved(session)
+            onSessionObserved(session, order)
         } } }
     }
 

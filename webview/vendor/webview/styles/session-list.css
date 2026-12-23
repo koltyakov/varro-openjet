@@ -760,18 +760,22 @@ body:not(.vscode-light):not(.vscode-high-contrast):not(.vscode-high-contrast-lig
   color: inherit;
 }
 
-.session-list-section-archive {
+.session-list-section-archive,
+.session-worktree-group-new {
   display: flex;
   align-items: center;
   justify-content: center;
   width: 24px;
   height: 24px;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.session-list-section-archive {
   border: none;
   border-radius: var(--radius-inset);
   background: none;
   color: inherit;
-  cursor: pointer;
-  flex-shrink: 0;
   opacity: 0.7;
   transition:
     opacity 0.1s,
@@ -820,14 +824,19 @@ body:not(.vscode-light):not(.vscode-high-contrast):not(.vscode-high-contrast-lig
 }
 
 .session-worktree-group-header {
-  padding: 8px 12px 2px;
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 4px 12px 2px;
 }
 
 .session-worktree-group-toggle {
   display: flex;
   align-items: center;
   gap: 6px;
-  width: 100%;
+  flex: 1;
+  min-width: 0;
+  min-height: 24px;
   padding: 2px 0;
   border: 0;
   background: none;
@@ -839,7 +848,36 @@ body:not(.vscode-light):not(.vscode-high-contrast):not(.vscode-high-contrast-lig
   cursor: pointer;
 }
 
-.session-worktree-group-toggle:hover {
+.session-worktree-group-new {
+  padding: 0;
+  color: var(--color-vscode-muted);
+  background: transparent;
+  border: none;
+  border-radius: var(--radius-inset);
+  transition:
+    opacity 120ms ease,
+    color 120ms ease,
+    background-color 120ms ease;
+}
+
+@media (hover: hover) {
+  .session-worktree-group-header:not(:hover) .session-worktree-group-new:not(:focus-visible) {
+    opacity: 0;
+  }
+
+  .session-worktree-group-new:hover {
+    color: var(--color-vscode-fg);
+    background: color-mix(in srgb, var(--color-vscode-toolbar-hover) 70%, transparent);
+  }
+}
+
+.session-worktree-group-new:focus-visible {
+  outline: 2px solid var(--color-vscode-accent);
+  outline-offset: 1px;
+}
+
+.session-worktree-group-toggle:hover,
+.session-worktree-group-toggle:focus-visible {
   color: var(--color-vscode-fg);
 }
 
@@ -851,16 +889,17 @@ body:not(.vscode-light):not(.vscode-high-contrast):not(.vscode-high-contrast-lig
   flex: 0 0 auto;
 }
 
-.session-worktree-group-name {
+.session-worktree-group-label {
   min-width: 0;
   overflow-wrap: anywhere;
   line-height: 1.3;
 }
 
 .session-worktree-group-count {
-  margin-left: auto;
   color: var(--color-vscode-muted);
-  font-weight: 400;
+  font-weight: 200;
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .session-item {
@@ -1198,6 +1237,11 @@ body:is(.vscode-light, .vscode-high-contrast-light) .session-item[data-selection
   height: 1px;
   margin: 4px 2px;
   background: color-mix(in srgb, var(--color-vscode-border-strong) 70%, transparent);
+}
+
+/* Hosts without editors or terminals can omit every action above the first separator. */
+.session-item-actions-separator:first-child {
+  display: none;
 }
 
 /* Toast for one-shot feedback and app errors. Sits just clear of the 36px chat

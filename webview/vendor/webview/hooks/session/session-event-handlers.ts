@@ -18,6 +18,7 @@ import {
 import { isRunningSessionStatus } from '../../lib/session-event-reducer';
 import { logWarn } from '../../lib/log';
 import { readWebviewInstanceContext } from '../../lib/state-stored-values';
+import { isViewAttended } from '../../lib/view-attention';
 import {
   invalidateSessionMessageWindowRequests,
   recordSessionMessageSnapshotMutation,
@@ -772,7 +773,7 @@ export function registerSessionEventHandlers(deps: EventHandlerDependencies) {
         ) ||
         hadActiveAssistantReply ||
         hasActiveAssistantReply(activeMessages);
-      if (isActiveChatVisible(sessionId)) {
+      if (isActiveChatVisible(sessionId) && isViewAttended()) {
         if (idleAt === undefined) sessionStore.markSessionSeen(sessionId);
         else sessionStore.markSessionSeen(sessionId, idleAt);
       }
@@ -957,7 +958,7 @@ export function registerSessionEventHandlers(deps: EventHandlerDependencies) {
   };
   const recordSessionInterruption = (sessionId: string, interruptedAt?: number) => {
     sessionStore.markSessionResponseInterrupted(sessionId, interruptedAt);
-    if (isActiveChatVisible(sessionId)) {
+    if (isActiveChatVisible(sessionId) && isViewAttended()) {
       sessionStore.markSessionSeen(sessionId);
     }
   };
@@ -1200,8 +1201,6 @@ export function registerSessionEventHandlers(deps: EventHandlerDependencies) {
 
     scheduleMessageSync(message.sessionID);
   };
-  const hasMessagePart = (messageID: string, partID: string) =>
-    findMessagePart(messageID, partID) !== null;
   const recoverMissingPartDeltas = (key: string, pending: MissingPartRecovery) => {
     if (pending.syncing || pendingMissingPartDeltas.get(key) !== pending) return;
 
@@ -1580,7 +1579,8 @@ export function registerSessionEventHandlers(deps: EventHandlerDependencies) {
           Number.isFinite(completedAt) &&
           !isContinuationStepFinish(getEventString(info, 'finish'))
         ) {
-          sessionStore.markSessionSeen(sessionID, completedAt);
+          if (isViewAttended()) sessionStore.markSessionSeen(sessionID, completedAt);
+          else sessionStore.markSessionResponseCompleted(sessionID, completedAt);
         }
         deps
           .syncSession(sessionID)
@@ -1711,15 +1711,21 @@ export function registerSessionEventHandlers(deps: EventHandlerDependencies) {
       const field = getEventString(p, 'field');
       if (!sessionID || !messageID || !partID || !delta || !field) return;
       if (!isSessionInActiveTree(sessionID)) return;
+      const part = findMessagePart(messageID, partID);
+      // V1 persists the final text before publishing the part's end time.
+      // Replaying an earlier fragment would also invalidate a pending history read.
+      if (
+        field === 'text' &&
+        (part?.type === 'text' || part?.type === 'reasoning') &&
+        part.time?.end !== undefined
+      )
+        return;
       const staleCompletedMessage = ignoreStaleProgressForCompletedMessage(sessionID, messageID);
       if (!staleCompletedMessage) {
         markSessionProgress(sessionID);
         uiStore.markLoadingActivity();
       }
-      if (
-        pendingMissingPartDeltas.has(getPartDeltaQueueKey(messageID, partID)) ||
-        !hasMessagePart(messageID, partID)
-      ) {
+      if (pendingMissingPartDeltas.has(getPartDeltaQueueKey(messageID, partID)) || !part) {
         if (seqStatus === 'gap') return;
         queueMissingPartDelta(sessionID, messageID, partID, delta, field);
         return;
@@ -1827,11 +1833,13 @@ export function registerSessionEventHandlers(deps: EventHandlerDependencies) {
           // Synchronized events arrive in durable order, so a contiguous seq means we have
           // not missed anything. Events that create transcript records still need a fetch
           // because Varro does not project those record types directly.
-          // V2 creates a separate assistant message for each step. A contiguous event
-          // sequence still needs a fetch when that new message is not loaded yet.
+          // V2 creates a separate assistant message for each step. If the first
+          // read is still pending at step end, it can return full text without
+          // completion after idle has already tried to settle the missing row.
           const transcriptSync =
             TRANSCRIPT_SYNC_SESSION_EVENTS.has(eventName) ||
-            (eventName === 'session.next.step.started' &&
+            ((eventName === 'session.next.step.started' ||
+              eventName === 'session.next.step.ended') &&
               'executionContinues' in p &&
               p.executionContinues === true &&
               !!assistantMessageID &&

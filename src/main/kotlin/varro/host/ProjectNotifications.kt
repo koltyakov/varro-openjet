@@ -51,7 +51,7 @@ internal class ProjectNotifications(
     private val state = AttentionNotifications(::preferences, ::isFocused, ::inScope, dismiss = {
         runCatching { lastNotification?.expire() }.onFailure { log.warn("Could not dismiss Varro IDE notification", it) }
         lastNotification = null
-    }, readAt = { varro.store.SessionReadStore.getInstance().seenAt(it) })
+    }, readAt = { varro.store.SessionReadStore.getInstance().seenAt(it) }, loadTitle = ::loadTitle)
 
     init {
         app.messageBus.connect(this).subscribe(ApplicationActivationListener.TOPIC, object : ApplicationActivationListener {
@@ -97,14 +97,15 @@ internal class ProjectNotifications(
         }
     }
 
-    fun observeSession(info: JsonObject) {
+    /** [readOrder] keeps a late read from undoing a newer rename. */
+    fun observeSession(info: JsonObject, readOrder: Long? = null) {
         val copy = info.deepCopy()
         onEdt {
             val id = copy.text("id") ?: return@onEdt
             val directory = copy.text("directory")
             if (directory != null && !WorkspacePaths.isSame(directory, project.basePath)) return@onEdt
             if (directory != null) rememberScope(id)
-            state.observeSession(copy)
+            state.observeSession(copy, readOrder = readOrder)
         }
     }
 
@@ -153,8 +154,18 @@ internal class ProjectNotifications(
     }
 
     private fun loadSession(id: String) {
-        if (!enabled() || inScope(id) == false || state.knowsSession(id) || !id.matches(Regex("[A-Za-z0-9_-]+")) || !loadingSessions.add(id)) return
+        if (enabled() && inScope(id) != false && !state.knowsSession(id)) readSession(id)
+    }
+
+    /** Shares a read already in flight. Delivery waits for the outcome, up to its own limit. */
+    private fun loadTitle(id: String) {
+        if (id !in loadingSessions && !readSession(id)) state.titleLoaded(id)
+    }
+
+    private fun readSession(id: String): Boolean {
+        if (!id.matches(Regex("[A-Za-z0-9_-]+")) || !loadingSessions.add(id)) return false
         val startedGeneration = generation
+        val order = varro.server.ReadOrder.next()
         app.executeOnPooledThread {
             val session = runCatching {
                 server.transport.request("GET", "/session/$id", options = RequestOptions(isCancelled = { disposed })).data.asObjectOrNull()
@@ -163,11 +174,13 @@ internal class ProjectNotifications(
                 if (startedGeneration != generation) return@onEdt
                 loadingSessions.remove(id)
                 if (session != null && inScope(id) == true) {
-                    state.observeSession(session)
+                    state.observeSession(session, readOrder = order)
                     session.text("parentID")?.let(::loadSession)
                 }
+                state.titleLoaded(id)
             }
         }
+        return true
     }
 
     private fun enabled() = preferences().let { it.native || it.sounds.isNotEmpty() }
@@ -237,16 +250,7 @@ internal class ProjectNotifications(
         }
     }
 
-    private fun isFocused(): Boolean {
-        val component = com.intellij.openapi.wm.WindowManager.getInstance().getIdeFrame(project)?.component
-        val frame = component?.let(javax.swing.SwingUtilities::getWindowAncestor)
-        var active = java.awt.KeyboardFocusManager.getCurrentKeyboardFocusManager().activeWindow
-        while (active != null) {
-            if (active === frame || (active as? IdeFrame)?.project === project) return true
-            active = active.owner
-        }
-        return false
-    }
+    private fun isFocused(): Boolean = ViewAttention.isWindowActive(project)
 
     override fun dispose() {
         disposed = true

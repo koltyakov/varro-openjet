@@ -117,7 +117,25 @@ class TerminalService(private val project: Project) {
         }
     }
 
+    /** Opens a focused shell in [directory] and reports failure to the caller. */
+    fun openIn(directory: String) {
+        check(isAvailable()) { "The IDE terminal is unavailable. Enable the Terminal plugin and try again." }
+        check(java.nio.file.Files.isDirectory(java.nio.file.Path.of(directory))) { "The conversation's folder is not available on this computer." }
+        ApplicationManager.getApplication().invokeAndWait {
+            check(!project.isDisposed) { "Project is closed" }
+            val title = java.nio.file.Path.of(directory).fileName?.toString() ?: directory
+            // See runTrusted for why this uses the legacy API.
+            @Suppress("DEPRECATION")
+            org.jetbrains.plugins.terminal.TerminalToolWindowManager.getInstance(project).createShellWidget(directory, title, true, true)
+        }
+    }
+
     companion object {
+        /** The terminal plugin is optional and can be disabled. */
+        fun isAvailable(): Boolean = runCatching {
+            Class.forName("org.jetbrains.plugins.terminal.TerminalToolWindowManager", false, TerminalService::class.java.classLoader)
+        }.isSuccess
+
         internal fun matchesOutput(text: String, output: String): Boolean {
             val lines = text.split(Regex("\r\n|\r|\n")).map(String::trim).filter(String::isNotEmpty)
             if (lines.isEmpty()) return false

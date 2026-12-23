@@ -101,6 +101,25 @@ class VarroProjectService(private val project: Project) : Disposable {
     private val embeddedReads = java.util.concurrent.ConcurrentHashMap<String, Map<String, Long>>()
     val editor: EditorIntegration = EditorIntegration(project)
     val terminal: TerminalService = TerminalService(project)
+    private val worktreeFiles = lazy { WorktreeFilesView(project, ::transferRoots).also { Disposer.register(this, it) } }
+    private val sessionFolders = object : SessionFolders {
+        override fun openTerminal(directory: String) {
+            requireLocalFolders("Opening a terminal in a conversation's folder")
+            terminal.openIn(directory)
+        }
+        override fun showFiles(directory: String) {
+            requireLocalFolders("Browsing a conversation's folder")
+            worktreeFiles.value.show(directory)
+        }
+        override fun closeFiles(directory: String) {
+            if (worktreeFiles.isInitialized()) worktreeFiles.value.closeWithin(directory)
+        }
+    }
+
+    /** An attached server's folders can belong to another computer or a container. */
+    private fun requireLocalFolders(action: String) = check(!server.isAttachOnly()) {
+        "$action is not supported in attach-only mode. Run this action on the OpenCode server host or inside the container."
+    }
     private val attachments = AttachmentStore(
         java.nio.file.Path.of(com.intellij.openapi.application.PathManager.getSystemPath(), "varro", "attachments", project.locationHash),
     ) { project.basePath }
@@ -324,7 +343,7 @@ class VarroProjectService(private val project: Project) : Disposable {
     fun stopOutdatedService() { outdatedServices.stopFromUser() }
 
     init {
-        server.transport.onSessionObserved = { session ->
+        server.transport.onSessionObserved = { session, order ->
             setupGuides.observe(server.url(), session)
             sessionGrants.observe(session)
             sessionCatalog.observe(session)
@@ -332,8 +351,8 @@ class VarroProjectService(private val project: Project) : Disposable {
                 session.text("id")?.let(store::hideSession)
             } else {
                 transfers.observe(session)
-                selections.observe(session)
-                notifications.observeSession(session)
+                selections.observe(session, order)
+                notifications.observeSession(session, order)
             }
         }
         server.transport.onRequestSucceeded = notifications::requestSucceeded
@@ -478,6 +497,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             openContextInspector = ::openContextInspector,
             onPromptRequested = quotaContinuations::cancelSession,
             historyChanged = ::historyChanged,
+            folders = sessionFolders,
         )
         panels.add(host)
         Disposer.register(host) {
@@ -582,6 +602,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             addProperty("emptyStateLogoUri", WebviewAssets.EMPTY_STATE_LOGO_URL)
             addProperty("remoteExtensionHost", IdeHostEnvironment.current.isRemoteHost())
             addProperty("supportsDetachedEditors", ChatEditorCompatibility.supportsDetachedEditors())
+            add("hostCapabilities", Json.obj("terminals" to TerminalService.isAvailable()))
             add("browserStorage", store.browserStorage())
             add("sessionReadState", varro.store.SessionReadStore.toJson(sessionReads.list().also { embeddedReads[viewId] = it }))
 
@@ -603,6 +624,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             addProperty("showChangedFiles", settings.chatShowChangedFiles)
             addProperty("showAutoApproveDots", settings.permissionsShowAutoApproveDots)
             addProperty("busySendMode", settings.chatBusySendMode)
+            addProperty("draftScope", settings.chatDraftScope)
             addProperty("remoteImages", settings.remoteImageMode())
             addProperty("promptCompletionModel", settings.chatPromptCompletionModel)
             addProperty("followupsEnabled", settings.chatFollowupsEnabled)
@@ -649,6 +671,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 "showChangedFiles" to settings.chatShowChangedFiles,
                 "showAutoApproveDots" to settings.permissionsShowAutoApproveDots,
                 "busySendMode" to settings.chatBusySendMode,
+                "draftScope" to settings.chatDraftScope,
                 "remoteImages" to settings.remoteImageMode(),
                 "promptCompletionModel" to settings.chatPromptCompletionModel,
                 "followupsEnabled" to settings.chatFollowupsEnabled,
@@ -787,6 +810,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             proxies.values.forEach { it.history.deleted(id) }
             sessionGrants.forget(id)
             sessionCatalog.forget(id)
+            selections.forget(id)
         }
         promptCacheObserver.handleServerEvent(parsed.type, parsed.properties)
         notifications.event(parsed)
@@ -846,14 +870,16 @@ class VarroProjectService(private val project: Project) : Disposable {
      */
     fun handleMessage(host: WebviewHost?, message: JsonObject) {
         val type = message.str("type") ?: return
+        // Another draft can be selected while a file is read or picked.
+        val draft = host?.drafts?.key
         if (host != null && type in SLOW_MESSAGES) {
             host.runTask(latest = type == "files/search") { cancelled ->
-                if (!project.isDisposed && !cancelled()) handleMessageNow(host, message, cancelled)
+                if (!project.isDisposed && !cancelled()) handleMessageNow(host, message, draft, cancelled)
             }
-        } else handleMessageNow(host, message)
+        } else handleMessageNow(host, message, draft)
     }
 
-    private fun handleMessageNow(host: WebviewHost?, message: JsonObject, isCancelled: () -> Boolean = { false }) {
+    private fun handleMessageNow(host: WebviewHost?, message: JsonObject, draft: String?, isCancelled: () -> Boolean = { false }) {
         val type = message.str("type") ?: return
         val payload = message.obj("payload")
 
@@ -869,6 +895,7 @@ class VarroProjectService(private val project: Project) : Disposable {
 
                 "ready" -> {
                     host?.markReady()
+                    host?.drafts?.markReady(settings.chatDraftScope == "perSession")
                     host?.post("permission-automation/update", permissionAutomation(host))
                     broadcast("server/status", lastStatus.get().toJson())
                     broadcast("context/update", context.context)
@@ -907,22 +934,22 @@ class VarroProjectService(private val project: Project) : Disposable {
 
                 // --- Files ------------------------------------------------------
                 "files/pick" -> editor.pickFile()?.str("path")?.let { path ->
-                    pickAttachments(listOf(path), host)
+                    pickAttachments(listOf(path), host, draft)
                 }
                 "files/drop" -> {
-                    pickAttachments(payload?.getAsJsonArray("paths")?.strings().orEmpty(), host)
+                    pickAttachments(payload?.getAsJsonArray("paths")?.strings().orEmpty(), host, draft)
                 }
                 "files/drop-content" -> {
                     if (payload?.has("directory") == true) {
-                        host?.post("files/dropped", Json.array(listOf(attachments.storeDirectory(payload))))
+                        host?.drafts?.post("files/dropped", Json.array(listOf(attachments.storeDirectory(payload))), draft)
                     } else payload?.getAsJsonArray("files")?.take(20)?.forEach { file ->
-                        host?.post("files/dropped", Json.array(listOf(attachments.store(file.asJsonObject))))
+                        host?.drafts?.post("files/dropped", Json.array(listOf(attachments.store(file.asJsonObject))), draft)
                     }
                 }
                 "pdfs/store", "images/store" -> payload?.let {
                     val file = attachments.store(it)
-                    host?.post(if (type == "pdfs/store") "pdfs/stored" else "images/stored",
-                        Json.obj("id" to payload.str("id"), "contextFile" to file))
+                    host?.drafts?.post(if (type == "pdfs/store") "pdfs/stored" else "images/stored",
+                        Json.obj("id" to payload.str("id"), "contextFile" to file), draft)
                 }
 
                 "files/search" -> {
@@ -1027,7 +1054,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 "terminal/run" -> payload.str("command")?.let { command ->
                     if (!explainAttachOnly("Local OpenCode setup commands")) terminal.run(command, payload.str("title") ?: "OpenCode")
                 }
-                "terminal-selection/clear" -> broadcast("terminal-selection/update", null)
+                "terminal-selection/clear" -> host?.drafts?.post("terminal-selection/update", null, draft)
 
                 // --- Server -----------------------------------------------------
                 "server/setup" -> setupServer(payload.str("action"), isCancelled)
@@ -1184,7 +1211,12 @@ class VarroProjectService(private val project: Project) : Disposable {
                     broadcastEditorTabs()
                     schedulesChanged(schedules.state)
                 }
-                "webview/focus" -> if (payload.bool("focused") == true) focusedHost = host
+                "composer/draft-select" -> host?.drafts?.select(payload)
+                "webview/focus" -> {
+                    val focused = payload.bool("focused") == true
+                    if (focused) focusedHost = host
+                    host?.setChatFocused(focused)
+                }
                 "commands/state" -> host?.let {
                     val history = CommandHistoryState.parse(payload)
                     if (payload.bool("canAbort") == null || payload.bool("canSwitchSessions") == null || history == null ||
@@ -1213,7 +1245,8 @@ class VarroProjectService(private val project: Project) : Disposable {
                 // Accepted and intentionally inert: these drive VS Code affordances
                 // with no JetBrains counterpart, and the webview does not wait on them.
                 "providers/watch", "vscode/mermaid-preview",
-                "files/remove", "files/clear", "composer/images-update",
+                // The webview persists its own attachments, so sent or removed ones need no host cleanup.
+                "files/remove", "files/clear", "composer/images-update", "composer/draft-commit",
                 -> Unit
 
                 "providers/refresh", "providers/auth-changed" -> {
@@ -1260,8 +1293,8 @@ class VarroProjectService(private val project: Project) : Disposable {
         }
     }
 
-    private fun pickAttachments(paths: List<String>, host: WebviewHost?) {
-        if (attachments.pick(paths) { type, data -> host?.post(type, data) }) {
+    private fun pickAttachments(paths: List<String>, host: WebviewHost?, draft: String?) {
+        if (attachments.pick(paths) { type, data -> host?.drafts?.post(type, data, draft) }) {
             com.intellij.notification.NotificationGroupManager.getInstance().getNotificationGroup(NOTIFICATION_GROUP)
                 .createNotification("Some PDFs could not be attached. PDFs need a PDF header, filenames of 512 characters or less, and a total size of 20 MiB or less.",
                     com.intellij.notification.NotificationType.WARNING).notify(project)
@@ -1276,6 +1309,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         payload.bool("groupActiveEdits")?.let { settings.chatGroupActiveEdits = it }
         payload.bool("showChangedFiles")?.let { settings.chatShowChangedFiles = it }
         payload.str("busySendMode")?.takeIf { it == "queue" || it == "steer" }?.let { settings.chatBusySendMode = it }
+        payload.str("draftScope")?.takeIf { it == "shared" || it == "perSession" }?.let { settings.chatDraftScope = it }
         payload.bool("followupsEnabled")?.let { settings.chatFollowupsEnabled = it }
         payload.str("followupModel")?.let { settings.chatFollowupModel = it.trim() }
         if (payload?.has("followupsEnabled") == true || payload?.has("followupModel") == true) {
@@ -1465,7 +1499,7 @@ class VarroProjectService(private val project: Project) : Disposable {
     fun abort() { focusedHost?.post("command/abort") ?: sidebarCommand("command/abort") }
 
     fun switchSession(direction: String) {
-        commandTarget()?.post("command/switch-session", Json.obj("direction" to direction))
+        navigationCommand(commandTarget(), "command/switch-session", direction)
     }
 
     private fun commandTarget() = focusedHost ?: panels.firstOrNull { it.surface == WebviewHost.Surface.SIDEBAR }
@@ -1479,7 +1513,20 @@ class VarroProjectService(private val project: Project) : Disposable {
     /** Port of `varro.chat.navigateBack` / `navigateForward`; the webview owns the history. */
     fun navigateHistory(direction: SessionHistoryDirection, host: WebviewHost? = null) {
         val target = host ?: commandTarget() ?: return
-        target.post("command/navigate-history", Json.obj("direction" to direction.wire))
+        navigationCommand(target, "command/navigate-history", direction.wire)
+    }
+
+    /** Switches, reveals, then focuses: revealing the view drops the focus the switched chat just took. */
+    private fun navigationCommand(target: WebviewHost?, type: String, direction: String) {
+        val payload = Json.obj("direction" to direction)
+        if (target != null && target.surface == WebviewHost.Surface.EDITOR) {
+            target.post(type, payload)
+            target.post("command/focus-input")
+            target.requestFocus()
+        } else {
+            target?.post(type, payload)
+            sidebarCommand("command/focus-input")
+        }
     }
 
     fun addProblems(diagnostics: JsonArray) {
@@ -1507,11 +1554,11 @@ class VarroProjectService(private val project: Project) : Disposable {
                 val file = attachments.store(content)
                 ApplicationManager.getApplication().invokeLater({
                     if (target != null && target.surface == WebviewHost.Surface.EDITOR) {
-                        target.post("files/dropped", Json.array(listOf(file)))
+                        target.drafts.postToSelected("files/dropped", Json.array(listOf(file)))
                         target.post("command/focus-input")
                         target.requestFocus()
                     } else {
-                        sidebarCommand("files/dropped", Json.array(listOf(file)))
+                        attachToSidebar(Json.array(listOf(file)))
                         sidebarCommand("command/focus-input")
                     }
                 }, project.disposed)
@@ -1533,11 +1580,11 @@ class VarroProjectService(private val project: Project) : Disposable {
         } }
         val target = focusedHost
         if (target != null && target.surface == WebviewHost.Surface.EDITOR) {
-            target.post("files/dropped", Json.array(dropped))
+            target.drafts.postToSelected("files/dropped", Json.array(dropped))
             target.post("command/focus-input")
             target.requestFocus()
         } else {
-            sidebarCommand("files/dropped", Json.array(dropped))
+            attachToSidebar(Json.array(dropped))
             sidebarCommand("command/focus-input")
         }
     }
@@ -1783,10 +1830,14 @@ class VarroProjectService(private val project: Project) : Disposable {
         }
     }
 
-    private fun sidebarCommand(type: String, payload: Any? = Unit) = ApplicationManager.getApplication().invokeLater {
+    private fun sidebarCommand(type: String, payload: Any? = Unit) = withSidebar { it.post(type, payload) }
+
+    private fun attachToSidebar(files: JsonArray) = withSidebar { it.drafts.postToSelected("files/dropped", files) }
+
+    private fun withSidebar(action: (WebviewHost) -> Unit) = ApplicationManager.getApplication().invokeLater {
         ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID)?.show {
             panels.firstOrNull { it.surface == WebviewHost.Surface.SIDEBAR }?.let {
-                it.post(type, payload)
+                action(it)
                 it.requestFocus()
             }
         }

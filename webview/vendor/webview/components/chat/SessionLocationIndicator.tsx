@@ -1,6 +1,7 @@
 import { ariaBoolean } from '../../lib/aria';
 import { createEffect, Show, createSignal } from 'solid-js';
 import { Portal } from '@solidjs/web';
+import { supportsEditors, supportsTerminals } from '../../host/extensions';
 import { postMessage } from '../../lib/bridge';
 import { client } from '../../lib/client';
 import { setState } from '../../lib/state';
@@ -11,9 +12,12 @@ import { isSameWorkspacePath } from '../../../shared/workspace-path';
 import { Tooltip } from '../Tooltip';
 import { UiIcon } from '../UiIcon';
 import {
+  canShowWorktreeFiles,
   copySessionFolderPath,
   mergeSessionWorktree,
   moveSessionWorktreeResults,
+  openSessionTerminal,
+  showWorktreeFiles,
 } from './session-location-actions';
 
 export function SessionLocationIndicator(props: {
@@ -140,17 +144,33 @@ export function SessionLocationIndicator(props: {
                 button?.focus();
               }}
             >
-              <button
-                type="button"
-                role="menuitem"
-                onClick={() => {
-                  const payload = { sessionId: props.sessionId, directory: props.directory };
-                  close();
-                  postMessage({ type: 'vscode/open-folder', payload });
-                }}
-              >
-                Open folder
-              </button>
+              <Show when={supportsEditors()}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const payload = { sessionId: props.sessionId, directory: props.directory };
+                    close();
+                    postMessage({ type: 'vscode/open-folder', payload });
+                  }}
+                >
+                  Open in Editor
+                </button>
+              </Show>
+              <Show when={supportsTerminals()}>
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const sessionId = props.sessionId;
+                    const directory = props.directory;
+                    close();
+                    void openSessionTerminal(sessionId, directory);
+                  }}
+                >
+                  Open in Terminal
+                </button>
+              </Show>
               <button
                 type="button"
                 role="menuitem"
@@ -160,9 +180,25 @@ export function SessionLocationIndicator(props: {
                   void copySessionFolderPath(directory);
                 }}
               >
-                Copy folder path
+                Copy path
               </button>
+              <Show when={isGitWorktree() && canShowWorktreeFiles(props.directory)}>
+                <div class="session-item-actions-separator" role="separator" />
+                <button
+                  type="button"
+                  role="menuitem"
+                  onClick={() => {
+                    const sessionId = props.sessionId;
+                    const directory = props.directory;
+                    close();
+                    void showWorktreeFiles(sessionId, directory);
+                  }}
+                >
+                  Worktree files
+                </button>
+              </Show>
               <Show when={isGitWorktree()}>
+                <div class="session-item-actions-separator" role="separator" />
                 <button
                   type="button"
                   role="menuitem"
@@ -187,7 +223,7 @@ export function SessionLocationIndicator(props: {
                     void moveSessionWorktreeResults(sessionId, directory);
                   }}
                 >
-                  Migrate changes
+                  Move changes
                 </button>
               </Show>
             </div>

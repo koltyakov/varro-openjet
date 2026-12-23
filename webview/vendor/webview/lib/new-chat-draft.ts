@@ -1,6 +1,7 @@
 import { storePath } from '@solidjs/signals';
 import { createSignal } from 'solid-js';
 import type { SessionSetupGuide } from '../../shared/session-setup';
+import { isSameWorkspacePath } from '../../shared/workspace-path';
 import { getDefaultPrimaryAgentName } from '../hooks/routing-state';
 import {
   clearMessages,
@@ -54,6 +55,19 @@ export function firstSendPending() {
 }
 
 let newChatDraftSetup: { guide: SessionSetupGuide; generation: number } | null = null;
+const [draftLocation, setDraftLocation] = createSignal<{
+  directory: string;
+  isWorktree: boolean;
+} | null>(null);
+
+export function getNewChatDraftWorktree(): string | null {
+  const location = draftLocation();
+  return location?.isWorktree ? location.directory : null;
+}
+
+export function clearNewChatDraftDirectory() {
+  setDraftLocation(null);
+}
 
 export function getNewChatDraftGeneration() {
   return newChatDraftGeneration;
@@ -90,6 +104,8 @@ export function getComposerWorkspacePath(newSession = false): string | null {
     !session ||
     (getDiscardableActiveBlankSessionId() && manualWorkspaceSelection())
   ) {
+    const directory = draftLocation()?.directory;
+    if (directory) return directory;
     return manualWorkspaceSelection()
       ? (state.pendingWorkspaceSelectionPath ?? state.editorContext.workspacePath)
       : null;
@@ -134,16 +150,29 @@ export function restoreComposerSelectionForView(
  * the server; the session is created lazily when the first message is sent.
  * An untouched blank active session is reused instead of being abandoned.
  */
-export function startNewChatDraft() {
+export function startNewChatDraft(directory?: string | null, isWorktree = false) {
+  let blankSessionId = getDiscardableActiveBlankSessionId();
+  if (blankSessionId && directory) {
+    const blankSession = state.sessions.find((item) => item.id === blankSessionId);
+    if (
+      !blankSession ||
+      blankSession.workspaceScope === 'workspace' ||
+      !isSameWorkspacePath(blankSession.directory, directory)
+    ) {
+      detachDiscardableActiveBlankSession();
+      blankSessionId = false;
+    }
+  }
   setFirstSends([]);
   newChatDraftGeneration += 1;
   const draftGeneration = newChatDraftGeneration;
+  setDraftLocation(directory ? { directory, isWorktree } : null);
   setNewChatOpened(draftGeneration);
-  const blankSessionId = getDiscardableActiveBlankSessionId();
   const deferTranscriptClear = !blankSessionId && state.messages.length > 0;
   const craftedText = readLatestDraftText();
   const sourceKey = currentDraftKey();
-  resetMessageEditState();
+  // A scoped draft switch needs the edit backup to restore the departing chat.
+  if (state.draftScope === 'shared') resetMessageEditState();
   resetToolCallExpansionState();
   // Detach first so a live virtualized transcript can unmount before its
   // backing entries disappear. Clearing both in one reactive flush can leave
@@ -161,6 +190,7 @@ export function startNewChatDraft() {
   stopLoading();
   setPersistentShowSessionPicker(false);
   finishNewChatDraft(sourceKey, craftedText);
+  if (state.draftScope === 'perSession') resetMessageEditState();
   const agent = getDefaultPrimaryAgentName(state.agents, getPersistedSelectedAgent());
   setSelectedAgent(agent, { sessionId: blankSessionId || null, persistGlobal: false });
   // The new chat model follows the default agent, as in OpenCode.

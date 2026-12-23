@@ -15,6 +15,7 @@ import {
   latestAssistantFinished,
   latestAssistantFinishedBeforeLoading,
 } from '../../lib/message-metrics';
+import { isViewAttended } from '../../lib/view-attention';
 import type { MessageEntry, Session, SessionStatus } from '../../types';
 import type { SessionGoal } from '../../../shared/session-goal';
 import {
@@ -40,6 +41,8 @@ type SessionSelectionDeps = {
   applySelectedAgent(agent: string, id: string): void;
   getSession(id: string): Session | undefined;
   resolveSessionModel(session: Session): SelectedModel | null;
+  /** The choice saved with the session. Unlike the persisted model, opening a chat never changes it. */
+  resolveSavedModel?(id: string): SelectedModel | null;
   resolvePersistedModel(id: string): SelectedModel | null;
   resolveFallbackModel(): SelectedModel | null;
   applySelectedModel(model: SelectedModel, id: string | null): void;
@@ -75,6 +78,8 @@ type SessionSelectionDeps = {
   ): void;
   syncFailedSessionsFromMessages(messages: MessageEntry[]): void;
   requestMessageListScrollToBottom(): void;
+  /** True when the transcript will reopen where the reader left it instead of at the bottom. */
+  hasReadingPosition?(sessionId: string): boolean;
   deriveSelectedAgentFromMessages(messages: MessageEntry[]): string | null;
   deriveSelectedModelFromMessages(messages: MessageEntry[]): SelectedModel | null;
   syncTodosForSession(sessionId: string, messages: MessageEntry[]): Promise<void>;
@@ -147,7 +152,9 @@ export async function selectSessionWithDependencies(
 
   persistedModel = deps.resolvePersistedModel(id);
   const knownSession = deps.getSession(id);
+  // The list row names the model that last ran, which can differ from the choice saved since then.
   const sessionModel =
+    deps.resolveSavedModel?.(id) ??
     options?.selectedModel ??
     persistedModel ??
     (knownSession ? deps.resolveSessionModel(knownSession) : null);
@@ -175,6 +182,10 @@ export async function selectSessionWithDependencies(
       goalReadController.signal
     )
     ?.catch(() => {});
+  // A waiting question replaces a saved reading position, so it has to be known before the reveal.
+  const questionRead = deps.hasReadingPosition?.(id)
+    ? deps.loadQuestions().catch(() => {})
+    : undefined;
   // Start an unknown quota read for the model chosen so far; it joins provider polling.
   void deps.loadProviderLimitForReveal?.()?.catch(() => {});
   const mcpSync = deps.syncSessionMcps(id).catch(() => {});
@@ -232,7 +243,8 @@ export async function selectSessionWithDependencies(
   const { session, messages } = loaded;
   deps.upsertSession(session);
   deps.persistActiveSessionId(id);
-  if (options?.markSeen ?? true) {
+  const markSeen = options?.markSeen ?? true;
+  if (markSeen === 'attended' ? isViewAttended() : markSeen) {
     deps.markSessionSeen(id);
   }
   const todoSync = (() => {
@@ -264,6 +276,7 @@ export async function selectSessionWithDependencies(
   // model joins the read in flight, and a known quota needs no wait.
   await Promise.all([
     todoSync,
+    waitForReveal(questionRead, STARTUP_GOAL_TIMEOUT_MS, 'Question lookup'),
     waitForReveal(goalRead, STARTUP_GOAL_TIMEOUT_MS, 'Session goal lookup'),
     waitForReveal(
       deps.loadProviderLimitForReveal?.(),
@@ -275,7 +288,9 @@ export async function selectSessionWithDependencies(
   goalReadController.abort();
   if (!isCurrentSelection()) return { state: 'superseded' };
   clearMessagesLoadingIfOwned();
-  if (!preserveTranscript) deps.requestMessageListScrollToBottom();
+  if (!preserveTranscript && !deps.hasReadingPosition?.(id)) {
+    deps.requestMessageListScrollToBottom();
+  }
 
   const statuses = await statusSync;
   if (!isCurrentSelection()) return { state: 'superseded' };
@@ -310,7 +325,7 @@ export async function selectSessionWithDependencies(
   // history while this already-started, error-handled reconciliation finishes.
   if (options?.waitForMcpSync !== false) await mcpSync;
   if (!isCurrentSelection()) return { state: 'superseded' };
-  await deps.loadQuestions().catch(() => {});
+  await (questionRead ?? deps.loadQuestions().catch(() => {}));
   if (!isCurrentSelection()) return { state: 'superseded' };
   return { state: 'loaded' };
 }

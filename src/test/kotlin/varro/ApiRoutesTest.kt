@@ -52,6 +52,19 @@ class ApiRoutesTest {
         assertFalse(ApiRoutes.isAllowed("POST", "/experimental/worktree/refresh?projectID=other"))
     }
 
+    @Test fun `session terminals and files are scoped posts without arbitrary paths`() {
+        for (action in listOf("terminal", "files")) {
+            val path = "/varro/session/ses_fixture/$action"
+            assertTrue(ApiRoutes.isAllowed("POST", path))
+            assertTrue(ApiRoutes.isAllowed("POST", "$path?directory=%2Fworktrees%2Ffeature"))
+            for (method in listOf("GET", "DELETE", "PATCH")) assertFalse(ApiRoutes.isAllowed(method, path))
+            for (query in listOf("directory=", "directory=/a&directory=/b", "path=/private", "command=ls")) {
+                assertFalse(ApiRoutes.isAllowed("POST", "$path?$query"))
+            }
+            assertFalse(ApiRoutes.isAllowed("POST", "/varro/session/a%2fb/$action"))
+        }
+    }
+
     @Test fun `global permissions use named host routes without arbitrary file paths or native permission writes`() {
         val config = ApiRoutes.Endpoints.OPENCODE_GLOBAL_PERMISSIONS
         for (method in listOf("GET", "POST")) {

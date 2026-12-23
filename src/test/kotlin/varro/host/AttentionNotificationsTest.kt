@@ -95,7 +95,11 @@ class AttentionNotificationsTest {
         var settings = AttentionNotifications.Settings(native = true, sounds = Kind.entries.toSet())
         val excluded = mutableSetOf<String>()
         val reads = mutableMapOf<String, Long>()
-        val state = AttentionNotifications({ settings }, { focused }, { it !in excluded }, { time }, readAt = { reads[it] })
+        val titleReads = mutableListOf<String>()
+        val state = AttentionNotifications({ settings }, { focused }, { it !in excluded }, { time }, readAt = { reads[it] },
+            loadTitle = { id -> titleReads.add(id); if (!holdTitles) titleLoaded(id) })
+        var holdTitles = false
+        fun titleLoaded(id: String): Unit = state.titleLoaded(id)
 
         fun session(id: String = "root", parent: String? = null, agent: String = "build") = state.observeSession(Json.obj(
             "id" to id, "title" to "Chat $id", "parentID" to parent,
@@ -113,6 +117,61 @@ class AttentionNotificationsTest {
             return state.deliver()
         }
         fun finish(id: String = "root") { status("busy", id); status("idle", id) }
+    }
+
+    @Test fun `system notifications wait briefly for a missing title and take late events along`() {
+        val f = Fixture()
+        f.holdTitles = true
+        f.ask()
+        assertNull(f.deliver())
+        assertEquals(listOf("root"), f.titleReads)
+        f.session("other")
+        f.ask(id = "second", session = "other")
+        assertNull(f.deliver(500))
+        f.state.observeSession(Json.obj("id" to "root", "title" to "Loaded title"))
+        f.titleLoaded("root")
+        val delivery = f.deliver(0)!!
+        assertEquals("Loaded title", delivery.title)
+        assertTrue(delivery.message.contains("1 other chat"))
+        assertEquals(listOf("root"), f.titleReads)
+    }
+
+    @Test fun `a slow or failed title read never loses the notification`() {
+        val slow = Fixture()
+        slow.holdTitles = true
+        slow.ask()
+        assertNull(slow.deliver())
+        assertNull(slow.deliver(1_999))
+        assertEquals("Untitled chat", slow.deliver(1)?.title)
+
+        val failed = Fixture()
+        failed.ask()
+        assertEquals("Untitled chat", failed.deliver()?.title)
+        assertEquals(listOf("root"), failed.titleReads)
+    }
+
+    @Test fun `sound-only and focused deliveries read no titles`() {
+        val f = Fixture()
+        f.settings = AttentionNotifications.Settings(sounds = setOf(Kind.QUESTION))
+        f.ask()
+        assertNotNull(f.deliver())
+        f.settings = AttentionNotifications.Settings(native = true)
+        f.ask(id = "focused")
+        f.focused = true
+        assertNull(f.deliver(10_000))
+        assertTrue(f.titleReads.isEmpty())
+    }
+
+    @Test fun `a rename received during a title read wins over its result`() {
+        val f = Fixture()
+        f.holdTitles = true
+        val order = varro.server.ReadOrder.next()
+        f.ask()
+        assertNull(f.deliver())
+        f.event("session.updated", Json.obj("info" to Json.obj("id" to "root", "title" to "Renamed")))
+        f.state.observeSession(Json.obj("id" to "root", "title" to "Old title"), readOrder = order)
+        f.titleLoaded("root")
+        assertEquals("Renamed", f.deliver(0)?.title)
     }
 
     @Test fun `all notification channels default off`() {

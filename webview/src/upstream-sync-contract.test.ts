@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest';
+import { expect, it, vi } from 'vitest';
 import { parseExtensionMessage } from '../vendor/shared/extension-message';
 import { parseLocalImagePath } from '../vendor/shared/local-images';
 
@@ -46,5 +46,46 @@ it('preserves busy send preferences and opt-in Auto approve dots in host config 
   for (const busySendMode of ['queue', 'steer', 'interrupt']) {
     const update = { ...message, payload: { ...message.payload, busySendMode } };
     expect(parseExtensionMessage(update)).toEqual(busySendMode === 'interrupt' ? message : update);
+  }
+});
+
+it('keeps the draft tag beside each host attachment payload', () => {
+  const draftKey = 'varro.inputDraft:["sidebar","/repo","ses_one"]:session';
+  const contextFile = { path: '/repo/a.png', relativePath: 'a.png', type: 'file' };
+  for (const message of [
+    { type: 'files/dropped', payload: [contextFile] },
+    { type: 'images/stored', payload: { id: 'image', contextFile } },
+    { type: 'pdfs/stored', payload: { id: 'pdf', contextFile } },
+    { type: 'terminal-selection/update', payload: null },
+  ]) {
+    expect(parseExtensionMessage(message)).toEqual(message);
+    expect(parseExtensionMessage({ ...message, draftKey })).toEqual({ ...message, draftKey });
+  }
+});
+
+it('accepts the host view attention update and draft scope', () => {
+  const attention = { type: 'view-attention/update', payload: { present: false, active: true } };
+  expect(parseExtensionMessage(attention)).toEqual(attention);
+  expect(parseExtensionMessage({ ...attention, payload: { present: false } })).toBeNull();
+  const config = { type: 'config/update', payload: {
+    desktopSessionPaneSide: 'right', defaultPermissionMode: 'auto',
+    chatFontSize: 13, chatEditorFontSize: 12, chatFontFamily: 'default',
+  } };
+  for (const draftScope of ['shared', 'perSession', 'window']) {
+    const update = { ...config, payload: { ...config.payload, draftScope } };
+    expect(parseExtensionMessage(update)).toEqual(draftScope === 'window' ? config : update);
+  }
+});
+
+it('hides terminal actions only when the host reports no terminal', async () => {
+  const { supportsEditors, supportsTerminals } = await import('../vendor/webview/host/extensions');
+  try {
+    for (const terminals of [true, false]) {
+      vi.stubGlobal('window', { __initialWebviewState: { hostCapabilities: { terminals } } });
+      expect(supportsTerminals()).toBe(terminals);
+      expect(supportsEditors()).toBe(true);
+    }
+  } finally {
+    vi.unstubAllGlobals();
   }
 });

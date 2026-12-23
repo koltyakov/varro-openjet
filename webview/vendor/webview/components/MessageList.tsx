@@ -57,6 +57,13 @@ import {
   registerInlineDiffLoadHandler,
   registerPresentationFlushHandler,
 } from '../lib/message-list-layout';
+import {
+  forgetReadingPosition,
+  getReadingPosition,
+  saveReadingPosition,
+  type ReadingPosition,
+  type ReadingTail,
+} from '../lib/reading-positions';
 import { getFinalAssistantTextPartId, shouldShowAssistantPartInline } from '../lib/part-utils';
 import type { MessageEntry, Part } from '../types';
 import { editingMessage } from '../lib/message-edit-state';
@@ -221,6 +228,8 @@ const THINKING_AUTO_EXPAND_DELAY_MS = 2_000;
 // Only offer "jump to latest" when at least this much content is hidden
 // below the viewport; a barely-scrolled list doesn't need the button.
 const JUMP_TO_LATEST_MIN_HIDDEN_CONTENT_PX = 240;
+/** Older pages loaded to find a saved reading position before opening at the latest message. */
+const READING_RESTORE_PAGE_LIMIT = 2;
 
 function getFontLayoutSignature(element: HTMLElement): string {
   const styles = getComputedStyle(element);
@@ -275,9 +284,26 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   let containerRef: HTMLDivElement | undefined;
   // oxlint-disable-next-line no-unassigned-vars
   let trackRef: HTMLDivElement | undefined;
-  const [autoScroll, publishAutoScroll] = createSignal(true);
+  // Settles a reopened chat on the place its reader left, behind the loading cover.
+  type ReadingRestore = {
+    sessionId: string;
+    position: ReadingPosition;
+    /** Direct-input epoch once positioning starts; `null` until the transcript has loaded. */
+    inputEpoch: number | null;
+  };
+  function openReadingRestore(sessionId: string | null): ReadingRestore | null {
+    const position = sessionId && !editingMessage() ? getReadingPosition(sessionId) : null;
+    return sessionId && position ? { sessionId, position, inputEpoch: null } : null;
+  }
+  // A remount already has its rows, so choose the opening range before the first render.
+  const mountReadingRestore = untrack(() => openReadingRestore(state.activeSessionId));
+  const [readingRestore, setReadingRestore] = createSignal<ReadingRestore | null>(
+    mountReadingRestore
+  );
+  const readingAnchor = () => readingRestore()?.position.anchor ?? null;
+  const [autoScroll, publishAutoScroll] = createSignal(!mountReadingRestore);
   // Gestures and send requests can replace one another before Solid commits the UI.
-  let followRequested = true;
+  let followRequested = !mountReadingRestore;
   let reattachedBottom: { sessionId: string; inputEpoch: number; top: number } | null = null;
   function setAutoScroll(enabled: boolean) {
     followRequested = enabled;
@@ -364,6 +390,10 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     untrack(() => (editingMessage() ? null : state.activeSessionId))
   );
   const [openingRange, setOpeningRange] = createSignal<'tail' | 'viewport' | 'buffer'>('tail');
+  const [unreadTail, setUnreadTail] = createSignal<{
+    sessionId: string;
+    tail: ReadingTail;
+  } | null>(null);
   const [initialFollowupRestore, setInitialFollowupRestore] = createSignal<{
     sessionId: string;
   } | null>(null);
@@ -1102,7 +1132,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       expansion: !!pendingExpansionScrollAnchor,
       history: !!(sessionId && getCurrentPendingHistoryAnchor(sessionId)),
       stickyNavigation: stickyNavigationOwnsScroll(),
-      structuralReconciliation: !!pendingStructuralScrollAnchor,
+      structuralReconciliation: !!pendingStructuralScrollAnchor || !!readingRestore(),
     });
   }
 
@@ -1868,6 +1898,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     const invalidatedAnchor: VisibleScrollAnchor | null =
       (invalidatedUnmountedHeight || mountedRows.length > 0) &&
       !autoScroll() &&
+      !untrack(readingRestore) &&
       !followModeLocked &&
       !pendingScrollToBottomRequest &&
       appendScrollRafId === 0 &&
@@ -2227,6 +2258,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     autoScroll,
     initialPositioningSessionId,
     openingRange,
+    readingAnchor,
     get directScrollInputEpoch() {
       return directScrollInputEpoch;
     },
@@ -2826,6 +2858,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       disposed ||
       !containerRef ||
       autoScroll() ||
+      readingRestore() ||
       followModeLocked ||
       pendingScrollToBottomRequest ||
       appendScrollRafId !== 0 ||
@@ -3123,6 +3156,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     if (
       diffFocusPauseActive ||
       pendingStructuralScrollAnchor ||
+      untrack(readingRestore) ||
       (sessionId && getCurrentPendingHistoryAnchor(sessionId)?.anchor)
     ) {
       setMeasurementVersion((version) => version + 1);
@@ -4527,6 +4561,8 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       return;
     }
 
+    // Explicit navigation goes to the physical bottom; only ordinary following keeps its place.
+    if (!options?.immediate) reserveUnobservedViewportGrowth();
     // Ease new bottom growth even when no text was paced recently. Width reflow,
     // position restoration, and browser clamp corrections synchronize immediately.
     const currentBottom = bottomScrollTop();
@@ -4655,6 +4691,18 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     );
   }
 
+  // Deferred row rounding can still remove height from an entering replacement tool, or from a
+  // row whose tray just collapsed under a fixed exit target. Keep that space until the
+  // correction lands so neither consuming reserve nor the correction can clamp the viewport.
+  function getPendingRowHeightReduction() {
+    let reduction = 0;
+    for (const [element, correction] of pendingRowHeightCorrections) {
+      if (element.isConnected)
+        reduction += Math.max(0, (appliedRowHeightCorrections.get(element) ?? 0) - correction);
+    }
+    return reduction;
+  }
+
   // Imperative: reads the current list state. Callers decide when it runs, so it never subscribes
   // the effect or handler that calls it.
   function reconcileAppendBottomReserve(
@@ -4668,17 +4716,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     // must not recreate the old target between frames.
     if (inlinePreviewOwnsBottom() || fontReflowOwnsBottom()) return;
     const reserve = untrack(appendBottomReserve);
-    // Deferred row rounding can still remove height from an entering replacement tool, or from a
-    // row whose tray just collapsed under a fixed exit target. Keep that space until the
-    // correction lands so neither consuming reserve nor the correction can clamp the viewport.
-    let pendingHeightReduction = 0;
-    for (const [element, correction] of pendingRowHeightCorrections) {
-      if (element.isConnected)
-        pendingHeightReduction += Math.max(
-          0,
-          (appliedRowHeightCorrections.get(element) ?? 0) - correction
-        );
-    }
+    const pendingHeightReduction = getPendingRowHeightReduction();
     // A deferred row correction writes directly to the DOM. Publish its compensating
     // growth on the mounted spacer before that write can clamp the painted bottom.
     const publishReserve = (next: number) => {
@@ -4784,6 +4822,38 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     // restoring it; writing against the uncommitted range keeps the clamp for a painted frame.
     flush();
     setPreservedScrollTop(previousBottomTarget);
+  }
+
+  // A composer block can leave in the update that appends a message. The follow write for that
+  // message runs before the container observer, and would record the clamped position as the
+  // bottom, leaving the observer no lost space to restore. Reserve it before that write.
+  function reserveUnobservedViewportGrowth() {
+    if (
+      !containerRef ||
+      document.hidden ||
+      bottomFollowResumePending ||
+      widthResizeActive ||
+      performance.now() <= hostViewportResizeActiveUntil ||
+      window.innerWidth !== lastHostViewportWidth ||
+      window.innerHeight !== lastHostViewportHeight ||
+      initialPositioningSessionId() === state.activeSessionId ||
+      pendingInitialScrollSessionId ||
+      pendingInitialHistoryFillSessionId ||
+      pendingNewTurnMessageId ||
+      editingMessage() ||
+      diffFocusPauseActive ||
+      inlinePreviewOwnsBottom()
+    )
+      return;
+    const clientHeight = containerRef.clientHeight;
+    const growth = clientHeight - lastContainerClientHeight;
+    if (lastContainerClientHeight <= 0 || growth <= 0.5) return;
+    // Content that now fits has no lost position to keep reachable.
+    if (containerRef.scrollHeight - appendBottomReserve() <= clientHeight + 0.5) return;
+    // A larger loss means the transcript shrank as well. Follow that content to its new bottom.
+    const lost =
+      Math.max(lastAutoScrolledBottomScrollTop, lastObservedScrollTop) - bottomScrollTop();
+    if (lost <= growth + 1) reserveLostBottomSpace();
   }
 
   // A detached reader within the growth of the bottom is clamped by layout too. Keep only that
@@ -4940,7 +5010,24 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     const reserve = untrack(appendBottomReserve);
     if (reserve <= 0.5) return;
 
-    const nextReserve = Math.max(0, reserve - amount);
+    let nextReserve = Math.max(0, reserve - amount);
+    if (
+      containerRef &&
+      appendBottomReserveTarget > 0 &&
+      // Exit space overlaps the departing tray, so the scroll range cannot size this reserve.
+      activityExitBottomTarget === null &&
+      untrack(exitingActivityPartKeys).size === 0
+    ) {
+      // A follow write earlier in this frame can already have reconciled the reserve with the
+      // smaller viewport. Size what is left from the fixed target instead of subtracting again.
+      const unreservedBottom =
+        containerRef.scrollHeight -
+        reserve -
+        containerRef.clientHeight -
+        getPendingRowHeightReduction();
+      const target = Math.max(appendBottomReserveTarget, containerRef.scrollTop);
+      nextReserve = Math.min(reserve, Math.max(0, Math.ceil(target - unreservedBottom)));
+    }
     setAppendBottomReserve(nextReserve);
     if (nextReserve <= 0.5) appendBottomReserveTarget = 0;
   }
@@ -6729,6 +6816,15 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       );
       return;
     }
+    // Anchor the stable outer row. The header gains padding and a border when opened.
+    const followup = control.matches('.followup-action-label')
+      ? control.closest<HTMLElement>('.followup-action')
+      : null;
+    if (followup && control.getAttribute('aria-expanded') === 'true') {
+      reserveDisclosureCollapse(
+        followup.getBoundingClientRect().height - parseFloat(getComputedStyle(control).lineHeight)
+      );
+    }
     // Tool details likewise disappear below their header. Reserve the range first; the expansion
     // anchor captured below then keeps the header fixed instead of letting the clamp move it.
     if (
@@ -6744,7 +6840,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     const isDiffToggle = control.matches('.diff-view-toggle, .diff-view-item-expandable');
     const anchor = isDiffToggle
       ? (control.closest<HTMLElement>('.diff-view-item') ?? control)
-      : control;
+      : (followup ?? control);
     const expandsCompactActivity =
       control.matches('.assistant-activity-summary') &&
       control.getAttribute('aria-expanded') === 'false';
@@ -6759,8 +6855,9 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     const expandsToolDetails =
       control.matches('.tool-invocation-header') &&
       control.getAttribute('aria-expanded') === 'false';
+    const expandsFollowup = !!followup && control.getAttribute('aria-expanded') === 'false';
     const resumeBottomFollow =
-      (expandsCompactActivity || expandsActiveActivity || expandsToolDetails) &&
+      (expandsCompactActivity || expandsActiveActivity || expandsToolDetails || expandsFollowup) &&
       (autoScroll() || pinnedToBottom || followModeLocked);
     // A running tool at the followed bottom grows its details below the fold. Keep following so
     // expanding it reveals that output, instead of anchoring the header above hidden content.
@@ -7032,6 +7129,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       onBeforeMessageListScrollToBottom((targetMessageId, options) =>
         untrack(() => {
           scrollRequestInputEpoch = directScrollInputEpoch;
+          setReadingRestore(null);
           immediateScrollRequest = !targetMessageId && !!options?.immediate;
           const sessionId = state.activeSessionId;
           if (
@@ -7737,11 +7835,164 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     });
   });
 
+  // Set once a transcript is on screen. Until then its scroll position is not the reader's.
+  let revealedReading: { sessionId: string; tail: ReadingTail } | null = null;
+  function rememberReadingPosition() {
+    const revealed = revealedReading;
+    if (!revealed || !containerRef?.isConnected || containerRef.clientHeight <= 1) return;
+    // Unmounting removes the composer first. The list grows into its space, and the browser clamps
+    // a reader near the end to the new bottom. Judge the position by the viewport they last saw.
+    const growth = Math.max(0, containerRef.clientHeight - lastContainerClientHeight);
+    const clamped =
+      growth > 0 && getDistanceFromBottom(containerRef) <= 1
+        ? Math.max(0, lastObservedScrollTop - containerRef.scrollTop)
+        : 0;
+    const anchor =
+      followRequested || distanceFromBottom() + growth - clamped <= REATTACH_THRESHOLD_PX
+        ? null
+        : captureWidthResizeVisibleScrollAnchor();
+    if (!anchor) {
+      forgetReadingPosition(revealed.sessionId);
+      return;
+    }
+    const { element: _element, diffHideDeficitEpoch: _epoch, ...reading } = anchor;
+    reading.top -= clamped;
+    if (reading.messageTop !== undefined) reading.messageTop -= clamped;
+    saveReadingPosition(revealed.sessionId, { anchor: reading, tail: revealed.tail });
+  }
+  // The compute phase runs before rendering replaces the outgoing rows, while their geometry and
+  // the plain fields above still describe what the reader last saw. Opening a chat in another
+  // folder removes the rows while its selection is pending, before the active session changes.
+  createEffect(
+    (previous: string | null | undefined) => {
+      const sessionId = state.pendingSessionSelectionId ?? state.activeSessionId;
+      if (previous && previous !== sessionId) untrack(rememberReadingPosition);
+      return sessionId;
+    },
+    () => {}
+  );
+  onCleanup(() => untrack(rememberReadingPosition));
+
+  // Reveals the restored position, or gives the opening back to bottom follow.
+  function finishReadingRestore(restore: ReadingRestore, target: 'position' | 'latest') {
+    const { sessionId, position } = restore;
+    setReadingRestore(null);
+    forgetReadingPosition(sessionId);
+    if (target === 'latest') {
+      pinnedToBottom = true;
+      setAutoScroll(true);
+      setOpeningRange('tail');
+      queueMicrotask(() => {
+        if (disposed || state.activeSessionId !== sessionId || !followRequested) return;
+        performScroll({ force: true, immediate: true });
+        startFollowLoop(sessionId);
+      });
+      return;
+    }
+    pendingInitialHistoryFillSessionId = null;
+    setInitialPositioningSessionId(null);
+    setUnreadTail({ sessionId, tail: position.tail });
+    if (directScrollInputEpoch !== restore.inputEpoch) return;
+    rememberDetachedVisibleAnchor(position.anchor);
+    // Late row work can still move the revealed rows. Hold them like any structural change.
+    queueMicrotask(() => {
+      if (
+        directScrollInputEpoch === restore.inputEpoch &&
+        genericStructuralAnchorCanOwnScroll(sessionId)
+      )
+        scheduleStructuralScrollAnchorRestore(position.anchor, sessionId, false);
+    });
+  }
+
+  async function startReadingRestore(restore: ReadingRestore) {
+    const { sessionId } = restore;
+    const { anchor } = restore.position;
+    const isCurrent = () =>
+      !disposed && readingRestore() === restore && state.activeSessionId === sessionId;
+    restore.inputEpoch = directScrollInputEpoch;
+    // A waiting prompt sits at the end and needs an answer before anything else.
+    if (hasActivePermission() || hasActiveQuestion()) {
+      finishReadingRestore(restore, 'latest');
+      return;
+    }
+    for (
+      let page = 0;
+      page < READING_RESTORE_PAGE_LIMIT &&
+      !messageIndexById().has(anchor.messageId) &&
+      isSessionHistoryTruncated(sessionId) &&
+      !isSessionHistoryLoadFailed(sessionId);
+      page += 1
+    ) {
+      await handleLoadOlderHistory();
+      if (!isCurrent()) return;
+    }
+    if (!messageIndexById().has(anchor.messageId)) {
+      finishReadingRestore(restore, 'latest');
+      return;
+    }
+
+    let attempts = 0;
+    let stableFrames = 0;
+    let previousHeight = -1;
+    let previousTop = -1;
+    const settle = () => {
+      if (!isCurrent() || !containerRef) return;
+      // A prompt can also arrive while the saved position is being measured.
+      if (hasActivePermission() || hasActiveQuestion()) {
+        finishReadingRestore(restore, 'latest');
+        return;
+      }
+      if (directScrollInputEpoch !== restore.inputEpoch) {
+        finishReadingRestore(restore, 'position');
+        return;
+      }
+      // The cached follow-up card belongs to the height the reader left. Judging the position before
+      // it mounts can clamp to a shorter end. Its lookup has its own timeout.
+      if (initialFollowupRestore()?.sessionId === sessionId) {
+        requestAnimationFrame(settle);
+        return;
+      }
+      attempts += 1;
+      const undisturbed = Math.abs(containerRef.scrollTop - previousTop) <= 0.5;
+      restoreVisibleScrollAnchor(anchor, { useMessageOffsetFallback: true });
+      if (openingRange() !== 'buffer') {
+        // Measure the reader's viewport first, then the rows around it.
+        setOpeningRange('buffer');
+        requestAnimationFrame(settle);
+        return;
+      }
+      // A changed transcript may no longer reach the saved offset. Unchanged geometry is settled
+      // either way, so it does not wait for an exact match.
+      const { scrollHeight, scrollTop: top } = containerRef;
+      stableFrames =
+        undisturbed &&
+        getMountedScrollAnchorElement(anchor) &&
+        scrollHeight === previousHeight &&
+        Math.abs(top - previousTop) <= 0.5
+          ? stableFrames + 1
+          : 0;
+      previousHeight = scrollHeight;
+      previousTop = top;
+      if (stableFrames < 2 && attempts < STRUCTURAL_ANCHOR_SETTLE_FRAME_LIMIT) {
+        requestAnimationFrame(settle);
+        return;
+      }
+      finishReadingRestore(
+        restore,
+        distanceFromBottom() <= REATTACH_THRESHOLD_PX ? 'latest' : 'position'
+      );
+    };
+    requestAnimationFrame(settle);
+  }
+
   createEffect(
     () => state.activeSessionId,
     (sessionId) => {
       reattachedBottom = null;
       const editingAtSessionStart = untrack(editingMessage);
+      const reading = untrack(() => openReadingRestore(sessionId));
+      setReadingRestore(reading);
+      setUnreadTail(null);
       touchScrollEpoch = -1;
       resetPendingHistoryGeneration();
       cancelScheduledStickyPreviewFrame();
@@ -7785,7 +8036,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       followModeLocked = false;
       lastScrollInputAt = Number.NEGATIVE_INFINITY;
       lastUserOwnedScrollMovementAt = Number.NEGATIVE_INFINITY;
-      pinnedToBottom = !editingAtSessionStart;
+      pinnedToBottom = !editingAtSessionStart && !reading;
       diffFocusPauseActive = false;
       resumeAutoScrollAfterDiffFocus = false;
       setPendingStickyJump(null);
@@ -7798,10 +8049,32 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       previousStickyPreviewId = null;
       previousStickyPreviewBounds = null;
       clearUpwardStickyHandoff();
-      setAutoScroll(!editingAtSessionStart);
-      if (!editingAtSessionStart && !untrack(() => state.messagesLoading)) {
+      setAutoScroll(!editingAtSessionStart && !reading);
+      if (!editingAtSessionStart && !reading && !untrack(() => state.messagesLoading)) {
         queueMicrotask(() => performScroll());
       }
+    }
+  );
+
+  // A chat in another folder that cannot be opened gives this transcript back. Its rows were removed
+  // while the switch was pending, so it opens at its saved position or its end like any other return.
+  createEffect(
+    () => ({ active: state.activeSessionId, pending: state.pendingSessionSelectionId }),
+    ({ active, pending }, previous) => {
+      if (
+        !previous?.pending ||
+        pending ||
+        active !== previous.active ||
+        active === previous.pending
+      )
+        return;
+      if (!active || untrack(editingMessage)) return;
+      const reading = untrack(() => openReadingRestore(active));
+      if (!reading && !followRequested) return;
+      setReadingRestore(reading);
+      if (!reading) pendingInitialScrollSessionId = active;
+      setOpeningRange('tail');
+      setInitialPositioningSessionId(active);
     }
   );
 
@@ -7861,12 +8134,20 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       if (loading) return;
       if (length === 0) {
         setInitialPositioningSessionId(null);
+        const restore = untrack(readingRestore);
+        if (restore) finishReadingRestore(restore, 'latest');
         return;
       }
       queueMicrotask(() => {
         if (state.activeSessionId !== sessionId) return;
         scheduleVisibleMeasurement();
         if (stickyNavigationOwnsScroll()) return;
+        const restore = readingRestore();
+        if (restore) {
+          pendingInitialScrollSessionId = null;
+          if (restore.inputEpoch === null) void startReadingRestore(restore);
+          return;
+        }
         if (sessionId && pendingInitialScrollSessionId === sessionId) {
           pendingInitialScrollSessionId = null;
           performScroll({ immediate: true });
@@ -8831,8 +9112,28 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     pointerId: number;
     button: HTMLButtonElement;
   } | null>(null);
+  // The newest message when the reader last left this chat, kept until they reach the end again.
+  const hasUnreadReplies = createMemo(() => {
+    const unread = unreadTail();
+    if (!unread || unread.sessionId !== state.activeSessionId) return false;
+    const tailIndex = messageIndexById().get(unread.tail.messageId);
+    if (tailIndex === undefined) return false;
+    const entries = messages();
+    return (
+      (!unread.tail.complete && entries[tailIndex]?.info.role === 'assistant') ||
+      entries.slice(tailIndex + 1).some((entry) => entry.info.role === 'assistant')
+    );
+  });
+  createEffect(
+    () => autoScroll() && !readingRestore(),
+    (following) => {
+      if (following) setUnreadTail(null);
+    }
+  );
+  const jumpToLatestLabel = () =>
+    hasUnreadReplies() ? 'Jump to new replies' : 'Scroll to latest message';
   const showJumpToLatest = createMemo(() => {
-    if (autoScroll() || messages().length === 0) return false;
+    if (autoScroll() || readingRestore() || messages().length === 0) return false;
     if (editingMessage()) return false;
     if (jumpToLatestPress()?.button.isConnected) return true;
     // Reactive triggers for the DOM-based distance read below; measurement
@@ -8841,7 +9142,11 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     viewportHeight();
     measurementVersion();
     trackLayoutVersion();
-    return distanceFromBottom() > JUMP_TO_LATEST_MIN_HIDDEN_CONTENT_PX;
+    // A short new reply can fit in less hidden space than the plain button waits for.
+    return (
+      distanceFromBottom() >
+      (hasUnreadReplies() ? REATTACH_THRESHOLD_PX : JUMP_TO_LATEST_MIN_HIDDEN_CONTENT_PX)
+    );
   });
 
   function answerViewportTop(container: HTMLElement, bounds: DOMRect) {
@@ -9458,6 +9763,52 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     state.messagesLoading ||
     (!!state.activeSessionId && initialPositioningSessionId() === state.activeSessionId);
 
+  createEffect(
+    () => {
+      const sessionId = state.activeSessionId;
+      const tail = messages().at(-1)?.info;
+      if (!sessionId || !tail || hydratingSession()) return null;
+      const complete = tail.role !== 'assistant' || tail.time.completed !== undefined;
+      return { sessionId, tail: { messageId: tail.id, complete } };
+    },
+    (revealed) => {
+      revealedReading = revealed;
+    }
+  );
+
+  // The waiting card is taller than the Thinking or Worked row that replaces it. Hold the difference
+  // as bottom reserve, or the shorter range clamps the followed transcript downward.
+  createEffect(
+    () => {
+      const sessionId = state.activeSessionId;
+      const waiting = waitingForBackground() && !isSessionCompacting() && !managedChildWorking();
+      return { sessionId, waiting, heldTop: untrack(() => containerRef?.scrollTop ?? 0) };
+    },
+    ({ sessionId, waiting, heldTop }, previous) => {
+      if (!previous?.waiting || waiting || previous.sessionId !== sessionId) return;
+      if (
+        !containerRef ||
+        containerRef.clientHeight <= 1 ||
+        !pinnedToBottom ||
+        pointerScrollOwnershipActive ||
+        !untrack(autoScroll) ||
+        untrack(hydratingSession) ||
+        untrack(stickyNavigationOwnsScroll) ||
+        inlinePreviewOwnsBottom() ||
+        fontReflowOwnsBottom()
+      )
+        return;
+      const shortfall = heldTop - (containerRef.scrollHeight - containerRef.clientHeight);
+      if (shortfall <= 0.5) return;
+      appendBottomReserveTarget = heldTop;
+      setAppendBottomReserve((reserve) => reserve + Math.ceil(shortfall));
+      queueMicrotask(() => {
+        if (!disposed && state.activeSessionId === sessionId && autoScroll())
+          setPreservedScrollTop(heldTop);
+      });
+    }
+  );
+
   // These renderer-local marks include the existing geometry/viewport-fill hold.
   // They observe readiness without shortening it or taking scroll ownership.
   let measuredHydration = false;
@@ -9730,7 +10081,11 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
           <FollowupSuggestions
             onRestoreStart={() => {
               const sessionId = state.activeSessionId;
-              if (!sessionId || initialPositioningSessionId() !== sessionId || !autoScroll())
+              if (
+                !sessionId ||
+                initialPositioningSessionId() !== sessionId ||
+                (!autoScroll() && !readingRestore())
+              )
                 return;
               // Keep the existing loading cover until the cache lookup and final geometry settle.
               // Do not hide an already-open transcript or hold it while generating new suggestions.
@@ -9795,17 +10150,20 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       </Show>
       <ChatContentBottomFade />
       <Show when={showJumpToLatest() && !hasExpandedDiffOverlay()}>
-        <Tooltip content="Scroll to latest message">
+        <Tooltip content={jumpToLatestLabel()}>
           <button
             type="button"
-            class="jump-to-latest-button"
-            aria-label="Scroll to latest message"
+            class={`jump-to-latest-button${hasUnreadReplies() ? ' has-new-replies' : ''}`}
+            aria-label={jumpToLatestLabel()}
             onPointerDown={(event) => {
               if (event.button === 0)
                 setJumpToLatestPress({ pointerId: event.pointerId, button: event.currentTarget });
             }}
             onClick={() => requestMessageListScrollToBottom()}
           >
+            <Show when={hasUnreadReplies()}>
+              <span>New replies</span>
+            </Show>
             <Show
               when={activeSessionWorking()}
               fallback={

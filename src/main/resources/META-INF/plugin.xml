@@ -56,6 +56,14 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.17.x</h3>
+        <ul>
+            <li>Fix chats failing on Windows with "Missing start identity for PID".</li>
+            <li>Optionally keep a separate unsent draft for each chat.</li>
+            <li>Open a terminal in a chat's folder, or browse a worktree's files without opening it as a project.</li>
+            <li>Keep replies unread while you are away from the IDE.</li>
+            <li>Find files with @ by typing letters from their name or path in order.</li>
+        </ul>
         <h3>0.16.x</h3>
         <ul>
             <li>Archive a folder's or worktree's chats in bulk. On OpenCode V2, remove a clean worktree from its group menu.</li>
@@ -248,6 +256,11 @@
                     icon="/icons/varro.svg"
                     factoryClass="varro.toolwindow.VarroToolWindowFactory"
                     canCloseContents="false"/>
+
+        <toolWindow id="Worktree Files"
+                    anchor="left"
+                    icon="/icons/varro.svg"
+                    factoryClass="varro.toolwindow.WorktreeFilesToolWindowFactory"/>
 
         <applicationService serviceImplementation="varro.settings.VarroSettings"/>
         <projectService serviceImplementation="varro.store.VarroStore"/>

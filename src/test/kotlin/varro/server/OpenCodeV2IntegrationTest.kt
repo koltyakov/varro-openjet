@@ -570,6 +570,21 @@ class OpenCodeV2IntegrationTest {
                     streamGate.set(null)
                     transport.request("POST", "/api/session/$steeringSession/prompt", Json.obj("id" to "msg_still_queued", "text" to "Leave this queued prompt parked.",
                         "delivery" to "queue", "resume" to false))
+                    val separateResume = OpenCodeCli.compareVersions(version, "2.6.5") < 0
+                    if (!separateResume) {
+                        val refused = assertThrows(IllegalStateException::class.java) {
+                            transport.request("POST", "/session/$steeringSession/resume-steering")
+                        }
+                        assertTrue(refused.message!!.startsWith("Cannot resume steering separately"))
+                        Thread.sleep(samplingDelay)
+                        val inbox = "/api/session/$steeringSession/inbox"
+                        val pending = transport.request("GET", inbox).data.asObjectOrNull().arr("data")!!
+                            .associate { it.asJsonObject.str("id") to it.asJsonObject.str("delivery") }
+                        assertEquals("steer", pending["msg_pending_steer"])
+                        assertEquals("queue", pending["msg_still_queued"])
+                        // Simulate the user clearing the conflicting prompt in OpenCode before retrying.
+                        transport.request("DELETE", "$inbox/msg_still_queued")
+                    }
                     assertTrue(transport.request("POST", "/session/$steeringSession/resume-steering").data!!.asBoolean)
                     waitFor {
                         val status = transport.request("GET", "/session/status").data.asObjectOrNull().obj(steeringSession)
@@ -582,7 +597,8 @@ class OpenCodeV2IntegrationTest {
                     val history = transport.request("GET", "/session/$steeringSession/message").data!!.asJsonArray.map { it.asJsonObject }
                     assertNull(history.single { it.obj("info").str("id") == "msg_pending_steer" }.obj("info").str("pendingDelivery"))
                     assertEquals(2, history.count { it.obj("info").str("role") == "user" && it.obj("info").str("pendingDelivery") == null })
-                    assertEquals("queue", history.single { it.obj("info").str("id") == "msg_still_queued" }.obj("info").str("pendingDelivery"))
+                    val queued = history.singleOrNull { it.obj("info").str("id") == "msg_still_queued" }
+                    if (separateResume) assertEquals("queue", queued?.obj("info").str("pendingDelivery")) else assertNull(queued)
                 } finally {
                     gate.countDown()
                     streamGate.set(null)

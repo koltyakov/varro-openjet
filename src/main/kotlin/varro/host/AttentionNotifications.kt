@@ -14,6 +14,8 @@ internal class AttentionNotifications(
     private val dismiss: () -> Unit = {},
     /** When the chat was last read in any window, including other projects. */
     private val readAt: (String) -> Long? = { null },
+    /** Looks up a missing title, then calls [titleLoaded] whether or not it was found. */
+    private val loadTitle: ((String) -> Unit)? = null,
 ) {
     enum class Kind(val label: String) {
         PERMISSION("Permission approval needed"), QUESTION("Your answer is needed"),
@@ -24,7 +26,7 @@ internal class AttentionNotifications(
         fun enabled(kind: Kind) = native || kind in sounds
     }
     data class Delivery(val sessionId: String, val title: String, val message: String, val native: Boolean, val sound: Boolean)
-    private data class Session(var title: String = "Untitled chat", var parent: String? = null, var agent: String? = null,
+    private data class Session(var title: String = UNTITLED, var titleKnown: Boolean = false, var titleOrder: Long = 0, var parent: String? = null, var agent: String? = null,
         var subagent: Boolean = false, var ancestryKnown: Boolean = false)
     private data class Request(val sessionId: String, val kind: Kind, var revealAt: Long, var observed: Boolean = false)
     private data class Notice(val sessionId: String, val kind: Kind)
@@ -48,14 +50,22 @@ internal class AttentionNotifications(
     private var batchAt: Long? = null
     private var nextDeliveryAt = 0L
     private var focused = isFocused()
+    private val titleReads = mutableSetOf<String>()
+    private var waitingForTitles = false
 
     fun knowsSession(id: String) = sessions[id]?.ancestryKnown == true
 
-    fun observeSession(info: JsonObject, full: Boolean = true) {
+    fun observeSession(info: JsonObject, full: Boolean = true, readOrder: Long? = null) {
         val id = info.text("id") ?: return
         val session = sessions.getOrPut(id) { Session() }
         session.ancestryKnown = session.ancestryKnown || full
-        info.text("title")?.let { session.title = clean(it) }
+        info.text("title")?.let {
+            // A rename received while a read was in flight is newer than its result.
+            if (readOrder != null && readOrder < session.titleOrder) return@let
+            session.titleOrder = readOrder ?: varro.server.ReadOrder.next()
+            session.title = clean(it)
+            session.titleKnown = true
+        }
         if (info.has("parentID")) session.parent = info.text("parentID")
         info.obj("metadata").obj("varro").text("agent")?.let { session.agent = it }
         if (session.ancestryKnown && awaitingMetadata.remove(id)) complete(id)
@@ -355,17 +365,39 @@ internal class AttentionNotifications(
             request.observed = true
             if (shouldNotify(request.sessionId, request.kind)) queued[id] = Notice(request.sessionId, request.kind)
         }
-        if (queued.isEmpty()) batchAt = null
+        if (queued.isEmpty()) {
+            batchAt = null
+            waitingForTitles = false
+        }
         else if (batchAt == null) batchAt = maxOf(now() + 300, nextDeliveryAt)
     }
 
     fun nextDeadline(): Long? = (pending.values.filter { !it.observed && inScope(it.sessionId) != null }
         .map { it.revealAt } + listOfNotNull(batchAt)).minOrNull()
 
+    /** Only system notifications display a title. Events that arrive during the wait join the batch. */
+    private fun waitForTitles(): Boolean {
+        val load = loadTitle ?: return false
+        if (waitingForTitles || !settings().native || isFocused()) return false
+        val missing = queued.values.map { it.sessionId }.filter { sessions[it]?.titleKnown != true }.toSet()
+        if (missing.isEmpty()) return false
+        waitingForTitles = true
+        titleReads.clear()
+        titleReads.addAll(missing)
+        batchAt = now() + TITLE_TIMEOUT_MS
+        missing.forEach(load)
+        return titleReads.isNotEmpty()
+    }
+
+    fun titleLoaded(id: String) {
+        if (titleReads.remove(id) && titleReads.isEmpty() && waitingForTitles && batchAt != null) batchAt = now()
+    }
+
     /** Recheck the originating project window, not app-wide visibility. */
     fun deliver(): Delivery? {
         update()
-        if (batchAt == null || now() < batchAt!!) return null
+        if (batchAt == null || now() < batchAt!! || waitForTitles()) return null
+        waitingForTitles = false
         val events = queued.values.toList()
         queued.clear()
         batchAt = null
@@ -376,11 +408,13 @@ internal class AttentionNotifications(
         val message = descriptions.joinToString("; ") + if (otherChats > 0) "; Updates in $otherChats other ${if (otherChats == 1) "chat" else "chats"}" else ""
         nextDeliveryAt = now() + 5_000
         val settings = settings()
-        return Delivery(first.sessionId, sessions[first.sessionId]?.title ?: "Untitled chat", message,
+        return Delivery(first.sessionId, sessions[first.sessionId]?.title ?: UNTITLED, message,
             settings.native, events.any { it.kind in settings.sounds })
     }
 
     companion object {
+        private const val UNTITLED = "Untitled chat"
+        private const val TITLE_TIMEOUT_MS = 2_000
         private val CONTINUATIONS = setOf("tool-calls", "unknown")
         private fun key(kind: Kind, id: String) = "${kind.name}:$id"
         private fun requestId(info: JsonObject?) = info.text("id") ?: info.text("permissionID") ?: info.text("requestID")

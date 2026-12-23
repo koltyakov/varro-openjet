@@ -4,6 +4,7 @@ import com.google.gson.JsonObject
 import org.junit.Assert.*
 import org.junit.Test
 import varro.protocol.*
+import varro.server.ReadOrder
 import varro.store.VarroStore
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.Executors
@@ -88,6 +89,48 @@ class SessionSelectionsTest {
         assertTrue(fixture.patches.isEmpty())
         assertEquals(storedModel(null), fixture.session.obj("metadata").obj("varro").obj("model"))
         assertEquals(model(null), fixture.store.sessionSelectedModels.get("session"))
+    }
+
+    @Test fun `reads sent before the current selection cannot replace it`() {
+        val fixture = Fixture()
+        fun session(variant: String, agent: String, mode: String) = Json.obj("id" to "session", "time" to Json.obj("updated" to 2),
+            "metadata" to Json.obj("varro" to Json.obj("model" to storedModel(variant), "agent" to agent, "permissionMode" to mode)))
+        fun assertSelected(variant: String, agent: String, mode: String) {
+            assertEquals(model(variant), fixture.store.sessionSelectedModels.get("session"))
+            assertEquals(agent, fixture.store.sessionPlanAgents.str("session"))
+            assertEquals(mode, fixture.store.sessionPermissionModes.str("session"))
+        }
+        val stale = ReadOrder.next()
+        fixture.selections.updateModel("session", model("high"), "/repo")
+        fixture.selections.updateAgent("session", "plan", "/repo")
+        fixture.selections.updateMode("session", Json.obj("mode" to "auto"), "/repo")
+        // V2 keeps `updated` for metadata writes, so only the order tells these apart.
+        fixture.selections.observe(session("low", "build", "default"), stale)
+        assertSelected("high", "plan", "auto")
+
+        // Another client's newer change applies, and then outlives an older read in turn.
+        val older = ReadOrder.next()
+        fixture.selections.observe(session("low", "build", "full"), ReadOrder.next())
+        assertSelected("low", "build", "full")
+        fixture.selections.observe(session("high", "plan", "auto"), older)
+        assertSelected("low", "build", "full")
+        // Live events carry no order and always apply.
+        fixture.selections.observe(session("high", "plan", "auto"))
+        assertSelected("high", "plan", "auto")
+    }
+
+    @Test fun `a selection the server already had is protected without a patch`() {
+        val fixture = Fixture()
+        fixture.session.add("metadata", Json.obj("varro" to Json.obj("model" to storedModel("high"))))
+        val stale = ReadOrder.next()
+        fixture.selections.updateModel("session", model("high"), "/repo")
+        assertTrue(fixture.patches.isEmpty())
+        val old = Json.obj("id" to "session", "metadata" to Json.obj("varro" to Json.obj("model" to storedModel("low"))))
+        fixture.selections.observe(old, stale)
+        assertEquals(model("high"), fixture.store.sessionSelectedModels.get("session"))
+        fixture.selections.forget("session")
+        fixture.selections.observe(old, stale)
+        assertEquals(model("low"), fixture.store.sessionSelectedModels.get("session"))
     }
 
     @Test fun `failed writes do not publish confirmed model agent or mode`() {

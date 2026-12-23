@@ -52,6 +52,9 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
     var permissionsShowAutoApproveDots: Boolean = false
     var chatBusySendMode: String = "queue"
         set(value) { field = if (value == "steer") "steer" else "queue" }
+    /** `shared` keeps one draft across chats; `perSession` restores each chat's own. */
+    var chatDraftScope: String = "shared"
+        set(value) { field = if (value == "perSession") "perSession" else "shared" }
     /** Application-only consent. Repository configuration must never enable network requests. */
     var chatRemoteImages: String = "ask"
     /** Restored by new editor/window chats; each open chat keeps its own toggle. */

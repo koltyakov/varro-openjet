@@ -333,6 +333,12 @@ object ApiRoutes {
         route("${Endpoints.SESSION}/:id/worktree") { request, _ ->
             request.method == "DELETE" && request.optionalDirectory()
         },
+        route("${Endpoints.SESSION}/:id/terminal") { request, _ ->
+            request.method == "POST" && request.optionalDirectory()
+        },
+        route("${Endpoints.SESSION}/:id/files") { request, _ ->
+            request.method == "POST" && request.optionalDirectory()
+        },
         route("${Endpoints.SESSION}/:id/followups") { request, _ ->
             request.method == "POST" && request.optionalDirectory()
         },

@@ -146,6 +146,21 @@ class SessionLocations(
         return inventory.directories
     }
 
+    /** Whether [directory] is a registered Git worktree of an open project whose history includes them. */
+    fun isProjectWorktree(directory: String, historyScope: String): Boolean {
+        if (apiVersion() != 2 || historyScope != "project") return false
+        val identity = WorkspacePaths.normalizeIdentity(directory) ?: return false
+        return roots().any { root ->
+            // A server without project worktree inventory cannot authorize this directory.
+            runCatching {
+                val options = options(root)
+                val project = SessionCatalog.currentProject({ path, scope -> read(path, options.copy(directory = scope)) }, root)
+                val projectID = project.text("id")
+                projectID != null && project.str("vcs") == "git" && identity in gitWorktrees(projectID, root, { false })
+            }.getOrDefault(false)
+        }
+    }
+
     fun annotate(items: JsonArray, cancelled: () -> Boolean): JsonArray {
         if (apiVersion() != 2) return items
         val root = roots().firstOrNull() ?: return items
@@ -251,7 +266,9 @@ class SessionLocations(
      * worktree verified first; OpenCode refuses to remove one with uncommitted changes.
      */
     fun removeWorktree(id: String, directory: String?, retained: JsonObject?, historyScope: String,
-        hidden: Boolean = false, cancelled: () -> Boolean = { false }): Boolean {
+        hidden: Boolean = false, cancelled: () -> Boolean = { false },
+        /** Closes local views of the folder once it is verified and about to be deleted. */
+        beforeRemoval: (String) -> Unit = {}): Boolean {
         check(apiVersion() == 2) { "Removing worktrees requires OpenCode V2" }
         val target = verifiedLocation(id, directory, retained, historyScope, hidden, cancelled)
         check(roots().none { WorkspacePaths.isSame(it, target.directory) }) {
@@ -271,6 +288,7 @@ class SessionLocations(
         }
         check(verified) { "The worktree could not be verified. Refresh before removing it." }
         target.options.checkCancelled()
+        beforeRemoval(target.directory)
         // Git can take a while to delete a large checkout.
         val removal = options(target.root, cancelled, WORKTREE_REMOVAL_TIMEOUT_SECONDS)
         try {
@@ -278,6 +296,13 @@ class SessionLocations(
                 Json.obj("directory" to target.directory), removal)
         } finally { invalidateProject(target.projectID) }
         return true
+    }
+
+    /** The current folder of a conversation this project may act on, read afresh. */
+    fun folder(id: String, directory: String?, retained: JsonObject?, historyScope: String,
+        hidden: Boolean = false, cancelled: () -> Boolean = { false }): String {
+        requireNotNull(directory) { "Session folder is unavailable" }
+        return verifiedLocation(id, directory, retained, historyScope, hidden, cancelled).directory
     }
 
     fun location(id: String, directory: String?, retained: JsonObject?, historyScope: String,

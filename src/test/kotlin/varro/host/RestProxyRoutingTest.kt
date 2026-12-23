@@ -34,6 +34,14 @@ class RestProxyRoutingTest {
         var local: List<Pair<String, String?>>? = null
         var inspect: (String, RequestOptions) -> Unit = { _, _ -> }
         var inspector: ContextInspection? = null
+        val folderCalls = mutableListOf<String>()
+        var folderFailure: Exception? = null
+        private val folders = object : SessionFolders {
+            override fun openTerminal(directory: String) = record("terminal", directory)
+            override fun showFiles(directory: String) = record("files", directory)
+            override fun closeFiles(directory: String) = record("close", directory)
+            private fun record(action: String, directory: String) { folderFailure?.let { throw it }; folderCalls += "$action $directory" }
+        }
 
         private val backend = object : RestProxy.Backend {
             override val apiVersion = version
@@ -87,7 +95,7 @@ class RestProxyRoutingTest {
 
         val proxy = RestProxy(backend, workspace, store, services, { responses += it },
             transfers = transfers, grants = grants, catalog = catalog, rejectionGuidance = { rejectionGuidance },
-            setupGuides = setupGuides, openContextInspector = { inspector = it }, isPermissionAutomationLeaseCurrent = { it == 7L })
+            setupGuides = setupGuides, openContextInspector = { inspector = it }, isPermissionAutomationLeaseCurrent = { it == 7L }, folders = folders)
 
         private var nextId = 1
 
@@ -439,6 +447,50 @@ class RestProxyRoutingTest {
         assertTrue(f.proxy.history.created("/tree/new", "prj_repo"))
         f.send("GET", "$scopePath&options=true")
         assertEquals(9, pages.requested.size)
+    }
+
+    @Test fun `terminals and files open only the verified current folder`() {
+        val f = Fixture(scope = "project")
+        val session = f.session("linked", "/tree")
+        f.responder = { _, path, _ -> when {
+            path.startsWith("/session/linked") -> session.deepCopy()
+            path.startsWith("/session/") -> null
+            path == "/project/current" -> Json.obj("id" to "prj_repo", "worktree" to "/origin", "vcs" to "git")
+            path == "/project" -> Json.array(listOf(Json.obj("id" to "prj_repo", "vcs" to "git")))
+            else -> error("Unexpected $path")
+        } }
+        assertEquals(Json.toElement(true), f.send("POST", "/varro/session/linked/terminal?directory=/tree"))
+        assertEquals(Json.toElement(true), f.send("POST", "/varro/session/linked/files?directory=/tree"))
+        assertEquals(listOf("terminal /tree", "files /tree"), f.folderCalls)
+        assertThrows(IllegalStateException::class.java) { f.send("POST", "/varro/session/linked/files") }
+        assertThrows(IllegalStateException::class.java) { f.send("POST", "/varro/session/linked/files?directory=/private") }
+        assertThrows(IllegalStateException::class.java) { f.send("POST", "/varro/session/unknown/terminal?directory=/tree") }
+        assertEquals(2, f.folderCalls.size)
+        f.folderFailure = IllegalStateException("The worktree folder no longer exists")
+        val failure = assertThrows(IllegalStateException::class.java) { f.send("POST", "/varro/session/linked/files?directory=/tree") }
+        assertTrue(failure.message!!.contains("The worktree folder no longer exists"))
+    }
+
+    @Test fun `sessions can be created in a registered worktree of a project scoped root`() {
+        fun fixture(scope: String, version: Int = 2) = Fixture(scope, version).apply {
+            responder = { method, path, _ -> when {
+                method == "POST" -> session("created", "/tree")
+                path == "/project/current" -> Json.obj("id" to "prj_repo", "worktree" to "/origin", "vcs" to "git")
+                path.startsWith("/experimental/worktree") -> Json.array(listOf(Json.obj("strategy" to "git", "directory" to "/tree")))
+                else -> error("Unexpected $path")
+            } }
+        }
+        val f = fixture("project")
+        assertEquals("created", f.send("POST", "/session?directory=/tree", Json.obj("title" to "Side task")).asObjectOrNull().str("id"))
+        assertTrue(f.calls.any { it.method == "POST" })
+        for ((scope, version, path) in listOf(Triple("project", 2, "/session?directory=/unregistered"),
+            Triple("directory", 2, "/session?directory=/tree"), Triple("project", 1, "/session?directory=/tree"),
+            Triple("project", 2, "/session?limit=1&directory=/tree"))) {
+            val refused = fixture(scope, version)
+            val failure = assertThrows(IllegalStateException::class.java) { refused.send(if ("limit" in path) "GET" else "POST", path, if ("limit" in path) null else Json.obj("title" to "Side task")) }
+            assertTrue(failure.message, failure.message!!.contains("Workspace directory is not an open workspace folder"))
+            assertTrue(refused.calls.none { it.method == "POST" || it.path.startsWith("/session") })
+        }
     }
 
     @Test fun `worktree inventory updates reload only views that read that project`() {

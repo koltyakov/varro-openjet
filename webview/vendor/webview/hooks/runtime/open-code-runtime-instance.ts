@@ -12,6 +12,7 @@ import type {
   WebviewThemeKind,
 } from '../../../shared/protocol';
 import { syncWindowChatTheme } from '../../lib/window-chat-theme';
+import { forgetReadingPosition, getReadingPosition } from '../../lib/reading-positions';
 import type { PermissionApprovalOptions } from '../../../shared/opencode-types';
 import {
   AUTO_APPROVE_JUDGE_TIMEOUT_MS,
@@ -45,6 +46,7 @@ import {
   captureSessionStatusSnapshotTime,
   resetSessionStatusSnapshotTracking,
   sessionStore,
+  acknowledgeVisibleChat,
 } from '../../lib/stores/session-store';
 import { uiStore } from '../../lib/stores/ui-store';
 import { toApprovedPermissionReference, toPlainJudgeModel } from '../../lib/judge-request';
@@ -96,12 +98,14 @@ import {
 } from '../../lib/message-window';
 import {
   adoptFirstSend,
+  clearNewChatDraftDirectory,
   getNewChatDraftGeneration,
   startNewChatDraft,
   takeNewChatDraftSetup,
 } from '../../lib/new-chat-draft';
 import { getEffectiveComposerSessionId } from '../../lib/state-view-persistence';
 import { readInitialWebviewState, readWebviewInstanceContext } from '../../lib/state-stored-values';
+import { trackViewAttention } from '../../lib/view-attention';
 import { STORAGE_KEYS, writeStored } from '../../lib/state-storage';
 import {
   createConnectionBootstrapOperations,
@@ -796,12 +800,7 @@ function setSessionMessagesIncremental(
               (!behavior.authoritativeSessionSnapshot || options?.preserveExtraParts))) &&
           entry.parts.some((part) => part.id === streamingPartId)
       );
-    if (streamingBelongsToSession && !preserveStreamingState && !options?.preserveExtraParts) {
-      // The merge decides whether this text is still an unfinished reply's.
-      draft.interruptedStreamingPartId = streamingPartId;
-      draft.streamingPartId = null;
-      draft.streamingText = '';
-    }
+    // The merge needs the live prefix to recognize events already covered by history.
     sessionStore.setMessagesIncremental(
       mergeSessionMessages(current, sessionId, messages),
       options
@@ -1258,7 +1257,7 @@ export function resetWorkspaceDerivedState(options?: {
     persistGlobal: false,
   });
 
-  if (!options?.preserveTranscript) {
+  if (!options?.preserveTranscript && appStore.state.draftScope === 'shared') {
     composerStore.clearContextFiles();
     composerStore.clearClipboardImages();
     composerStore.clearTerminalSelection();
@@ -1640,6 +1639,8 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
             uiStore.requestMessageListScrollToBottom(undefined, { immediate: true });
             return;
           }
+          // The host opens a chat for a notification or an explicit move, so show its latest reply.
+          if (!preserveTranscript) forgetReadingPosition(sessionId);
           void selectSession(sessionId, { directory, preserveTranscript });
         },
         abortSession: () => {
@@ -1706,6 +1707,12 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
         mountBridgeOperations.handleExtensionMessage(msg);
       });
 
+      if (appStore.state.draftScope === 'perSession') {
+        postMessage({
+          type: 'composer/draft-select',
+          payload: { key: appStore.defaultAppState.currentDraftKey(), restore: true },
+        });
+      }
       postMessage(
         initialWebviewState.documentId === undefined
           ? { type: 'ready' }
@@ -1773,9 +1780,11 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
           void refreshRoutingState();
         },
       });
+      const disposeAttentionTracking = trackViewAttention(acknowledgeVisibleChat);
       cleanups.push(() => {
         disposeBridge();
         disposeFocusTracking();
+        disposeAttentionTracking();
         for (const cleanup of eventHandlerCleanups) cleanup();
         eventHandlerCleanups = [];
         invalidateConnection();
@@ -2920,6 +2929,8 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     selectSession: (sessionId, directory) =>
       selectSession(sessionId, {
         directory,
+        // Nobody asked for this chat to open, so an unwatched window must not acknowledge it.
+        markSeen: 'attended',
         reportActivationError: false,
         throwOnLoadFailure: true,
         waitForMcpSync: false,
@@ -3112,6 +3123,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       getSession: (sessionId) =>
         appStore.state.sessions.find((session) => session.id === sessionId),
       resolveSessionModel: deriveSelectedModelFromSession,
+      resolveSavedModel: routingStore.getSavedModelForSession,
       resolvePersistedModel: routingStore.getSelectedModelForSession,
       resolveFallbackModel: routingStore.getPersistedSelectedModel,
       applySelectedModel: (model, sessionId) =>
@@ -3156,6 +3168,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       },
       syncFailedSessionsFromMessages: sessionStore.syncFailedSessionsFromMessages,
       requestMessageListScrollToBottom: uiStore.requestMessageListScrollToBottom,
+      hasReadingPosition: (id) => getReadingPosition(id) !== null,
       deriveSelectedAgentFromMessages,
       deriveSelectedModelFromMessages: (messages) =>
         resolveMessagesSelectedModel(
@@ -3508,12 +3521,16 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       state.activeSessionId === id &&
       !state.pendingSessionSelectionId &&
       !state.messagesLoading &&
-      (!directory || isSameWorkspacePath(directory, currentWorkspacePath)) &&
+      (!directory ||
+        isSameWorkspacePath(directory, getSessionDirectory(id)) ||
+        // The host sends the workspace folder when it does not know the chat's own directory.
+        isSameWorkspacePath(directory, currentWorkspacePath)) &&
       state.messages.some((message) => message.info.sessionID === id)
     );
   }
 
   async function selectSession(id: string, options?: SessionSelectionOptions) {
+    clearNewChatDraftDirectory();
     const draftGeneration = getNewChatDraftGeneration();
     const activation = ++sessionActivationGeneration;
     sessionActivationController?.abort();
@@ -3663,6 +3680,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       selectedModel
     );
     if (sessionId) {
+      clearNewChatDraftDirectory();
       const directory = getSessionDirectory(sessionId);
       sessionStore.persistLastOpenedView(
         directory ? { type: 'session', sessionId, directory } : { type: 'session', sessionId }

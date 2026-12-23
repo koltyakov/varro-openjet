@@ -76,13 +76,13 @@ class OpenCodeTransportPathsTest {
             assertTrue(requests.last().first.contains("location[directory]=$physical"))
             val error = assertThrows(OpenCodeRequestException::class.java) { transport.request("GET", "/error") }
             assertEquals("409 $logical/missing", error.message)
-            transport.onSessionObserved = { fail("Maintenance records must not replace IDE directory observations") }
+            transport.onSessionObserved = { _, _ -> fail("Maintenance records must not replace IDE directory observations") }
             assertEquals(physical, transport.request("POST", "/session", body,
                 RequestOptions(directory = logical, nativePaths = true)).data.asObjectOrNull().str("directory"))
             assertEquals(logical, requests.last().second)
             assertEquals("$logical/README.md", Json.parse(requests.last().third).asObjectOrNull().str("path"))
             assertEquals(logical, transport.observedSessionDirectories()["session"])
-            transport.onSessionObserved = {}
+            transport.onSessionObserved = { _, _ -> }
             managed = false
             assertEquals(physical, transport.request("POST", "/session", body).data.asObjectOrNull().str("directory"))
             assertEquals(logical, requests.last().second)

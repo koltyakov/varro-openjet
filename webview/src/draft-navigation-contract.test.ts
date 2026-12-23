@@ -93,3 +93,34 @@ it('adopts old session drafts without overwriting current shared input or anothe
   expect(viewState.getState()[legacy]).toBeUndefined();
   expect(viewState.getState()[other]).toBe('Other editor');
 });
+
+it('restores per-session drafts from per-view IDE storage and names each one to the host', async () => {
+  const { app, viewState, send, createAppState, flush } = await setup('sidebar');
+  app.setState((draft) => { draft.activeSessionId = 'root'; draft.draftScope = 'perSession'; });
+  app.setInputText('Root draft');
+  flush();
+  const root = app.currentDraftKey();
+  app.setState((draft) => { draft.activeSessionId = 'child'; });
+  flush();
+  expect(app.inputText()).toBe('');
+  app.setInputText('Child draft');
+  flush();
+  const child = app.currentDraftKey();
+  app.setState((draft) => { draft.activeSessionId = 'root'; });
+  flush();
+  expect(app.inputText()).toBe('Root draft');
+  await Promise.resolve();
+  expect(viewState.getState()).toMatchObject({ [root]: 'Root draft', [child]: 'Child draft' });
+  // DraftAttachments.kt accepts exactly this key shape.
+  for (const key of [root, child]) expect(key).toMatch(/^varro\.inputDraft:.*:session$/);
+  const selected = send.mock.calls.map(([message]) => message)
+    .filter((message) => message.type === 'composer/draft-select').map((message) => message.payload);
+  expect(selected).toEqual([{ key: root, restore: true }, { key: child, restore: true }, { key: root, restore: false }]);
+
+  const host = window as unknown as { __initialWebviewState: Record<string, unknown> };
+  host.__initialWebviewState.draftScope = 'perSession';
+  const reopened = createAppState();
+  reopened.setState((draft) => { draft.activeSessionId = 'child'; });
+  flush();
+  expect(reopened.inputText()).toBe('Child draft');
+});
