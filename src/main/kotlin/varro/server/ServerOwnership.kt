@@ -183,7 +183,12 @@ internal class ServerOwnership(
         }
     }
 
-    @Synchronized fun verifyConnection(port: Int, reconnect: Boolean = false) {
+    /** Every request calls this. A managed server has nothing to verify, so it must not wait for a slow process probe. */
+    fun verifyConnection(port: Int, reconnect: Boolean = false) {
+        if (attachment != null) verifyAttachment(port, reconnect)
+    }
+
+    @Synchronized private fun verifyAttachment(port: Int, reconnect: Boolean) {
         val saved = attachment ?: return
         check(port == saved.connection.port && read(saved.source) == saved.record) { "Registered OpenCode endpoint or credentials changed; reconnect to verify them" }
         if (!reconnect && System.currentTimeMillis() - verifiedAt < 1000) return
@@ -679,9 +684,9 @@ internal class ServerOwnership(
     }
 }
 
-internal open class ProcessIdentity {
+internal open class ProcessIdentity(osName: String = System.getProperty("os.name")) {
     data class Account(val sameUser: Boolean?, val identity: String? = null)
-    private val os = System.getProperty("os.name").lowercase()
+    private val os = osName.lowercase()
     private val windows = os.contains("windows")
     private val mac = os.contains("mac")
     // GUI launches can omit /usr/sbin from PATH even when the system tool is available.
@@ -702,22 +707,47 @@ internal open class ProcessIdentity {
     open fun account(pid: Long): Account = runCatching {
         check(alive(pid)) { "OpenCode listener exited during account inspection" }
         val start = birth(pid)
-        val users = if (windows) command("powershell.exe", "-NoProfile", "-Command",
-            "\$p = Get-CimInstance Win32_Process -Filter \"ProcessId = $pid\"; if (\$p) { \$o = Invoke-CimMethod -InputObject \$p -MethodName GetOwnerSid; if (\$o.ReturnValue -eq 0) { \$o.Sid; [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } }")
+        val users = if (windows) powershell(
+            "\$p = Get-CimInstance Win32_Process -Filter 'ProcessId = $pid'; if (\$p) { \$o = Invoke-CimMethod -InputObject \$p -MethodName GetOwnerSid; if (\$o.ReturnValue -eq 0) { \$o.Sid; [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } }")
             .lines().map(String::trim).filter(String::isNotEmpty)
         else listOf(command("ps", "-p", "$pid", "-o", "uid="), command("id", "-u")).map(String::trim)
         check(users.size == 2 && users.all { it.isNotEmpty() } && alive(pid) && birth(pid) == start) { "Incomplete OpenCode account identity" }
         Account(users[0] == users[1], "$pid:$start:${users[0]}")
     }.getOrElse { Account(null) }
+    /**
+     * Java wraps an argument containing spaces in double quotes on Windows but leaves inner ones unescaped,
+     * so they never reach PowerShell. Scripts must use single quotes.
+     */
+    private fun powershell(script: String): String {
+        require('"' !in script) { "PowerShell scripts cannot contain double quotes" }
+        return command("powershell.exe", "-NoProfile", "-Command", script)
+    }
     protected open fun command(vararg arguments: String): String {
-        val process = ProcessBuilder(*arguments).redirectError(ProcessBuilder.Redirect.DISCARD).start()
+        val process = ProcessBuilder(*arguments).start()
         val output = java.util.concurrent.CompletableFuture.supplyAsync { process.inputStream.bufferedReader().use { it.readText() } }
+        // Drain everything so the child cannot block, but retain only enough to explain a failure.
+        val errors = java.util.concurrent.CompletableFuture.supplyAsync { process.errorStream.bufferedReader().use { reader ->
+            val text = StringBuilder()
+            val buffer = CharArray(1024)
+            while (true) {
+                val count = reader.read(buffer)
+                if (count < 0) break
+                if (text.length < 500) text.append(buffer, 0, minOf(count, 500 - text.length))
+            }
+            text.toString().replace(Regex("\\s+"), " ").trim()
+        } }
         if (!process.waitFor(10, TimeUnit.SECONDS)) {
             process.destroyForcibly()
             error("Process inspection timed out")
         }
-        check(process.exitValue() in 0..1) { "Process inspection failed" }
-        return output.get(2, TimeUnit.SECONDS).trim()
+        val result = output.get(2, TimeUnit.SECONDS).trim()
+        val exit = process.exitValue()
+        // Exit 1 without diagnostics is an ordinary "no match" from lsof, ps and Get-NetTCPConnection.
+        val detail = if (exit == 0) "" else runCatching { errors.get(2, TimeUnit.SECONDS) }.getOrDefault("")
+        check(exit == 0 || exit == 1 && (!windows || detail.isEmpty())) {
+            "Process inspection failed: ${arguments[0]} exited with code $exit${if (detail.isEmpty()) "" else ": $detail"}"
+        }
+        return result
     }
     open fun listeners(port: Int): Set<Long> {
         if (windows) {
@@ -745,14 +775,14 @@ internal open class ProcessIdentity {
                 }.toSet()
             }
         }
-        val result = if (windows) command("powershell.exe", "-NoProfile", "-Command",
+        val result = if (windows) powershell(
             "Get-NetTCPConnection -State Listen -LocalPort $port -ErrorAction SilentlyContinue | Select-Object -ExpandProperty OwningProcess")
         else command(macLsof, "-nP", "-iTCP:$port", "-sTCP:LISTEN", "-t")
         return result.lines().mapNotNull { it.trim().toLongOrNull() }.toSet()
     }
     open fun executable(pid: Long): String {
         val value = when {
-            windows -> command("powershell.exe", "-NoProfile", "-Command", "(Get-CimInstance Win32_Process -Filter \"ProcessId = $pid\").ExecutablePath")
+            windows -> powershell("(Get-CimInstance Win32_Process -Filter 'ProcessId = $pid').ExecutablePath")
             !mac -> Files.readSymbolicLink(Path.of("/proc/$pid/exe")).toString()
             else -> {
                 val executable = command(macLsof, "-nP", "-a", "-p", "$pid", "-d", "txt", "-Fn")
@@ -765,15 +795,21 @@ internal open class ProcessIdentity {
         }
         return value.also { check(it.isNotBlank()) { "Missing executable for PID $pid" } }
     }
+    private val ownPid = ProcessHandle.current().pid()
+    @Volatile private var ownWindowsBirth: String? = null
     open fun birth(pid: Long): String = when {
-        windows -> "win32:" + command("powershell.exe", "-NoProfile", "-Command",
-            "\$p = Get-CimInstance Win32_Process -Filter \"ProcessId = $pid\"; if (\$p) { \$p.CreationDate.ToUniversalTime().Ticks }")
+        // PowerShell costs up to a second per probe and this process cannot be reborn. macOS reports local time, so never cache it there.
+        windows -> ownWindowsBirth?.takeIf { pid == ownPid } ?: ("win32:" + powershell(
+            "\$p = Get-CimInstance Win32_Process -Filter 'ProcessId = $pid'; if (\$p) { \$p.CreationDate.ToUniversalTime().Ticks }"))
         mac -> "darwin:" + command("ps", "-p", "$pid", "-o", "lstart=").replace(Regex("\\s+"), " ")
         else -> {
             val ticks = Files.readString(Path.of("/proc/$pid/stat")).substringAfterLast(") ").split(Regex("\\s+"))[19]
             "linux:${Files.readString(Path.of("/proc/sys/kernel/random/boot_id")).trim()}:$ticks"
         }
-    }.also { check(!it.endsWith(":")) { "Missing start identity for PID $pid" } }
+    }.also {
+        check(!it.endsWith(":")) { "Missing start identity for PID $pid" }
+        if (windows && pid == ownPid) ownWindowsBirth = it
+    }
     fun normalizeExecutable(value: String): String = when {
         windows -> value.trim().lowercase()
         mac -> value.trim()

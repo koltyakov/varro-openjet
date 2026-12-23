@@ -45,6 +45,43 @@ class ServerOwnershipTest {
             Files.deleteIfExists(Path.of("$path.managed"))
         }
     }
+    @Test fun `requests to a managed server do not wait for a slow ownership probe`() = fixture { shared, legacy, identity ->
+        val path = shared.resolve("varro-opencode-server-4096.json")
+        privateFile(Path.of("$path.managed"), Json.stringify(marker()))
+        val manager = ServerOwnership(4096, shared, legacy, identity)
+        assertTrue(manager.refresh(4096, takeover = true))
+        val probing = java.util.concurrent.CountDownLatch(1)
+        val release = java.util.concurrent.CountDownLatch(1)
+        identity.onExecutable = { probing.countDown(); release.await(10, java.util.concurrent.TimeUnit.SECONDS) }
+        val refresh = java.util.concurrent.CompletableFuture.supplyAsync { manager.refresh(4096) }
+        try {
+            assertTrue(probing.await(5, java.util.concurrent.TimeUnit.SECONDS))
+            java.util.concurrent.CompletableFuture.runAsync { manager.verifyConnection(4096) }
+                .get(2, java.util.concurrent.TimeUnit.SECONDS)
+            assertFalse(refresh.isDone)
+        } finally { release.countDown() }
+        assertTrue(refresh.get(5, java.util.concurrent.TimeUnit.SECONDS))
+    }
+
+    @Test fun `real process inspection claims registers and keeps a listener`() {
+        val root = Files.createTempDirectory("real-ownership-").toRealPath()
+        if (root.fileSystem.supportedFileAttributeViews().contains("posix"))
+            Files.setPosixFilePermissions(root, PosixFilePermissions.fromString("rwx------"))
+        try {
+            java.net.ServerSocket(0, 1, java.net.InetAddress.getLoopbackAddress()).use { listener ->
+                val port = listener.localPort
+                val manager = ServerOwnership(port, root, root)
+                manager.withLaunchClaim {
+                    assertTrue(manager.register(port, ProcessHandle.current().pid(), "fixture-password"))
+                }
+                assertFalse(Files.exists(Path.of("${manager.path}.claim")))
+                assertFalse(manager.registrationChanged())
+                assertTrue(manager.refresh(port))
+                assertEquals(port, ServerOwnership(port, root, root).connection(port)?.port)
+            }
+        } finally { root.toFile().deleteRecursively() }
+    }
+
     private class Identity : ProcessIdentity() {
         var serverBirth = "darwin:original-start"
         var fail = false
