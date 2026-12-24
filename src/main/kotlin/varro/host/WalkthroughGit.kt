@@ -123,7 +123,10 @@ internal object WalkthroughGit {
     private fun prefixLines(text: String): String =
         text.removeSuffix("\n").split('\n').joinToString("\n") { "+$it" }
 
-    private fun git(root: String, check: () -> Unit, maxBytes: Int, vararg parameters: String): String {
+    internal fun git(root: String, check: () -> Unit, maxBytes: Int, vararg parameters: String): String =
+        gitBytes(root, check, maxBytes, *parameters).toString(Charsets.UTF_8)
+
+    internal fun gitBytes(root: String, check: () -> Unit, maxBytes: Int, vararg parameters: String): ByteArray {
         check()
         val process = ProcessBuilder(listOf("git", "-c", "core.quotePath=false") + parameters)
             .directory(File(root))
@@ -146,7 +149,7 @@ internal object WalkthroughGit {
             val bytes = output.get(5, TimeUnit.SECONDS)
             if (bytes.size > maxBytes) throw OutputLimitExceeded()
             check(process.exitValue() == 0) { "Git ${parameters.first()} failed while reading changes in $root." }
-            return bytes.toString(Charsets.UTF_8)
+            return bytes
         } finally {
             process.destroyForcibly()
             output.cancel(true)

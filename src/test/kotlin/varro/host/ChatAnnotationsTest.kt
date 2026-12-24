@@ -30,6 +30,20 @@ class ChatAnnotationsTest {
         assertNull(ChatAnnotations.preview(part(valid).apply { addProperty("mime", "image/png") }))
     }
 
+    @Test fun `history keeps the bounded follow-up request before deferring the original`() {
+        fun followup(text: String) = part(text).apply { addProperty("filename", "followup-abcdef12.txt") }
+        val original = followup("Follow-up request: Fix the parser\n\nFix the empty-token bug.\n\n${"x".repeat(2000)}")
+        val projected = MessageContent.project(original, "/repo")
+        assertTrue(projected.str("url")!!.startsWith("varro-content:"))
+        assertEquals("Fix the parser", projected.obj("followup").str("title"))
+        assertEquals(1200, projected.obj("followup").str("prompt")!!.length)
+        assertTrue(projected.obj("followup").str("prompt")!!.startsWith("Fix the empty-token bug.\n\n"))
+        assertFalse(projected.has("annotation"))
+        for (text in listOf("ordinary text", "Follow-up request: No separator", "Follow-up request: Blank\n\n ",
+            "Follow-up request: ${"long".repeat(20)}\n\nprompt")) assertFalse(MessageContent.project(followup(text), "/repo").has("followup"))
+        assertFalse(MessageContent.project(original.deepCopy().apply { addProperty("filename", "notes.txt") }, "/repo").has("followup"))
+    }
+
     @Test fun `Unicode percent encoding retains the full shared byte allowance and rejects invalid UTF-8`() {
         val text = "Chat annotation\n\nSelected text:\n> passage\n\nComment:\n${"雪".repeat(20_000)}"
         val url = "data:text/plain;charset=utf-8," + java.net.URLEncoder.encode(text, Charsets.UTF_8).replace("+", "%20")

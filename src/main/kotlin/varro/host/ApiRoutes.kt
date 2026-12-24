@@ -49,6 +49,7 @@ object ApiRoutes {
         const val MCP_DEFAULTS = "$NAMESPACE/mcp-defaults"
         const val MCP_CONFIG = "$NAMESPACE/mcp-config"
         const val MCP_CONFIG_OPEN = "$NAMESPACE/mcp-config/open"
+        const val SKILL = "$NAMESPACE/skill"
         const val PERMISSION_JUDGE = "$NAMESPACE/permission/judge"
         const val PERMISSION_JUDGE_MODEL = "$NAMESPACE/permission/judge/model"
         const val PERMISSION_SESSION_ALLOW = "$NAMESPACE/permission/session-allow"
@@ -225,8 +226,9 @@ object ApiRoutes {
         route("/skill", methodsNoQuery("GET")),
         route("/mcp", methodsNoQuery("GET")),
         route(Endpoints.MCP_DEFAULTS, methodsNoQuery("GET", "POST")),
-        route(Endpoints.MCP_CONFIG, methodsNoQuery("POST")),
+        route(Endpoints.MCP_CONFIG, methodsNoQuery("POST", "DELETE")),
         route(Endpoints.MCP_CONFIG_OPEN, methodsNoQuery("POST")),
+        route(Endpoints.SKILL, methodsNoQuery("DELETE")),
         route("/lsp", methodsNoQuery("GET")),
         route("/vcs/status", methodsNoQuery("GET")),
         route("/agent", methodsNoQuery("GET")),
@@ -337,6 +339,9 @@ object ApiRoutes {
             request.method == "POST" && request.optionalDirectory()
         },
         route("${Endpoints.SESSION}/:id/files") { request, _ ->
+            request.method == "POST" && request.optionalDirectory()
+        },
+        route("${Endpoints.SESSION}/:id/changes") { request, _ ->
             request.method == "POST" && request.optionalDirectory()
         },
         route("${Endpoints.SESSION}/:id/followups") { request, _ ->

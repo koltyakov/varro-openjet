@@ -7,8 +7,8 @@ internal object PromptTextAttachments {
     private const val PREFIX = "<attached-text name=\""
     private const val CLOSE = "\n</attached-text>"
     private const val SEPARATOR = "\n\n"
-    private val name = Regex("^(?:pasted-text|annotation)-[a-f0-9]{8}\\.txt$")
-    private val open = Regex("<attached-text name=\"((?:pasted-text|annotation)-[a-f0-9]{8}\\.txt)\" length=\"(\\d+)\">\\n")
+    private val name = Regex("^(?:pasted-text|annotation|followup)-[a-f0-9]{8}\\.txt$")
+    private val open = Regex("<attached-text name=\"((?:pasted-text|annotation|followup)-[a-f0-9]{8}\\.txt)\" length=\"(\\d+)\">\\n")
 
     fun isName(value: String) = name.matches(value)
     fun append(text: String, attachments: List<Attachment>): String {

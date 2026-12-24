@@ -18,7 +18,8 @@ class SessionLocations(
     private val roots: () -> List<String>,
     private val nanoTime: () -> Long = System::nanoTime,
 ) {
-    private data class Inventory(val expires: Long, val directories: Set<String>)
+    /** Registered worktree folders by their normalized identity. */
+    private data class Inventory(val expires: Long, val directories: Map<String, String>)
     private data class Grant(val connection: Any, val root: String, val directory: String, val projectID: String)
     private val inventories = ConcurrentHashMap<List<Any?>, Inventory>()
     private val grants = ConcurrentHashMap<String, Grant>()
@@ -130,7 +131,7 @@ class SessionLocations(
 
     internal fun invalidateWorktrees() = inventories.clear()
 
-    internal fun gitWorktrees(projectID: String, root: String, cancelled: () -> Boolean, bounded: RequestOptions? = null): Set<String> {
+    internal fun gitWorktrees(projectID: String, root: String, cancelled: () -> Boolean, bounded: RequestOptions? = null): Map<String, String> {
         val key = listOf(connectionKey(), projectID, WorkspacePaths.normalizeIdentity(root))
         val inventory = inventories.compute(key) { _, previous ->
             if (previous != null && previous.expires > nanoTime()) previous else {
@@ -138,8 +139,9 @@ class SessionLocations(
                     .asArrayOrNull() ?: error("Malformed project worktree inventory")
                 Inventory(nanoTime() + TimeUnit.SECONDS.toNanos(5), value.mapNotNull {
                     val info = it.asObjectOrNull()
-                    info.text("directory")?.takeIf { info.str("strategy") == "git" }?.let(WorkspacePaths::normalizeIdentity)
-                }.toSet())
+                    info.text("directory")?.takeIf { info.str("strategy") == "git" }
+                        ?.let { directory -> WorkspacePaths.normalizeIdentity(directory)?.let { it to directory } }
+                }.toMap())
             }
         }!!
         if (inventories.size > 256) inventories.keys.filter { it != key }.forEach(inventories::remove)
@@ -214,7 +216,7 @@ class SessionLocations(
      * Reads an inventory whose result reaches the view as labels or scope options. Marks before the
      * read so a change while it is pending still reloads, and again after a change consumed the mark.
      */
-    internal fun labeledWorktrees(projectID: String, root: String, cancelled: () -> Boolean, bounded: RequestOptions? = null): Set<String> {
+    internal fun labeledWorktrees(projectID: String, root: String, cancelled: () -> Boolean, bounded: RequestOptions? = null): Map<String, String> {
         rememberLabels(projectID)
         return gitWorktrees(projectID, root, cancelled, bounded).also { rememberLabels(projectID) }
     }

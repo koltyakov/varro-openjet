@@ -216,6 +216,13 @@ class OpenCodeHostServices(
         requireLocalConfig()
         val defaults = mcpDefaultsService()
         if (!open) return defaults.add(body)
+        val request = body.asObjectOrNull()
+        if (request?.has("name") == true) {
+            val (file, locate) = defaults.locate(request.str("scope").orEmpty(),
+                requireNotNull(request.str("name")) { "Invalid MCP server name." })
+            require(editor.openConfiguration(file, locate)) { "Could not open the OpenCode configuration in the editor." }
+            return Json.toElement(true)
+        }
         val path = defaults.open(body.asObjectOrNull().str("scope").orEmpty()) { target ->
             var opened = false
             ApplicationManager.getApplication().invokeAndWait {
@@ -230,6 +237,41 @@ class OpenCodeHostServices(
         }
         require(editor.openConfiguration(path)) { "Could not open the OpenCode configuration in the editor." }
         return Json.toElement(true)
+    }
+
+    override fun deleteMcpConfig(body: JsonElement?): JsonObject? {
+        requireLocalConfig()
+        return mcpDefaultsService().delete(body) { deletion ->
+            val detail = listOfNotNull(
+                "Removes its configuration from:\n${deletion.targets.joinToString("\n")}",
+                deletion.kept.takeIf { it.isNotEmpty() }?.let { kept ->
+                    "${if (deletion.global) "This project keeps its own configuration in" else "The global configuration stays in"}:\n${kept.joinToString("\n")}"
+                },
+            ).joinToString("\n\n")
+            confirm("Delete MCP Server", "Delete the MCP server \"${deletion.name}\" from " +
+                "${if (deletion.global) "your global configuration" else "this project"}?\n\n$detail", "Delete")
+        }
+    }
+
+    override fun deleteSkill(body: JsonElement?): Boolean {
+        val id = requireNotNull(body.asObjectOrNull().str("id")?.takeIf(String::isNotEmpty)) { "Choose the skill to delete." }
+        check(!server.isAttachOnly()) { "Delete the skill on the OpenCode server host. This connection is managed elsewhere." }
+        val roots = listOfNotNull(project.basePath) + editor.workspaceRoots()
+        val deleted = SkillDeletion(roots.map(Path::of), confirm = ::confirm)
+            .delete(id, server.transport.request("GET", "/skill").data)
+        // V2 watches skill folders; V1 keeps its list until the workspace reloads.
+        if (deleted && server.transport.apiVersion == 1) server.refreshMcpConfiguration(false)
+        return deleted
+    }
+
+    /** Embedded pages cannot show a native modal themselves. The default button cancels. */
+    private fun confirm(title: String, message: String, action: String): Boolean {
+        var confirmed = false
+        ApplicationManager.getApplication().invokeAndWait {
+            if (!project.isDisposed) confirmed = Messages.showDialog(project, com.intellij.openapi.util.text.StringUtil.escapeXmlEntities(message)
+                .replace("\n", "<br>").let { "<html>$it</html>" }, title, arrayOf(action, Messages.getCancelButton()), 1, Messages.getWarningIcon()) == 0
+        }
+        return confirmed
     }
 
     /**

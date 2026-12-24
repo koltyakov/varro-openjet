@@ -10,6 +10,7 @@ import type {
 } from '../../shared/protocol';
 import { JEV_DECISION_PROVIDER_ID } from '../../shared/protocol';
 import { EDITOR_MCP_NAMES } from '../../shared/editor-mcp';
+import { readSessionAgentMetadata } from '../../shared/session-selection-metadata';
 import { LARGE_MODEL_CATALOG_THRESHOLD } from '../../shared/provider-order';
 import type { ProviderAuthMethodsByProvider } from '../../shared/opencode-types';
 import { sessionListOwnsComposer, setState, state } from './app-state';
@@ -34,6 +35,9 @@ let savedSessionModels = new Map<string, SelectedModel>(
   Object.entries(readInitialWebviewState().sessionSelectedModels ?? {})
 );
 const activeTurnComposerAgents = new Map<string, string>();
+// Choices made here or reported by the host. List rows and session events write the agent that
+// last ran to `sessionSelectedAgents`, so that record cannot tell the choice from the last run.
+const savedSessionAgents = new Map<string, string>();
 
 function getProtectedSessionAgent(sessionId: string) {
   if (pendingAgentSelections.has(sessionId)) return state.sessionSelectedAgents[sessionId];
@@ -83,6 +87,18 @@ export function getStoredVariantForModel(
 export function getSelectedAgentForSession(sessionId: string | null | undefined): string | null {
   if (!sessionId) return null;
   return state.sessionSelectedAgents[sessionId] || null;
+}
+
+/**
+ * The agent to show when a chat opens. A saved choice wins over the agent that last ran, but only
+ * when the session stores one: otherwise loading keeps the last agent instead of correcting it.
+ */
+export function getOpeningAgentForSession(sessionId: string): string | null {
+  const session = state.sessions.find((item) => item.id === sessionId);
+  const saved = readSessionAgentMetadata(session?.metadata)
+    ? savedSessionAgents.get(sessionId)
+    : undefined;
+  return saved ?? getSelectedAgentForSession(sessionId);
 }
 
 export function getSelectedMcpsForSession(sessionId: string | null | undefined): string[] | null {
@@ -252,6 +268,22 @@ export function getAvailableMcpNames() {
   ].toSorted((a, b) => a.localeCompare(b));
 }
 
+/** MCPs shown in the composer. Hiding one in MCP settings does not change its selection. */
+export function getVisibleMcpNames() {
+  return getAvailableMcpNames().filter((name) => !state.hiddenMcps.includes(name));
+}
+
+export function setHiddenMcps(names: string[]) {
+  setState(storePath('hiddenMcps', names));
+  writeStored(STORAGE_KEYS.mcpSettingsHidden, names.length ? names : null);
+}
+
+/** Leaves skills out of settings and composer suggestions without turning them off. */
+export function setHiddenSkills(ids: string[]) {
+  setState(storePath('hiddenSkills', ids));
+  writeStored(STORAGE_KEYS.skillSettingsHidden, ids.length ? ids : null);
+}
+
 export function setSelectedMcpsForSession(sessionId: string, names: string[]) {
   const nextNames = [...new Set(names)].toSorted((a, b) => a.localeCompare(b));
   setState((draft) => {
@@ -312,6 +344,7 @@ export function setSelectedAgent(
   if (sessionId && selectionId && agent) {
     pendingAgentSelections.set(sessionId, selectionId);
     activeTurnComposerAgents.set(sessionId, agent);
+    savedSessionAgents.set(sessionId, agent);
   } else if (sessionId && options?.publishHost === false) {
     // Loaded metadata describes the running turn, not a newer composer choice.
     agent = getProtectedSessionAgent(sessionId) ?? agent;
@@ -375,6 +408,7 @@ export function applySessionSelectedAgentUpdate(
   if (selectionId && activeTurnComposerAgents.has(sessionId)) {
     activeTurnComposerAgents.set(sessionId, agent);
   }
+  savedSessionAgents.set(sessionId, getProtectedSessionAgent(sessionId) ?? agent);
   setSelectedAgent(agent, {
     sessionId,
     persistGlobal: false,
@@ -384,6 +418,7 @@ export function applySessionSelectedAgentUpdate(
 }
 
 export function clearSelectedAgentForSession(sessionId: string) {
+  savedSessionAgents.delete(sessionId);
   pendingAgentSelections.delete(sessionId);
   activeTurnComposerAgents.delete(sessionId);
   setState((draft) => {

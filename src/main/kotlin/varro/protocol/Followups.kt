@@ -10,10 +10,22 @@ import java.util.Locale
 internal object Followups {
     private val unsafe = Regex("[\\u0000-\\u0008\\u000b-\\u001f\\u007f\\u202a-\\u202e\\u2066-\\u2069]")
     private val strictJson = GsonBuilder().setStrictness(Strictness.STRICT).create()
+    private val attachment = Regex("followup-[a-f0-9]{8}\\.txt")
+    private const val ATTACHMENT_HEADER = "Follow-up request: "
     fun empty(): JsonObject = Json.obj("summary" to "", "actions" to emptyList<Any>())
 
     fun title(value: String?): String? = value?.trim()?.takeIf {
         it.isNotEmpty() && it.length <= 40 && it.none { char -> char in "\r\n\t" } && !unsafe.containsMatchIn(it)
+    }
+
+    /** Title and bounded request of a follow-up attachment, for display while its contents are deferred. */
+    fun preview(part: JsonObject): JsonObject? {
+        if (part.str("mime") != "text/plain" || !attachment.matches(part.str("filename").orEmpty())) return null
+        val text = part.str("url")?.let(varro.host.TextAttachments::decode)?.takeIf { it.startsWith(ATTACHMENT_HEADER) } ?: return null
+        val separator = text.indexOf("\n\n").takeIf { it >= 0 } ?: return null
+        val title = title(text.substring(ATTACHMENT_HEADER.length, separator)) ?: return null
+        val prompt = text.substring(separator + 2).takeIf(String::isNotBlank) ?: return null
+        return Json.obj("title" to title, "prompt" to prompt.take(1200))
     }
 
     fun model(value: JsonElement?): JsonObject? {

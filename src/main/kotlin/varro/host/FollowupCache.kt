@@ -157,18 +157,7 @@ internal class FollowupCache(
 
         internal fun defaultPath(environment: Map<String, String> = System.getenv(), home: Path = Path.of(System.getProperty("user.home")),
                                  os: String = System.getProperty("os.name")): Path {
-            environment["VARRO_TEST_STATE_ROOT"]?.takeIf { it.isNotBlank() }?.let {
-                val root = Path.of(it)
-                require(root.isAbsolute) { "VARRO_TEST_STATE_ROOT must be absolute" }
-                return root.resolve("followups/cache.json")
-            }
-            fun absolute(name: String) = environment[name]?.takeIf { it.isNotBlank() }?.let(Path::of)?.takeIf { it.isAbsolute }
-            val root = when {
-                os.lowercase().contains("mac") -> home.resolve("Library/Application Support/Varro")
-                os.lowercase().contains("windows") -> (absolute("LOCALAPPDATA") ?: home.resolve("AppData/Local")).resolve("Varro")
-                else -> (absolute("XDG_STATE_HOME") ?: home.resolve(".local/state")).resolve("varro")
-            }
-            return root.resolve("followups/cache.json")
+            return varro.store.VarroStateDirectory.resolve("followups", environment, home, os).resolve("cache.json")
         }
     }
 }

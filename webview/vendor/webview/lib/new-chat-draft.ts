@@ -1,5 +1,5 @@
 import { storePath } from '@solidjs/signals';
-import { createSignal } from 'solid-js';
+import { createSignal, flush } from 'solid-js';
 import type { SessionSetupGuide } from '../../shared/session-setup';
 import { isSameWorkspacePath } from '../../shared/workspace-path';
 import { getDefaultPrimaryAgentName } from '../hooks/routing-state';
@@ -8,11 +8,12 @@ import {
   currentDraftKey,
   finishNewChatDraft,
   getPersistedSelectedAgent,
-  getSelectedAgentForSession,
+  getOpeningAgentForSession,
   readLatestDraftText,
   isSessionAwaitingInput,
   manualWorkspaceSelection,
   persistActiveSessionId,
+  persistLastOpenedView,
   requestComposerFocus,
   restoreSelectedModelForComposer,
   setError,
@@ -20,6 +21,7 @@ import {
   setSelectedAgent,
   setShowModelPicker,
   setShowModels,
+  setShowSessionPicker,
   setState,
   showSessionPicker,
   state,
@@ -35,12 +37,14 @@ const [newChatOpened, setNewChatOpened] = createSignal(0);
 export { newChatOpened };
 // Clearing a submitted draft precedes lazy session creation and the first
 // optimistic message. Keep that interval distinct from an intentional clear.
-const [firstSends, setFirstSends] = createSignal<{ id: symbol; sessionId: string | null }[]>([]);
+const [firstSends, setFirstSends] = createSignal<
+  { id: symbol; sessionId: string | null; fromList: boolean }[]
+>([]);
 
-export function beginFirstSend(sessionId: string | null) {
+export function beginFirstSend(sessionId: string | null, fromList = false) {
   if (sessionId && (sessionId !== state.activeSessionId || state.messages.length)) return;
   const id = Symbol();
-  setFirstSends((pending) => [...pending, { id, sessionId }]);
+  setFirstSends((pending) => [...pending, { id, sessionId, fromList }]);
   return () => setFirstSends((pending) => pending.filter((send) => send.id !== id));
 }
 
@@ -52,6 +56,11 @@ export function adoptFirstSend(sessionId: string) {
 
 export function firstSendPending() {
   return firstSends().some((send) => send.sessionId === state.activeSessionId);
+}
+
+/** The blank chat only bridges the list and the sent message, so it hides the logo and Shortcuts. */
+export function listSendPending() {
+  return firstSends().some((send) => send.fromList && send.sessionId === state.activeSessionId);
 }
 
 let newChatDraftSetup: { guide: SessionSetupGuide; generation: number } | null = null;
@@ -133,7 +142,7 @@ export function restoreComposerSelectionForView(
   draftAgent: string | null
 ) {
   if (!sessionListVisible) {
-    const sessionAgent = getSelectedAgentForSession(sessionId);
+    const sessionAgent = getOpeningAgentForSession(sessionId);
     if (sessionAgent) setSelectedAgent(sessionAgent, { persistGlobal: false });
     // Closing the picker already restores the destination model. Widening leaves it open.
     if (showSessionPicker()) restoreSelectedModelForComposer(sessionId);
@@ -207,4 +216,26 @@ export function startNewChatDraft(directory?: string | null, isWorktree = false)
       }, 0);
     });
   }
+}
+
+/**
+ * Replaces the session list with a blank chat before its first message is sent. Creating the
+ * session takes several requests, and the list has no way to show that a send is pending.
+ * The list composer already edits the new-chat draft, so its text, agent, model, and folder stay.
+ */
+export function openNewChatForListSend() {
+  // A selection still loading must not take over the new chat.
+  newChatDraftGeneration += 1;
+  // The list covers the transcript, so no mounted row can still read these messages.
+  clearMessages();
+  setState(storePath('messagesLoading', false));
+  setState(storePath('pendingSessionSelectionId', null));
+  setState(storePath('activeSessionId', null));
+  persistActiveSessionId(null);
+  setError(null);
+  stopLoading();
+  setShowSessionPicker(false);
+  persistLastOpenedView({ type: 'new-session' });
+  // Session creation reads the active session in this tick to detect later navigation.
+  flush();
 }

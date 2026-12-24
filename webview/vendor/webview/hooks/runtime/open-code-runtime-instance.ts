@@ -1,6 +1,7 @@
 import { storePath } from '@solidjs/signals';
 import { createEffect, createSignal, flush, onSettled, untrack } from 'solid-js';
 import type {
+  RecycleBinEntry,
   QuestionAnswer,
   AutoApproveJudgeReference,
   AutoApproveJudgeRequest,
@@ -33,7 +34,7 @@ import { onMessage, postMessage } from '../../lib/bridge';
 import * as clientModule from '../../lib/client';
 import type { SelectedModel, SessionSelectionOptions } from '../../lib/app-state-types';
 import { appStore } from '../../lib/stores/app-store';
-import { manualWorkspaceSelection } from '../../lib/app-state';
+import { manualWorkspaceSelection, readLatestActiveSessionId } from '../../lib/app-state';
 import type { AppState } from '../../lib/app-state';
 import { logInfo } from '../../lib/log';
 import { composerStore } from '../../lib/stores/composer-store';
@@ -99,10 +100,12 @@ import {
 import {
   adoptFirstSend,
   clearNewChatDraftDirectory,
+  firstSendPending,
   getNewChatDraftGeneration,
   startNewChatDraft,
   takeNewChatDraftSetup,
 } from '../../lib/new-chat-draft';
+import { adoptPreparingPrompts, pendingDraftTarget, stopPrompts } from '../../lib/prompt-admission';
 import { getEffectiveComposerSessionId } from '../../lib/state-view-persistence';
 import { readInitialWebviewState, readWebviewInstanceContext } from '../../lib/state-stored-values';
 import { trackViewAttention } from '../../lib/view-attention';
@@ -201,6 +204,9 @@ export type SendMessageOptions = {
   workspaceDirectory?: string;
   newSessionWorkspace?: SessionWorkspaceTarget;
   queuedMessageDispatch?: { itemId: string; lease: number };
+  detachComposer?: boolean;
+  onBlockedByEarlierSend?: (unsent: readonly string[]) => void;
+  onStopped?: () => void;
   onOptimisticPublish?: () => void;
   validateBeforeSend?: () => Promise<boolean>;
 };
@@ -241,7 +247,7 @@ export interface OpenCodeRuntime {
   deleteSessionImmediately(id: string, options?: { directory?: string }): Promise<void>;
   restoreSession(rootID: string): Promise<void>;
   deleteSessionPermanently(rootID: string): Promise<void>;
-  emptyRecycleBin(): Promise<void>;
+  emptyRecycleBin(entries: readonly RecycleBinEntry[]): Promise<void>;
   reloadSessions(options?: { fresh?: boolean }): Promise<void>;
   loadMoreSessions(): Promise<void>;
   sendMessage(text: string, options?: SendMessageOptions): Promise<boolean>;
@@ -253,13 +259,13 @@ export interface OpenCodeRuntime {
   manageChildTask(sessionId: string, action: 'stop' | 'background'): Promise<string>;
   undoSession(): Promise<void>;
   redoSession(): Promise<void>;
-  initSession(): Promise<void>;
+  initSession(): Promise<boolean>;
   runSlashCommandByName(
     name: string,
     args: string,
     options?: SessionCommandOptions
   ): Promise<boolean>;
-  reviewSession(): Promise<void>;
+  reviewSession(): Promise<boolean>;
   compactSession(): Promise<void>;
   respondPermission(
     sessionId: string,
@@ -2619,9 +2625,14 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     refreshProviderLimit,
     loadSessions,
     loadMoreSessions,
-    loadRecycleBin,
     invalidateWorkspace,
   } = dataLoaders;
+  let catalogReloads = 0;
+  let recycleBinReconciliationPending = false;
+  const loadRecycleBin = async () => {
+    await dataLoaders.loadRecycleBin();
+    reconcileRecycleBin();
+  };
   const hydrateSessionStatuses = hydratePolledSessionStatuses;
 
   async function loadLsps() {
@@ -2773,6 +2784,18 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     uiStore.setStartupAddonWarning(null);
   }
 
+  /** Drops a cross-folder switch. Its request no longer owns the loading state it set. */
+  function cancelSessionActivation() {
+    sessionActivationGeneration += 1;
+    const controller = sessionActivationController;
+    if (!controller) return;
+    sessionActivationController = null;
+    sessionActivationDirectory = null;
+    controller.abort();
+    appStore.setState(storePath('pendingSessionSelectionId', null));
+    appStore.setState(storePath('messagesLoading', false));
+  }
+
   function invalidateWorkspaceAsyncWork(
     preserveWorkspaceCatalog = false,
     preserveSessionActivation = false
@@ -2782,12 +2805,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     permissionSyncGeneration += 1;
     latestPermissionSyncGeneration = permissionSyncGeneration;
     permissionSnapshotGeneration += 1;
-    if (!preserveSessionActivation) {
-      sessionActivationGeneration += 1;
-      sessionActivationController?.abort();
-      sessionActivationController = null;
-      sessionActivationDirectory = null;
-    }
+    if (!preserveSessionActivation) cancelSessionActivation();
     invalidateWorkspace({ preserveSessionCatalog: preserveWorkspaceCatalog });
     statusSnapshots.clear();
     messageSyncGenerations.clear();
@@ -2830,10 +2848,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     executionDirectoryChanged?: boolean;
   }) {
     if (options?.workspaceMembershipChanged && !options.executionDirectoryChanged) {
-      sessionActivationGeneration += 1;
-      sessionActivationController?.abort();
-      sessionActivationController = null;
-      sessionActivationDirectory = null;
+      cancelSessionActivation();
       invalidateClientWorkspaceState();
       workspaceGeneration += 1;
       appStore.setState(storePath('workspaceCatalogReloadPending', true));
@@ -3110,7 +3125,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       clearDraftCurrentDocumentState: composerStore.clearDraftCurrentDocumentState,
       resetToolCallExpansionState,
       resolvePersistedAgent: (sessionId) => ({
-        persistedAgent: routingStore.getSelectedAgentForSession(sessionId),
+        persistedAgent: routingStore.getOpeningAgentForSession(sessionId),
         fallbackAgent:
           routingStore.getPersistedSelectedAgent() || getDefaultPrimaryAgentNameFromState(),
       }),
@@ -3285,8 +3300,16 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     isSessionWorking: (sessionId) => isSessionTreeStatusWorking(sessionId),
     sendEditedMessage: (text, sessionId, queuedAttachments) =>
       sessionSendOperations.sendMessage(text, { targetSessionId: sessionId, queuedAttachments }),
-    prepareEditedMessageSend: (text, sessionId, queuedAttachments, selectedModel, selectedAgent) =>
+    prepareEditedMessageSend: (
+      text,
+      sessionId,
+      queuedAttachments,
+      selectedModel,
+      selectedAgent,
+      messageId
+    ) =>
       sessionSendOperations.prepareSendMessage(text, {
+        messageId,
         targetSessionId: sessionId,
         queuedAttachments,
         selectedModel,
@@ -3344,8 +3367,12 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       return variant ? { ...routing, variant } : routing;
     },
     startLoading: uiStore.startLoading,
-    runSessionCommand: (sessionId, input) =>
-      client.session.command(sessionId, input, { directory: getSessionDirectory(sessionId) }),
+    runSessionCommand: (sessionId, input) => {
+      clearPendingAbort(sessionId);
+      return client.session.command(sessionId, input, {
+        directory: getSessionDirectory(sessionId),
+      });
+    },
     shouldApplyToActiveSession: (sessionId) => appStore.state.activeSessionId === sessionId,
     upsertMessageInfo: sessionStore.upsertMessageInfo,
     upsertPart: sessionStore.upsertPart,
@@ -3409,7 +3436,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
   });
 
   const sessionManagementOperations = new SessionManagementOperations({
-    getActiveSessionId: () => appStore.state.activeSessionId,
+    getActiveSessionId: readLatestActiveSessionId,
     getWorkspaceGeneration: () => workspaceGeneration,
     getSessionSelectionGeneration: () => sessionSelectionGeneration,
     getNewChatDraftGeneration,
@@ -3452,7 +3479,11 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     buildCreatePermission: (mode) => getSessionPermissionRulesForMode(mode, 'create'),
     upsertSession,
     resetToolCallExpansionState,
-    setActiveSessionId: sessionStore.setActiveSessionId,
+    setActiveSessionId: (id) => {
+      if (id) adoptPreparingPrompts(id);
+      if (firstSendPending()) appStore.defaultAppState.activateCreatedSession(id);
+      else sessionStore.setActiveSessionId(id);
+    },
     clearDraftCurrentDocumentState: composerStore.clearDraftCurrentDocumentState,
     adoptDraftCurrentDocumentState: (sessionId) => {
       adoptFirstSend(sessionId);
@@ -3460,7 +3491,13 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     },
     setSessionStatusEntry,
     setSessionUsageLimit: sessionStore.setSessionUsageLimit,
-    persistActiveSessionId: sessionStore.persistActiveSessionId,
+    persistActiveSessionId: (sessionId, directory) => {
+      sessionStore.persistActiveSessionId(sessionId);
+      clearNewChatDraftDirectory();
+      sessionStore.persistLastOpenedView(
+        directory ? { type: 'session', sessionId, directory } : { type: 'session', sessionId }
+      );
+    },
     markSessionSeen: sessionStore.markSessionSeen,
     getDefaultSelectedModel: routingStore.getPersistedSelectedModel,
     setSelectedModel: routingStore.setSelectedModel,
@@ -3510,9 +3547,9 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     loadSessions,
     hydrateSessionStatuses,
     getRecycleBinEntries: () => appStore.state.recycleBinEntries,
-    deleteRecycleBinEntry: (rootID) => client.varro.recycleBin.delete(rootID),
+    deleteRecycleBinEntry: (entry) => client.varro.recycleBin.delete(entry),
     clearDeletedSessionState,
-    emptyRecycleBin: () => client.varro.recycleBin.empty(),
+    emptyRecycleBin: (entries) => client.varro.recycleBin.empty(entries),
   });
 
   function isLoadedActiveSession(id: string, directory?: string) {
@@ -3673,20 +3710,12 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     workspaceTarget?: SessionWorkspaceTarget,
     selectedModel?: SelectedModel | null
   ): Promise<string | null> {
-    const sessionId = await sessionManagementOperations.createSession(
+    return sessionManagementOperations.createSession(
       title,
       initialPermissionMode,
       workspaceTarget,
       selectedModel
     );
-    if (sessionId) {
-      clearNewChatDraftDirectory();
-      const directory = getSessionDirectory(sessionId);
-      sessionStore.persistLastOpenedView(
-        directory ? { type: 'session', sessionId, directory } : { type: 'session', sessionId }
-      );
-    }
-    return sessionId;
   }
 
   async function loadFullSessionHistory(sessionId: string) {
@@ -3832,8 +3861,8 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     for (const sessionId of sessionIds) sessionMessageSyncCoordinator.forget(sessionId);
   }
 
-  async function emptyRecycleBin() {
-    await sessionManagementOperations.emptyRecycleBin();
+  async function emptyRecycleBin(entries: readonly RecycleBinEntry[]) {
+    await sessionManagementOperations.emptyRecycleBin(entries);
   }
 
   async function reloadSessions(options?: { fresh?: boolean }) {
@@ -3841,7 +3870,37 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
   }
 
   async function reloadSessionCatalog() {
-    await Promise.all([dataLoaders.reloadSessionsAfterChange(), loadRecycleBin()]);
+    recycleBinReconciliationPending = true;
+    catalogReloads += 1;
+    try {
+      await Promise.all([dataLoaders.reloadSessionsAfterChange(), loadRecycleBin()]);
+    } finally {
+      catalogReloads -= 1;
+    }
+    reconcileRecycleBin();
+  }
+
+  /** Drops chats that another window moved to the bin, once both sides have been reloaded. */
+  function reconcileRecycleBin() {
+    if (!recycleBinReconciliationPending || catalogReloads > 0) return;
+    // An outdated bin can still list a chat that was just restored. If a newer load is running
+    // or failed, the next successful one gets here again.
+    if (!dataLoaders.isRecycleBinCurrent()) return;
+    recycleBinReconciliationPending = false;
+    // Another window can move a chat to the bin while it is loaded here. A partial session
+    // page does not prove that an omitted chat is gone, so the reload alone would keep it.
+    const { sessions, queuedMessages, activeSessionId, recycleBinEntries } = appStore.state;
+    const inUse = new Set([
+      activeSessionId,
+      ...sessions.map((session) => session.id),
+      ...queuedMessages.map((message) => message.sessionId),
+    ]);
+    const binned = new Set(
+      recycleBinEntries.flatMap((entry) => entry.sessions.map((session) => session.id))
+    );
+    for (const id of binned) if (inUse.has(id)) clearDeletedSessionState(id);
+    if (sessions.some((session) => binned.has(session.id)))
+      sessionStore.setSessions(sessions.filter((session) => !binned.has(session.id)));
   }
 
   function loadOlderSessionPromptsForCurrentWorkspace(
@@ -3878,8 +3937,12 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     await sessionActionOperations.openPlan(markdown, sessionId);
   }
 
-  async function abortSession(sessionId?: string) {
-    await sessionControlOperations.abortSession(sessionId);
+  async function abortSession(target?: string) {
+    const draft = uiStore.sessionListOwnsComposer() ? pendingDraftTarget() : undefined;
+    const sessionId = target ?? (draft === undefined ? appStore.state.activeSessionId : draft);
+    const root = sessionId && (sessionStore.getSessionTreeRootId(sessionId) || sessionId);
+    const ids = root ? sessionStore.getSessionTreeIds(root) : [];
+    return stopPrompts(ids, () => sessionControlOperations.abortSession(sessionId));
   }
 
   async function manageChildTask(
@@ -3941,7 +4004,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
   }
 
   async function initSession() {
-    await sessionActionOperations.initSession();
+    return sessionActionOperations.initSession();
   }
 
   async function runSlashCommandByName(
@@ -3953,7 +4016,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
   }
 
   async function reviewSession() {
-    await sessionControlOperations.reviewSession();
+    return sessionControlOperations.reviewSession();
   }
 
   async function compactSession() {

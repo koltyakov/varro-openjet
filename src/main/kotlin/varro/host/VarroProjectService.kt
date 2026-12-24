@@ -97,11 +97,15 @@ class VarroProjectService(private val project: Project) : Disposable {
     ), store.queuedMessages)
     private val modelStore = VarroModelStore.getInstance()
     private val sessionReads = varro.store.SessionReadStore.getInstance()
+    private val marks = varro.store.SharedSessionMarks.getInstance()
     /** Reads embedded in each view's page, so `ready` sends only those that landed since. */
     private val embeddedReads = java.util.concurrent.ConcurrentHashMap<String, Map<String, Long>>()
     val editor: EditorIntegration = EditorIntegration(project)
     val terminal: TerminalService = TerminalService(project)
     private val worktreeFiles = lazy { WorktreeFilesView(project, ::transferRoots).also { Disposer.register(this, it) } }
+    private val promptAdmissions = varro.server.PromptAdmissions()
+    private val draftImages = DraftImageStore(java.nio.file.Path.of(
+        com.intellij.openapi.application.PathManager.getConfigPath(), "varro", project.locationHash, "draft-images"))
     private val sessionFolders = object : SessionFolders {
         override fun openTerminal(directory: String) {
             requireLocalFolders("Opening a terminal in a conversation's folder")
@@ -110,6 +114,10 @@ class VarroProjectService(private val project: Project) : Disposable {
         override fun showFiles(directory: String) {
             requireLocalFolders("Browsing a conversation's folder")
             worktreeFiles.value.show(directory)
+        }
+        override fun showChanges(directory: String) {
+            requireLocalFolders("Showing a conversation's changes")
+            WorktreeChanges.show(project, directory)
         }
         override fun closeFiles(directory: String) {
             if (worktreeFiles.isInitialized()) worktreeFiles.value.closeWithin(directory)
@@ -156,7 +164,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         knownWorktree = sessionLocations::knownTransferred,
     )
 
-    private fun isHiddenOrRecycled(id: String): Boolean = id in store.hiddenSessionIds ||
+    private fun isHiddenOrRecycled(id: String): Boolean = id in store.hiddenSessionIds || marks.isTrashed(id) ||
         store.recycleBin.any { entry ->
             entry.asObjectOrNull().str("rootID") == id ||
                 entry.asObjectOrNull().arr("sessions")?.any { it.asObjectOrNull().str("id") == id } == true
@@ -286,9 +294,9 @@ class VarroProjectService(private val project: Project) : Disposable {
     private val quotaJournal = varro.store.JsonJournal(java.nio.file.Path.of(
         com.intellij.openapi.application.PathManager.getConfigPath(), "varro", project.locationHash, "quota-continuations.json"))
     private val projectProxyDelegate = lazy {
-        RestProxy(project, server, store, context, hostServices, {}, selections = selections,
+        RestProxy(project, server, store, context, hostServices, marks, {}, selections = selections,
             transfers = transfers, grants = sessionGrants, catalog = sessionCatalog,
-            titleFallback = titleFallback, setupGuides = setupGuides)
+            titleFallback = titleFallback, setupGuides = setupGuides, promptAdmissions = promptAdmissions)
     }
     private val quotaContinuations = QuotaContinuations(
         quotaJournal.read(Json.obj()).arr("entries") ?: JsonArray(),
@@ -371,14 +379,21 @@ class VarroProjectService(private val project: Project) : Disposable {
             }
         }
         Disposer.register(this, Disposable { removeSelectionListener() })
-        val removePinListener = store.addPinListener { ids ->
-            broadcast("pinned-sessions/sync", Json.obj("sessionIds" to ids))
+        // Any window of any Varro host can change these, so views never rely on their own response alone.
+        val removeMarksListener = marks.addListener { kind, _ ->
+            when (kind) {
+                varro.store.SharedSessionMarks.Kind.PINS -> broadcast("pinned-sessions/sync", Json.obj("sessionIds" to pinnedSessionIds()))
+                varro.store.SharedSessionMarks.Kind.TODOS -> broadcast("todo-sessions/sync", Json.obj("sessionIds" to todoSessionIds()))
+                varro.store.SharedSessionMarks.Kind.TRASH -> {
+                    store.removeSessionUnreadState(marks.trash().flatMap { entry ->
+                        entry.arr("sessions")?.mapNotNull { it.asObjectOrNull().text("id") }.orEmpty()
+                    })
+                    historyChanged(false)
+                }
+            }
         }
-        Disposer.register(this, Disposable { removePinListener() })
-        val removeTodoListener = store.addTodoListener { ids ->
-            broadcast("todo-sessions/sync", Json.obj("sessionIds" to ids))
-        }
-        Disposer.register(this, Disposable { removeTodoListener() })
+        Disposer.register(this, Disposable { removeMarksListener() })
+        updateMarks { store.migrateMarks(marks::import) }
         // Reads in any project window clear the same chat's unread marker here.
         ApplicationManager.getApplication().messageBus.connect(this)
             .subscribe(varro.store.SessionReadStore.TOPIC, varro.store.SessionReadStore.Listener { changes ->
@@ -478,8 +493,9 @@ class VarroProjectService(private val project: Project) : Disposable {
             viewStateProvider = { store.viewState(viewId) },
             onMessage = { message -> handleMessage(host, message) },
             onReadinessChanged = ::reconcilePermissionOwner,
+            draftImages = { key -> draftImages.list(viewId, key) },
         )
-        proxies[host] = RestProxy(project, server, store, context, hostServices, host::post, titleFallback = titleFallback, setupGuides = setupGuides,
+        proxies[host] = RestProxy(project, server, store, context, hostServices, marks, host::post, titleFallback = titleFallback, setupGuides = setupGuides,
             admitQueuedDispatch = { request -> queue.admit(viewId, request) },
             completeQueuedDispatch = { request, success, rejected ->
                 queue.complete(request, success, rejected)
@@ -498,6 +514,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             onPromptRequested = quotaContinuations::cancelSession,
             historyChanged = ::historyChanged,
             folders = sessionFolders,
+            promptAdmissions = promptAdmissions,
         )
         panels.add(host)
         Disposer.register(host) {
@@ -522,6 +539,15 @@ class VarroProjectService(private val project: Project) : Disposable {
         ApplicationManager.getApplication().executeOnPooledThread {
             if (!project.isDisposed) proxy.refreshOpenProjectWorktrees()
         }
+    }
+
+    /** Marks this project could not move to the shared files yet are still shown. */
+    private fun pinnedSessionIds(): List<String> = (marks.pins() + store.legacyPinnedSessionIds).distinct()
+    private fun todoSessionIds(): List<String> = (marks.todos() + store.legacyTodoSessions.keys).distinct()
+
+    /** Shared marks wait for a file lock, which must not hold up the EDT or the event stream. */
+    private fun updateMarks(change: () -> Unit) = ApplicationManager.getApplication().executeOnPooledThread {
+        runCatching(change).onFailure { log.warn("Could not update shared session marks", it) }
     }
 
     private fun historyChanged(scopeChanged: Boolean) {
@@ -642,8 +668,8 @@ class VarroProjectService(private val project: Project) : Disposable {
             add("sessionSelectedModels", store.sessionSelectedModels)
             add("sessionPlanState", store.sessionPlanState)
             add("modelPreferences", modelStore.modelPreferences)
-            add("pinnedSessionIds", Json.array(store.pinnedSessionIds))
-            add("todoSessionIds", Json.array(store.todoSessionIds))
+            add("pinnedSessionIds", Json.array(pinnedSessionIds()))
+            add("todoSessionIds", Json.array(todoSessionIds()))
             add("queuedMessages", store.queuedMessages)
             add("recycleBinEntries", store.recycleBin)
             add("interruptedSessionIds", Json.array(interruptedSessionIds.get()))
@@ -711,7 +737,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             if (parsed.type == "session.deleted") store.forgetHiddenSession(eventSessionId!!)
             return
         }
-        clearTodoSessionForEvent(parsed)
+        clearMarksForEvent(parsed)
         if (parsed.type in setOf("catalog.updated", "global.disposed", "integration.updated", "integration.connection.updated")) {
             pinnedProviderLimits.invalidate()
             hostServices.clearProviderQuotaCache()
@@ -817,23 +843,26 @@ class VarroProjectService(private val project: Project) : Disposable {
         broadcast("server/event", streamingToolContent.project(payload))
     }
 
-    /** A todo marker lasts until the next prompt reaches the session, or the session is deleted. */
-    private fun clearTodoSessionForEvent(event: varro.server.ParsedServerEvent) {
+    /** A ToDo mark lasts until the next prompt reaches the session. A deleted session keeps no mark. */
+    private fun clearMarksForEvent(event: varro.server.ParsedServerEvent) {
         val properties = event.properties
-        runCatching {
-            when (event.type) {
-                "session.deleted" -> (properties.obj("info").text("id") ?: properties.text("sessionID"))?.let(store::removeTodoSession)
-                "session.next.prompt.admitted" -> properties.text("sessionID")?.let { id ->
-                    store.clearTodoSessionForPrompt(id, properties.long("timestamp") ?: System.currentTimeMillis())
-                }
-                "message.updated" -> {
-                    val info = properties.obj("info")
-                    val sessionId = info.text("sessionID")
-                    val created = info.obj("time").long("created")
-                    if (info.str("role") == "user" && sessionId != null && created != null) store.clearTodoSessionForPrompt(sessionId, created)
-                }
+        when (event.type) {
+            "session.deleted" -> (properties.obj("info").text("id") ?: properties.text("sessionID"))?.let { id ->
+                updateMarks { marks.removeTodo(id) }
+                updateMarks { marks.unpin(listOf(id)) }
             }
-        }.onFailure { log.warn("Failed to update todo session marker", it) }
+            "session.next.prompt.admitted" -> properties.text("sessionID")?.let { id ->
+                val promptedAt = properties.long("timestamp") ?: System.currentTimeMillis()
+                updateMarks { marks.clearTodoForPrompt(id, promptedAt) }
+            }
+            "message.updated" -> {
+                val info = properties.obj("info")
+                val sessionId = info.text("sessionID")
+                val created = info.obj("time").long("created")
+                if (info.str("role") == "user" && sessionId != null && created != null)
+                    updateMarks { marks.clearTodoForPrompt(sessionId, created) }
+            }
+        }
     }
 
     /** Surfaces a startup failure as an IDE notification when no panel is visible. */
@@ -871,7 +900,7 @@ class VarroProjectService(private val project: Project) : Disposable {
     fun handleMessage(host: WebviewHost?, message: JsonObject) {
         val type = message.str("type") ?: return
         // Another draft can be selected while a file is read or picked.
-        val draft = host?.drafts?.key
+        val draft = host?.drafts?.current
         if (host != null && type in SLOW_MESSAGES) {
             host.runTask(latest = type == "files/search") { cancelled ->
                 if (!project.isDisposed && !cancelled()) handleMessageNow(host, message, draft, cancelled)
@@ -879,7 +908,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         } else handleMessageNow(host, message, draft)
     }
 
-    private fun handleMessageNow(host: WebviewHost?, message: JsonObject, draft: String?, isCancelled: () -> Boolean = { false }) {
+    private fun handleMessageNow(host: WebviewHost?, message: JsonObject, draft: DraftAttachments.Draft?, isCancelled: () -> Boolean = { false }) {
         val type = message.str("type") ?: return
         val payload = message.obj("payload")
 
@@ -895,6 +924,7 @@ class VarroProjectService(private val project: Project) : Disposable {
 
                 "ready" -> {
                     host?.markReady()
+                    proxies[host]?.forgetPreparingPrompts()
                     host?.drafts?.markReady(settings.chatDraftScope == "perSession")
                     host?.post("permission-automation/update", permissionAutomation(host))
                     broadcast("server/status", lastStatus.get().toJson())
@@ -908,6 +938,10 @@ class VarroProjectService(private val project: Project) : Disposable {
                     )
                     broadcast("model-preferences/sync", modelStore.modelPreferences)
                     host?.let(::syncNewerReads)
+                    // Marks can change in another window between building the page and this.
+                    host?.post("pinned-sessions/sync", Json.obj("sessionIds" to pinnedSessionIds()))
+                    host?.post("todo-sessions/sync", Json.obj("sessionIds" to todoSessionIds()))
+                    updateMarks { marks.refresh(); store.migrateMarks(marks::import) }
                     broadcastQueue()
                     host?.post("quota-continuations/sync", quotaContinuations.list())
                     schedulesChanged(schedules.state)
@@ -920,6 +954,9 @@ class VarroProjectService(private val project: Project) : Disposable {
                 "api/request" -> payload?.let { request ->
                     val proxy = proxies[host] ?: return
                     proxy.submitRequest(request, com.intellij.util.concurrency.AppExecutorUtil.getAppExecutorService())
+                }
+                "session/send-pending" -> payload.text("messageID")?.let { id ->
+                    proxies[host]?.trackPrompt(id, payload.bool("pending") == true)
                 }
                 "api/cancel" -> payload?.let { proxies[host]?.cancelRequest(it) }
 
@@ -945,6 +982,9 @@ class VarroProjectService(private val project: Project) : Disposable {
                     } else payload?.getAsJsonArray("files")?.take(20)?.forEach { file ->
                         host?.drafts?.post("files/dropped", Json.array(listOf(attachments.store(file.asJsonObject))), draft)
                     }
+                }
+                "composer/images-update" -> host?.let {
+                    if (!draftImages.update(it.viewId, payload, draft?.key)) log.warn("Ignoring malformed draft images")
                 }
                 "pdfs/store", "images/store" -> payload?.let {
                     val file = attachments.store(it)
@@ -1245,8 +1285,8 @@ class VarroProjectService(private val project: Project) : Disposable {
                 // Accepted and intentionally inert: these drive VS Code affordances
                 // with no JetBrains counterpart, and the webview does not wait on them.
                 "providers/watch", "vscode/mermaid-preview",
-                // The webview persists its own attachments, so sent or removed ones need no host cleanup.
-                "files/remove", "files/clear", "composer/images-update", "composer/draft-commit",
+                // The webview persists its own files, so sent or removed ones need no host cleanup.
+                "files/remove", "files/clear", "composer/draft-commit",
                 -> Unit
 
                 "providers/refresh", "providers/auth-changed" -> {
@@ -1293,7 +1333,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         }
     }
 
-    private fun pickAttachments(paths: List<String>, host: WebviewHost?, draft: String?) {
+    private fun pickAttachments(paths: List<String>, host: WebviewHost?, draft: DraftAttachments.Draft?) {
         if (attachments.pick(paths) { type, data -> host?.drafts?.post(type, data, draft) }) {
             com.intellij.notification.NotificationGroupManager.getInstance().getNotificationGroup(NOTIFICATION_GROUP)
                 .createNotification("Some PDFs could not be attached. PDFs need a PDF header, filenames of 512 characters or less, and a total size of 20 MiB or less.",

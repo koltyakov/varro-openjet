@@ -72,13 +72,14 @@ Use the commit toolbar to generate a commit message. This leaves staging and com
 ## Sessions and worktrees
 
 - Choose **Mark as ToDo** in the session menu to flag a chat for later. The next prompt or deletion clears the mark.
+- Pins and ToDo marks are shared by your projects and by Varro in VS Code on the same computer.
 - Reading a reply in one project window clears its unread marker in the other windows. Replies that arrive while you are away stay unread.
 - Expand **Archive** to browse archived chats. It appears when the selected scope has archived chats.
-- Restore deleted sessions from the recycle bin for up to seven days.
+- Restore deleted sessions from the recycle bin for up to seven days. Chats deleted in VS Code also appear there, but VS Code decides when they expire.
 
 Choose **Nested** to include subfolders or **Worktree** to group chats by Git checkout. Search for `*` on its own to show only subfolders or only other worktrees. The picker appears when another scope has chats or there is older history to check.
 
-From a chat or group menu, open a terminal in its folder. For a worktree outside the project, **Worktree Files** browses its files in a separate tool window. Neither works with an attached server.
+From a chat or group menu, open a terminal in its folder. For a worktree outside the project, **Worktree Files** browses its files in a separate tool window. Use its toolbar to find a file or select the one open in the editor. It follows the editor when the Project view is set to **Always Select Opened File**. You can also open the worktree's uncommitted changes in the diff viewer. None of these work with an attached server.
 
 Use the group menu to archive all chats in a folder or worktree. On OpenCode V2, **Remove worktree…** archives the chats and removes the clean worktree. Varro keeps worktrees with uncommitted changes or running chats, and any worktree open in this project.
 
@@ -107,7 +108,7 @@ Under **Permissions > Decision model**, select a direct TypeSafe Jev route such 
 
 ## MCP servers and skills
 
-Use `/mcp` or `/mcps` to select MCP servers for a chat. To add one, open **Manage Varro MCPs** in the tool-window menu and choose global or project scope. Describe the server in a setup chat or paste a JSON or JSONC snippet. Imports preserve existing servers, comments and unrelated settings.
+Use `/mcp` or `/mcps` to select MCP servers for a chat. To add one, open **Manage Varro MCPs** in the tool-window menu and choose global or project scope. Describe the server in a setup chat or paste a JSON or JSONC snippet. Imports preserve existing servers, comments and unrelated settings. You can also open a server's entry in its config file or delete the server.
 
 For OAuth-enabled remote servers, you can sign in, sign out or switch accounts. Attached servers cannot open or edit local configuration.
 
@@ -116,6 +117,8 @@ For OAuth-enabled remote servers, you can sign in, sign out or switch accounts. 
 Open **Manage Varro Skills** in the tool-window menu to see the skills OpenCode discovered. Turn them on or off for **Global** or **This project**. Turning a skill off adds a `skill` deny rule to OpenCode's permissions. **Use global** removes the project rule.
 
 Start a setup chat in skill settings to install a skill. Project skills go in `.opencode/skills`. Global skills go in `skills` in your OpenCode config directory. The chat remembers the target on subsequent turns.
+
+Deleting a skill moves its folder to the Trash after you confirm. Varro cannot delete skills added by OpenCode, a plugin or an MCP server.
 
 ## Provider limits and usage
 

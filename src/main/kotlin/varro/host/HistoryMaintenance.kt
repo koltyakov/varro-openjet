@@ -43,7 +43,7 @@ internal class HistoryMaintenance(private val project: Project, private val serv
             }) ?: return
         val months = input.toIntOrNull()?.takeIf { it in 1..1200 } ?: return
         val preserve = Messages.showYesNoCancelDialog(project,
-            "Preserve trimmed parent conversations before deletion?\n\nYes keeps prompts, final responses and pasted-text/annotation contents in a separate plaintext transcript database. Subagent transcripts, tool output, reasoning and attachment bytes are omitted.\n\nNo preserves usage statistics only. Cancel changes nothing.",
+            "Preserve trimmed parent conversations before deletion?\n\nYes keeps prompts, final responses and pasted-text, annotation and follow-up contents in a separate plaintext transcript database. Subagent transcripts, tool output, reasoning and attachment bytes are omitted.\n\nNo preserves usage statistics only. Cancel changes nothing.",
             "Preserve transcripts?", "Preserve transcripts", "Statistics only", "Cancel", Messages.getQuestionIcon())
         if (preserve == Messages.CANCEL) return
         background("OpenCode session cleanup") { indicator ->

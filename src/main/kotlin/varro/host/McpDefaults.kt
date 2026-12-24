@@ -15,6 +15,9 @@ internal class McpDefaults(
     private val refresh: (Boolean) -> Unit = {},
 ) {
     private data class Config(val path: Path, val raw: String, val document: JsonObject, val global: Boolean)
+    private data class Definition(val global: Boolean, val files: List<Config>, val others: List<Config>)
+    /** What a deletion removes, for its confirmation. */
+    data class Deletion(val name: String, val global: Boolean, val targets: List<Path>, val kept: List<Path>)
     private data class Snapshot(val files: List<Config>, val target: Path)
 
     fun read(): JsonObject = defaults(snapshot().files)
@@ -76,6 +79,54 @@ internal class McpDefaults(
         }
         return target
     }
+
+    /** The highest-precedence file that defines [name], and how to find its entry in that file's text. */
+    fun locate(scope: String, name: String): Pair<Path, (String) -> Int?> {
+        require(scope in setOf("global", "project")) { "Choose Global or This project for the MCP configuration." }
+        val file = definition(snapshot().files, scope == "global", name).files.last()
+        return canonical(file.path) to { text -> JsoncEdit.find(text, path(file.document, name)) }
+    }
+
+    /** Returns null when [confirm] declines. */
+    fun delete(body: JsonElement?, confirm: (Deletion) -> Boolean): JsonObject? {
+        val request = body.asObjectOrNull()
+        val scope = request.str("scope")
+        require(scope in setOf("global", "project")) { "Choose Global or This project for the MCP configuration." }
+        val name = requireNotNull(request.str("name")?.takeIf(String::isNotEmpty)) { "Choose the MCP server to delete." }
+        val definition = definition(snapshot().files, scope == "global", name)
+        val inherited = resolve(definition.files, name)!!
+        // A project copy that only turns the global server on or off is meaningless without it.
+        val overrides = if (definition.global) definition.others.filter { inheritedCopy(servers(it.document).obj(name)!!, inherited) } else emptyList()
+        // Remove the definition first, so a failure cannot turn a disabled server back on.
+        val targets = definition.files + overrides
+        targets.forEach { beforeWrite(canonical(it.path)) }
+        if (!confirm(Deletion(name, definition.global, targets.map { it.path }, (definition.others - overrides.toSet()).map { it.path }))) return null
+        targets.forEach { beforeWrite(canonical(it.path)) }
+        for (file in targets) {
+            val selected = canonical(file.path)
+            ProjectConfigEdit.update(selected, { beforeWrite(selected) }) edit@{ original ->
+                val current = Json.parseOrNull(ProjectPermissionConfig.stripJsonComments(original.ifBlank { "{}" })).asObjectOrNull()
+                    ?: error("Could not parse ${file.path}")
+                val server = servers(current).obj(name) ?: return@edit original
+                require(server == servers(file.document).obj(name)) { "${file.path} changed while deleting the MCP server; please retry." }
+                JsoncEdit.set(original, path(current, name), null)
+            }
+        }
+        if (definition.global) refresh(true)
+        if (!definition.global || overrides.isNotEmpty()) refresh(false)
+        return read()
+    }
+
+    /** Files defining [name] in the requested scope, or in the other scope when that one has no entry. */
+    private fun definition(files: List<Config>, global: Boolean, name: String): Definition {
+        val configured = files.filter { servers(it.document).obj(name) != null }
+        require(configured.isNotEmpty()) { "MCP server $name is not defined in an OpenCode config file." }
+        val selected = configured.filter { it.global == global }.ifEmpty { configured }
+        return Definition(selected.first().global, selected, configured - selected.toSet())
+    }
+
+    private fun path(document: JsonObject, name: String) =
+        if (native && document.obj("mcp").obj("servers") != null) listOf("mcp", "servers", name) else listOf("mcp", name)
 
     fun update(body: JsonElement?): JsonObject {
         val request = body.asObjectOrNull()

@@ -34,6 +34,8 @@ internal class OpenCodeV2Adapter(
     private val parents = ConcurrentHashMap<String, String>()
     private val submissions = Array(64) { Any() }
     private fun submissionLock(id: String) = submissions[(id.hashCode() and Int.MAX_VALUE) % submissions.size]
+    private val admissions = PromptAdmissions()
+    private val deliveries = ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<JsonElement?>>()
     private data class OAuthAttempt(val integration: String, val id: String, val provider: String, val directory: String?, val paste: Boolean)
     private val oauth = ConcurrentHashMap<String, OAuthAttempt>()
     private val backgroundWork = OpenCodeV2BackgroundWork(clock)
@@ -101,6 +103,7 @@ internal class OpenCodeV2Adapter(
                     "user" else item.str("type").orEmpty()
             }
             if (type == "session.inbox.delivered") data.str("inboxID")?.let {
+                deliveries["$id:$it"]?.complete(null)
                 if (inputTypes.remove(it) == "user") { addProperty("parentID", it); addProperty("hasAssistant", false) }
             }
             if (type == "session.step.started") addProperty("hasAssistant", true)
@@ -516,14 +519,16 @@ internal class OpenCodeV2Adapter(
                     return result(children)
                 }
                 "message" -> if (method == "GET") return messages(id, directory, query, options)
-                "abort", "summarize" -> {
-                    if (action == "abort" && backgroundWork.isWaiting(id)) {
+                "abort" -> return admissions.reserveStop(id, options.isCancelled).run(options::checkCancelled) {
+                    if (backgroundWork.isWaiting(id)) {
                         val handledShells = cancelJobs()
                         backgroundWork.shellIDs(id).filterNot { it in handledShells }.forEach { raw("DELETE", scoped("/api/shell/${encode(it)}")) }
                         backgroundWork.clearSession(id)
                     }
-                    raw("POST", "$endpoint/${if (action == "abort") "interrupt?resume=false" else "compact"}", Json.obj()); return result(true)
+                    raw("POST", "$endpoint/interrupt?resume=false", Json.obj())
+                    result(true)
                 }
+                "summarize" -> { raw("POST", "$endpoint/compact", Json.obj()); return result(true) }
                 "resume-steering" -> if (method == "POST") {
                     val inbox = data("GET", "$endpoint/inbox").asArrayOrNull() ?: error("Invalid OpenCode v2 session inbox")
                     val pending = inbox.firstOrNull { it.asObjectOrNull().str("type") == "user" && it.asObjectOrNull().str("delivery") == "steer" }
@@ -612,53 +617,61 @@ internal class OpenCodeV2Adapter(
                     return result(true)
                 }
             }
-            if (action in setOf("prompt_async", "prompt", "message", "command") && method == "POST") return synchronized(submissionLock(id)) {
-                val model = OpenCodeV2Projection.modelRef(input.get("model"))?.apply { if (input.has("variant")) add("variant", input.get("variant")) }
-                val parts = input.arr("parts").orEmpty().mapNotNull { it.asObjectOrNull() }
-                if (NativePdfInput.validate(parts, action, input)) {
-                    val selected = model ?: data("GET", endpoint).asObjectOrNull().obj("model")
-                    val catalog = try { objects(data("GET", scoped("/api/model"))) }
-                    catch (failure: Exception) {
-                        options.checkCancelled()
-                        throw IllegalStateException("Cannot verify PDF input support from the backend model catalog. No PDF was submitted. Refresh the catalog or choose another model.", failure)
+            if (action in setOf("prompt_async", "prompt", "message", "command") && method == "POST") {
+                // Captured before waiting for this session's earlier submission.
+                val started = admissions.capture()
+                fun admit(post: () -> JsonElement?): JsonElement? {
+                    val native = { admissions.admit(id, started, options::checkCancelled) { untilDelivered(id, input.str("messageID"), post) } }
+                    return if (options.admitPrompt == null) native() else options.admitPrompt.invoke(native) as JsonElement?
+                }
+                return synchronized(submissionLock(id)) {
+                    val model = OpenCodeV2Projection.modelRef(input.get("model"))?.apply { if (input.has("variant")) add("variant", input.get("variant")) }
+                    val parts = input.arr("parts").orEmpty().mapNotNull { it.asObjectOrNull() }
+                    if (NativePdfInput.validate(parts, action, input)) {
+                        val selected = model ?: data("GET", endpoint).asObjectOrNull().obj("model")
+                        val catalog = try { objects(data("GET", scoped("/api/model"))) }
+                        catch (failure: Exception) {
+                            options.checkCancelled()
+                            throw IllegalStateException("Cannot verify PDF input support from the backend model catalog. No PDF was submitted. Refresh the catalog or choose another model.", failure)
+                        }
+                        val resolved = if (selected == null) data("GET", scoped("/api/model/default")).asObjectOrNull()
+                            else catalog.firstOrNull { it.str("providerID") == selected.str("providerID") && it.str("id") == selected.str("id") }
+                        NativePdfInput.requireSupported(resolved)
                     }
-                    val resolved = if (selected == null) data("GET", scoped("/api/model/default")).asObjectOrNull()
-                        else catalog.firstOrNull { it.str("providerID") == selected.str("providerID") && it.str("id") == selected.str("id") }
-                    NativePdfInput.requireSupported(resolved)
-                }
-                val text = parts.filter { it.str("type") == "text" }.joinToString("\n") { it.str("text").orEmpty() }
-                if (action == "message" && (input.hasNonNull("system") || input.hasNonNull("format"))) {
+                    val text = parts.filter { it.str("type") == "text" }.joinToString("\n") { it.str("text").orEmpty() }
+                    if (action == "message" && (input.hasNonNull("system") || input.hasNonNull("format"))) {
+                        if (model != null) raw("POST", "$endpoint/model", Json.obj("model" to model))
+                        val prompt = listOfNotNull(input.str("system"), text, input.obj("format")?.takeIf { it.str("type") == "json_schema" }?.let { "Return only JSON matching this schema:\n${it.get("schema")}" }).filter { it.isNotBlank() }.joinToString("\n\n")
+                        val generated = data("POST", "$endpoint/generate", Json.obj("prompt" to prompt)).asObjectOrNull()
+                        return@synchronized result(Json.obj("info" to Json.obj("id" to "msg_${java.util.UUID.randomUUID().toString().replace("-", "")}", "sessionID" to id, "role" to "assistant"),
+                            "parts" to listOf(Json.obj("type" to "text", "text" to generated.str("text").orEmpty()))))
+                    }
+                    input.str("agent")?.let { raw("POST", "$endpoint/agent", Json.obj("agent" to it)) }
                     if (model != null) raw("POST", "$endpoint/model", Json.obj("model" to model))
-                    val prompt = listOfNotNull(input.str("system"), text, input.obj("format")?.takeIf { it.str("type") == "json_schema" }?.let { "Return only JSON matching this schema:\n${it.get("schema")}" }).filter { it.isNotBlank() }.joinToString("\n\n")
-                    val generated = data("POST", "$endpoint/generate", Json.obj("prompt" to prompt)).asObjectOrNull()
-                    return@synchronized result(Json.obj("info" to Json.obj("id" to "msg_${java.util.UUID.randomUUID().toString().replace("-", "")}", "sessionID" to id, "role" to "assistant"),
-                        "parts" to listOf(Json.obj("type" to "text", "text" to generated.str("text").orEmpty()))))
+                    if (data("GET", endpoint).asObjectOrNull().hasNonNull("revert")) raw("POST", "$endpoint/revert/commit", Json.obj())
+                    input.str("system")?.let { raw("PUT", "/api/experimental/session/${encode(id)}/instructions/entries/varro.system", Json.obj("value" to it)) }
+                    val textAttachments = if (action == "command") emptyMap() else parts.mapIndexedNotNull { index, part ->
+                        val name = part.str("filename")
+                        if (part.str("type") != "file" || part.str("mime") != "text/plain" || name == null || !PromptTextAttachments.isName(name)) null
+                        else part.str("url")?.let(varro.host.TextAttachments::decode)?.let { index to PromptTextAttachments.Attachment(name, it) }
+                    }.toMap()
+                    val payload = Json.obj("id" to input.get("messageID"), "text" to if (action == "command") input.str("arguments") ?: text
+                        else PromptTextAttachments.append(text, textAttachments.values.toList()),
+                        "files" to parts.filterIndexed { index, part -> part.str("type") == "file" && index !in textAttachments }.map { Json.obj("uri" to it.get("url"), "name" to it.get("filename")) },
+                        "agents" to parts.filter { it.str("type") == "agent" }.map { Json.obj("name" to it.get("name")) },
+                        "delivery" to if (input.str("delivery") == "queue") "queue" else "steer")
+                    val metadata = Json.obj()
+                    input.str("delivery")?.takeIf { it == "steer" || it == "queue" }?.let { metadata.addProperty("varroDelivery", it) }
+                    varro.protocol.Followups.title(input.str("followupTitle"))?.let { metadata.addProperty("varroFollowupTitle", it) }
+                    if (metadata.size() > 0) payload.add("metadata", metadata)
+                    if (input.bool("noReply") == true) payload.addProperty("resume", false)
+                    if (action == "command") payload.add("name", input.get("command"))
+                    val admitted = admit { raw("POST", "$endpoint/${if (action == "command") "command" else "prompt"}", payload) }
+                    if (action in setOf("prompt_async", "command") || input.bool("noReply") == true) return@synchronized result(admitted)
+                    raw("POST", "/api/experimental/session/${encode(id)}/wait", Json.obj())
+                    val message = objects(data("GET", "$endpoint/message?limit=50&order=desc")).firstOrNull { it.str("type") == "assistant" } ?: error("OpenCode finished without an assistant message")
+                    result(OpenCodeV2Projection.message(message, id, directory.orEmpty()))
                 }
-                input.str("agent")?.let { raw("POST", "$endpoint/agent", Json.obj("agent" to it)) }
-                if (model != null) raw("POST", "$endpoint/model", Json.obj("model" to model))
-                if (data("GET", endpoint).asObjectOrNull().hasNonNull("revert")) raw("POST", "$endpoint/revert/commit", Json.obj())
-                input.str("system")?.let { raw("PUT", "/api/experimental/session/${encode(id)}/instructions/entries/varro.system", Json.obj("value" to it)) }
-                val textAttachments = if (action == "command") emptyMap() else parts.mapIndexedNotNull { index, part ->
-                    val name = part.str("filename")
-                    if (part.str("type") != "file" || part.str("mime") != "text/plain" || name == null || !PromptTextAttachments.isName(name)) null
-                    else part.str("url")?.let(varro.host.TextAttachments::decode)?.let { index to PromptTextAttachments.Attachment(name, it) }
-                }.toMap()
-                val payload = Json.obj("id" to input.get("messageID"), "text" to if (action == "command") input.str("arguments") ?: text
-                    else PromptTextAttachments.append(text, textAttachments.values.toList()),
-                    "files" to parts.filterIndexed { index, part -> part.str("type") == "file" && index !in textAttachments }.map { Json.obj("uri" to it.get("url"), "name" to it.get("filename")) },
-                    "agents" to parts.filter { it.str("type") == "agent" }.map { Json.obj("name" to it.get("name")) },
-                    "delivery" to if (input.str("delivery") == "queue") "queue" else "steer")
-                val metadata = Json.obj()
-                input.str("delivery")?.takeIf { it == "steer" || it == "queue" }?.let { metadata.addProperty("varroDelivery", it) }
-                varro.protocol.Followups.title(input.str("followupTitle"))?.let { metadata.addProperty("varroFollowupTitle", it) }
-                if (metadata.size() > 0) payload.add("metadata", metadata)
-                if (input.bool("noReply") == true) payload.addProperty("resume", false)
-                if (action == "command") payload.add("name", input.get("command"))
-                val admitted = raw("POST", "$endpoint/${if (action == "command") "command" else "prompt"}", payload)
-                if (action in setOf("prompt_async", "command") || input.bool("noReply") == true) return@synchronized result(admitted)
-                raw("POST", "/api/experimental/session/${encode(id)}/wait", Json.obj())
-                val message = objects(data("GET", "$endpoint/message?limit=50&order=desc")).firstOrNull { it.str("type") == "assistant" } ?: error("OpenCode finished without an assistant message")
-                result(OpenCodeV2Projection.message(message, id, directory.orEmpty()))
             }
         }
         Regex("^/mcp/([^/]+)/(connect|disconnect)$").matchEntire(route)?.let {
@@ -683,6 +696,24 @@ internal class OpenCodeV2Adapter(
             return result(true)
         }
         error("OpenCode v2 does not support this Varro operation: $method $route")
+    }
+
+    /**
+     * Delivery proves the runner consumed this exact prompt, even if the admission response
+     * stalls. A generic busy event cannot do that.
+     */
+    private fun untilDelivered(id: String, messageID: String?, post: () -> JsonElement?): JsonElement? {
+        if (messageID == null) return post()
+        val key = "$id:$messageID"
+        val settled = java.util.concurrent.CompletableFuture<JsonElement?>()
+        deliveries[key] = settled
+        try {
+            admissionPosts.execute {
+                try { settled.complete(post()) } catch (failure: Throwable) { settled.completeExceptionally(failure) }
+            }
+            return try { settled.get() }
+            catch (failure: java.util.concurrent.ExecutionException) { throw failure.cause ?: failure }
+        } finally { deliveries.remove(key, settled) }
     }
 
     @Synchronized private fun capabilities(options: RequestOptions): OpenCodeApiCapabilities {
@@ -1102,6 +1133,11 @@ internal class OpenCodeV2Adapter(
     companion object {
         private val backgroundRefreshes: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newCachedThreadPool { runnable ->
             Thread(runnable, "varro-background-wait-refresh").apply { isDaemon = true }
+        }
+
+        /** A stalled admission response keeps its thread until the transport times out. */
+        private val admissionPosts: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newCachedThreadPool { runnable ->
+            Thread(runnable, "varro-prompt-admission").apply { isDaemon = true }
         }
 
         /** Recent messages scanned for the user prompt that opens a requested reply's turn. */

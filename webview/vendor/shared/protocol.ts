@@ -689,6 +689,7 @@ export const VARRO_API_ENDPOINTS = {
   mcpDefaults: `${VARRO_API_NAMESPACE}/mcp-defaults`,
   mcpConfig: `${VARRO_API_NAMESPACE}/mcp-config`,
   mcpConfigOpen: `${VARRO_API_NAMESPACE}/mcp-config/open`,
+  skill: `${VARRO_API_NAMESPACE}/skill`,
   session: `${VARRO_API_NAMESPACE}/session`,
   sessionTrash: `${VARRO_API_NAMESPACE}/session-trash`,
   sessionHistoryScope: `${VARRO_API_NAMESPACE}/session-history-scope`,
@@ -731,6 +732,7 @@ export type VarroSessionEndpointAction =
   | 'worktree'
   | 'terminal'
   | 'files'
+  | 'changes'
   | 'reference'
   | 'activate'
   | 'delete'
@@ -1025,7 +1027,12 @@ export type SessionHistorySelection = {
   projectID?: string;
 };
 /** null means there may still be matches in unchecked history. */
-export type SessionHistoryOptions = { nested: boolean | null; worktree: boolean | null };
+export type SessionHistoryOptions = {
+  nested: boolean | null;
+  worktree: boolean | null;
+  /** Registered Git worktrees for the project, excluding the current checkout. */
+  worktrees?: string[];
+};
 
 export type WebviewRoute =
   | {
@@ -1501,7 +1508,10 @@ export type WebviewMessage =
       type: 'composer/images-update';
       payload: { images: ClipboardImageSnapshot[]; key?: string | null };
     }
-  | { type: 'composer/draft-select'; payload: { key: string | null; restore: boolean } }
+  | {
+      type: 'composer/draft-select';
+      payload: { key: string | null; restore: boolean; adoptFrom?: string };
+    }
   | {
       type: 'composer/draft-commit';
       payload: { key: string | null; sessionId: string; paths: string[]; terminal: boolean };
@@ -1586,6 +1596,7 @@ export type WebviewMessage =
       };
     }
   | { type: 'api/cancel'; payload: { id: number; cancelKey: string } }
+  | { type: 'session/send-pending'; payload: { messageID: string; pending: boolean } }
   | { type: 'ralph/start'; payload: { config: RalphConfig } }
   | { type: 'ralph/stop'; payload: { managerSessionId: string } }
   | { type: 'ralph/pause'; payload: { managerSessionId: string } }

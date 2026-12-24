@@ -55,6 +55,7 @@ import javax.swing.JComponent
  *   so a reload always starts from current state rather than a stale copy.
  * @param viewStateProvider last persisted `vscode.getState()` snapshot.
  * @param onMessage receives parsed webview messages.
+ * @param draftImages reads the pasted images saved for one of this view's drafts.
  */
 class WebviewHost(
     private val project: Project,
@@ -64,6 +65,7 @@ class WebviewHost(
     private val viewStateProvider: () -> JsonObject,
     private val onMessage: (JsonObject) -> Unit,
     private val onReadinessChanged: () -> Unit = {},
+    draftImages: (key: String?) -> com.google.gson.JsonArray,
 ) : Disposable {
 
     enum class Surface(val id: String) { SIDEBAR("sidebar"), EDITOR("editor") }
@@ -97,7 +99,7 @@ class WebviewHost(
         Thread(task, "Varro messages $viewId").apply { isDaemon = true }
     }
     private val tasks = ViewTasks()
-    internal val drafts = DraftAttachments(::post)
+    internal val drafts = DraftAttachments(::post, draftImages)
     internal val starters = StarterWatch(project) { post("starters/update", it) }
 
     fun runTask(latest: Boolean = false, work: (() -> Boolean) -> Unit) = tasks.submit(latest, work)
@@ -363,7 +365,9 @@ class WebviewHost(
         if (ready.getAndSet(false)) onReadinessChanged()
         outbound.reset()
         drafts.reset()
-        browser.loadURL(WebviewAssets.INDEX_URL)
+        // JBCefBrowser ignores a request for the address it already shows.
+        if (browser.cefBrowser.url == WebviewAssets.INDEX_URL) browser.cefBrowser.reload()
+        else browser.loadURL(WebviewAssets.INDEX_URL)
     }
 
     // --- Theme ----------------------------------------------------------------

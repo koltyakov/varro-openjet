@@ -174,7 +174,10 @@ class MissedPortsTest {
         assertEquals(50L, sessions["child"].obj("time").long("archived"))
         assertEquals(0, store.recycleBin.size())
         trash.recycle("root", "/workspace")
-        trash.empty()
+        assertEquals(emptyList<String>(), trash.empty(mapOf("root" to 999L, "other" to 1000L)))
+        assertFalse(trash.remove("root", false, 999))
+        assertTrue(deleted.isEmpty())
+        assertEquals(listOf("root"), trash.empty(mapOf("root" to 1000L)))
         assertEquals(listOf("root"), deleted)
     }
 
@@ -195,12 +198,12 @@ class MissedPortsTest {
     }
 
     @Test fun `failed restore and failed permanent deletion retain tombstones`() {
-        val store = VarroStore().apply { recycleBin = Json.array(listOf(Json.obj("rootID" to "old",
+        val store = VarroStore().apply { recycleBin = Json.array(listOf(Json.obj("rootID" to "old", "deletedAt" to 1,
             "sessions" to Json.array(listOf(Json.obj("id" to "old")))))) }
         val trash = SessionTrash(store, { _, _, _, _ -> error("503 unavailable") })
         assertThrows(IllegalStateException::class.java) { trash.remove("old", true) }
         assertEquals(1, store.recycleBin.size())
-        assertThrows(IllegalStateException::class.java) { trash.empty() }
+        assertThrows(IllegalStateException::class.java) { trash.empty(mapOf("old" to 1L)) }
         assertEquals(1, store.recycleBin.size())
     }
 
@@ -300,7 +303,7 @@ class MissedPortsTest {
     }
 
     @Test fun `unconfirmed deletion keeps the recycle entry until absence is confirmed`() {
-        val store = VarroStore().apply { recycleBin = Json.array(listOf(Json.obj("rootID" to "root",
+        val store = VarroStore().apply { recycleBin = Json.array(listOf(Json.obj("rootID" to "root", "deletedAt" to 1,
             "root" to Json.obj("directory" to "/owner"), "sessions" to JsonArray()))) }
         var absent = false
         val trash = SessionTrash(store, { method, path, _, directory ->
@@ -309,10 +312,10 @@ class MissedPortsTest {
             if (method == "DELETE") Json.toElement(false)
             else if (absent) error("404 Not Found") else Json.obj("id" to "root")
         })
-        assertThrows(IllegalStateException::class.java) { trash.empty() }
+        assertThrows(IllegalStateException::class.java) { trash.empty(mapOf("root" to 1L)) }
         assertEquals(1, store.recycleBin.size())
         absent = true
-        trash.empty()
+        trash.empty(mapOf("root" to 1L))
         assertEquals(0, store.recycleBin.size())
     }
 

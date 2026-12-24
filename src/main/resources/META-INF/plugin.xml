@@ -56,6 +56,16 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.18.x</h3>
+        <ul>
+            <li>Share pinned chats and ToDo marks with Varro in VS Code and between projects. Chats deleted in VS Code also appear in the recycle bin here.</li>
+            <li>Stop a message that is still being sent before it reaches OpenCode.</li>
+            <li>Find a file in Worktree Files, reveal the open file, or view a worktree's uncommitted changes.</li>
+            <li>Delete MCP servers and skills from settings, or open a server's entry in its config file.</li>
+            <li>Keep an unsent draft with the chat it starts.</li>
+            <li>Keep pasted images in unsent drafts when the chat reloads or the IDE restarts.</li>
+            <li>Fix Reload sidebar leaving the chat unresponsive.</li>
+        </ul>
         <h3>0.17.x</h3>
         <ul>
             <li>Fix chats failing on Windows with "Missing start identity for PID".</li>

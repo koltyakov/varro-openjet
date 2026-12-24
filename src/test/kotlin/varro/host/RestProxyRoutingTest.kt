@@ -18,7 +18,8 @@ class RestProxyRoutingTest {
 
     private data class Call(val method: String, val path: String, val directory: String?, val unscoped: Boolean)
 
-    private inner class Fixture(scope: String = "directory", version: Int = 2) {
+    private inner class Fixture(scope: String = "directory", version: Int = 2,
+        admissions: varro.server.PromptAdmissions = varro.server.PromptAdmissions()) {
         val calls = mutableListOf<Call>()
         var lastBody: JsonElement? = null
         var rejectionGuidance = PermissionReviewPolicy.guidance("default", "")
@@ -30,6 +31,7 @@ class RestProxyRoutingTest {
         var nextCursor: (String) -> String? = { null }
         val responses = mutableListOf<JsonObject>()
         val store = varro.store.VarroStore().apply { sessionHistoryScope = scope }
+        val marks = varro.store.SharedSessionMarks(temporary.root.toPath().resolve("session-marks"), { 5_000 })
         val setupGuides = SessionSetupGuides()
         var local: List<Pair<String, String?>>? = null
         var inspect: (String, RequestOptions) -> Unit = { _, _ -> }
@@ -39,6 +41,7 @@ class RestProxyRoutingTest {
         private val folders = object : SessionFolders {
             override fun openTerminal(directory: String) = record("terminal", directory)
             override fun showFiles(directory: String) = record("files", directory)
+            override fun showChanges(directory: String) = record("changes", directory)
             override fun closeFiles(directory: String) = record("close", directory)
             private fun record(action: String, directory: String) { folderFailure?.let { throw it }; folderCalls += "$action $directory" }
         }
@@ -93,10 +96,12 @@ class RestProxyRoutingTest {
             }
         } as RestProxy.HostServices
 
-        val proxy = RestProxy(backend, workspace, store, services, { responses += it },
+        val proxy = RestProxy(backend, workspace, store, services, marks, { responses += it },
             transfers = transfers, grants = grants, catalog = catalog, rejectionGuidance = { rejectionGuidance },
-            setupGuides = setupGuides, openContextInspector = { inspector = it }, isPermissionAutomationLeaseCurrent = { it == 7L }, folders = folders)
+            setupGuides = setupGuides, openContextInspector = { inspector = it }, isPermissionAutomationLeaseCurrent = { it == 7L }, folders = folders,
+            promptAdmissions = admissions, completeQueuedDispatch = { _, success, rejected -> dispatches += success to rejected })
 
+        val dispatches = mutableListOf<Pair<Boolean, Boolean>>()
         private var nextId = 1
 
         /** Sends one request and returns its `data`, or throws its `error`. */
@@ -246,6 +251,43 @@ class RestProxyRoutingTest {
         assertTrue(disabled.startsWith("Existing system text."))
         assertTrue(disabled.contains("File citations"))
         assertEquals("Existing system text.", body.str("system"))
+    }
+
+    @Test fun `Stop in one view withholds a send another view is preparing`() {
+        for (version in listOf(1, 2)) {
+            val admissions = varro.server.PromptAdmissions()
+            val sidebar = Fixture(version = version, admissions = admissions)
+            val editor = Fixture(version = version, admissions = admissions)
+            val prompt = "/session/ses_local/prompt_async"
+            sidebar.proxy.trackPrompt("msg_before", true)
+            // A Stop refused by the workspace checks leaves the prepared send valid.
+            assertThrows(IllegalStateException::class.java) { editor.send("POST", "/session/ses_local/abort?directory=/outside") }
+            sidebar.send("POST", prompt, Json.obj("messageID" to "msg_before"))
+            editor.send("POST", "/session/ses_local/abort")
+            sidebar.calls.clear()
+            sidebar.proxy.handleRequest(Json.obj("id" to 90, "method" to "POST", "path" to prompt,
+                "body" to Json.obj("messageID" to "msg_before"), "queuedMessageDispatch" to Json.obj("itemId" to "item", "lease" to 1)))
+            assertEquals("Stopped before sending.", sidebar.responses.last().obj("payload").str("error"))
+            assertTrue(sidebar.calls.none { it.method == "POST" })
+            // Nothing reached OpenCode, so the queue can offer the message again.
+            assertEquals(listOf(false to true), sidebar.dispatches)
+            sidebar.proxy.trackPrompt("msg_before", false)
+            sidebar.send("POST", prompt, Json.obj("messageID" to "msg_after"))
+            assertEquals(1, sidebar.calls.count { it.method == "POST" })
+        }
+    }
+
+    @Test fun `V2 checks the original send again at native admission`() {
+        val f = Fixture()
+        f.inspect = { path, options ->
+            if (path.endsWith("/prompt_async")) {
+                f.proxy.handleRequest(Json.obj("id" to 91, "method" to "POST", "path" to "/session/ses_local/abort"))
+                options.admitPrompt!!.invoke { fail("The stopped prompt was admitted") }
+            }
+        }
+        assertEquals("Stopped before sending.", assertThrows(IllegalStateException::class.java) {
+            f.send("POST", "/session/ses_local/prompt_async", Json.obj("messageID" to "msg_before"))
+        }.message)
     }
 
     @Test fun `only V2 prompts explain intentionally stopped processes even with rejection guidance off`() {
@@ -433,9 +475,9 @@ class RestProxyRoutingTest {
         assertThrows(IllegalStateException::class.java) { f.send("GET", "$scopePath/sub&options=true") }
         assertTrue(f.calls.isEmpty())
         assertEquals(Json.obj("scope" to "directory", "git" to true, "projectID" to "prj_repo"), f.send("GET", scopePath))
-        assertEquals(Json.obj("nested" to null, "worktree" to null), f.send("GET", "$scopePath&options=true"))
+        assertEquals(Json.obj("nested" to null, "worktree" to null, "worktrees" to listOf("/tree")), f.send("GET", "$scopePath&options=true"))
         assertEquals(4, pages.requested.size)
-        val both = Json.obj("nested" to true, "worktree" to true)
+        val both = Json.obj("nested" to true, "worktree" to true, "worktrees" to listOf("/tree"))
         assertEquals(both, f.send("GET", "$scopePath&options=true&older=true"))
         assertTrue(pages.requested.last().endsWith("cursor=c4"))
         assertNull(f.catalog.knownDirectory("linked"))
@@ -461,11 +503,14 @@ class RestProxyRoutingTest {
         } }
         assertEquals(Json.toElement(true), f.send("POST", "/varro/session/linked/terminal?directory=/tree"))
         assertEquals(Json.toElement(true), f.send("POST", "/varro/session/linked/files?directory=/tree"))
-        assertEquals(listOf("terminal /tree", "files /tree"), f.folderCalls)
+        assertEquals(Json.toElement(true), f.send("POST", "/varro/session/linked/changes?directory=/tree"))
+        assertEquals(listOf("terminal /tree", "files /tree", "changes /tree"), f.folderCalls)
+        assertThrows(IllegalStateException::class.java) { f.send("POST", "/varro/session/linked/changes?directory=/private") }
+        assertFalse(ApiRoutes.isAllowed("GET", "/varro/session/linked/changes"))
         assertThrows(IllegalStateException::class.java) { f.send("POST", "/varro/session/linked/files") }
         assertThrows(IllegalStateException::class.java) { f.send("POST", "/varro/session/linked/files?directory=/private") }
         assertThrows(IllegalStateException::class.java) { f.send("POST", "/varro/session/unknown/terminal?directory=/tree") }
-        assertEquals(2, f.folderCalls.size)
+        assertEquals(3, f.folderCalls.size)
         f.folderFailure = IllegalStateException("The worktree folder no longer exists")
         val failure = assertThrows(IllegalStateException::class.java) { f.send("POST", "/varro/session/linked/files?directory=/tree") }
         assertTrue(failure.message!!.contains("The worktree folder no longer exists"))
@@ -491,6 +536,113 @@ class RestProxyRoutingTest {
             assertTrue(failure.message, failure.message!!.contains("Workspace directory is not an open workspace folder"))
             assertTrue(refused.calls.none { it.method == "POST" || it.path.startsWith("/session") })
         }
+    }
+
+    /** A chat VS Code moved to the shared bin. */
+    private fun Fixture.binned(id: String, directory: String, deletedAt: Long = 1_000, projectID: String = "prj_repo") {
+        val file = temporary.root.toPath().resolve("session-marks/trash.json")
+        val root = session(id, directory, projectID = projectID)
+        val entries = Json.parseOrNull(runCatching { java.nio.file.Files.readString(file) }.getOrDefault("{}")).asObjectOrNull().arr("entries") ?: JsonArray()
+        entries.add(Json.obj("rootID" to id, "root" to root, "deletedAt" to deletedAt, "expiresAt" to deletedAt + 1,
+            "sessions" to listOf(root, session("${id}_child", directory, id, projectID))))
+        java.nio.file.Files.createDirectories(file.parent)
+        java.nio.file.Files.writeString(file, Json.obj("version" to 1, "entries" to entries).toString())
+        marks.refresh()
+        records[id] = root
+    }
+
+    @Test fun `chats binned by another host are hidden listed restored and deleted without expiring here`() {
+        val f = Fixture()
+        f.binned("ses_vscode", "/origin")
+        f.binned("ses_other", "/elsewhere")
+        val deleted = mutableListOf<String>()
+        f.responder = { method, path, _ ->
+            val id = path.removePrefix("/session/").substringBefore('?')
+            when {
+                method == "DELETE" -> { deleted += id; Json.toElement(true) }
+                path.startsWith("/session?") -> Json.array(listOf(f.session("ses_vscode", "/origin"), f.session("ses_open", "/origin")))
+                else -> f.records[id] ?: error("404 Not Found")
+            }
+        }
+        assertEquals(listOf("ses_open"), f.send("GET", "/session?limit=10").asObjectOrNull().arr("items")!!.map { it.asObjectOrNull().str("id") })
+        // Past its expiry, but its own host decides when that happens.
+        assertEquals(listOf("ses_vscode"), f.send("GET", ApiRoutes.Endpoints.SESSION_TRASH)!!.asJsonArray.map { it.asObjectOrNull().str("rootID") })
+        assertTrue(deleted.isEmpty())
+
+        val delete = "${ApiRoutes.Endpoints.SESSION_TRASH}/ses_vscode/delete"
+        assertThrows(IllegalStateException::class.java) { f.send("DELETE", delete) }
+        assertEquals(Json.toElement(false), f.send("DELETE", delete, Json.obj("deletedAt" to 999)))
+        assertEquals(Json.toElement(false), f.send("POST", "${ApiRoutes.Endpoints.SESSION_TRASH}/ses_other/restore"))
+        // The connected server has another chat with this ID.
+        f.records["ses_vscode"] = f.session("ses_vscode", "/origin").apply { obj("time")!!.addProperty("created", 7) }
+        assertThrows(IllegalStateException::class.java) { f.send("DELETE", delete, Json.obj("deletedAt" to 1_000)) }
+        f.records.remove("ses_vscode")
+        assertThrows(IllegalStateException::class.java) { f.send("DELETE", delete, Json.obj("deletedAt" to 1_000)) }
+        assertTrue(deleted.isEmpty() && f.marks.isTrashed("ses_vscode"))
+
+        assertEquals(Json.toElement(true), f.send("POST", "${ApiRoutes.Endpoints.SESSION_TRASH}/ses_vscode/restore"))
+        assertFalse(f.marks.isTrashed("ses_vscode_child"))
+        assertTrue(f.calls.none { it.method == "PATCH" })
+
+        f.binned("ses_vscode", "/origin", 2_000)
+        f.marks.setPinned("ses_vscode", true)
+        assertEquals(Json.array(listOf("ses_vscode")), f.send("DELETE", ApiRoutes.Endpoints.SESSION_TRASH,
+            Json.obj("deletedAt" to Json.obj("ses_vscode" to 2_000, "ses_other" to 1_000))))
+        assertEquals(listOf("ses_vscode", "ses_vscode_child"), deleted)
+        assertTrue(f.marks.pins().isEmpty() && f.marks.isTrashed("ses_other"))
+    }
+
+    @Test fun `emptying the bin finishes every entry before it reports a failure`() {
+        val f = Fixture()
+        f.binned("ses_broken", "/origin", 3_000)
+        f.binned("ses_first", "/origin", 1_000)
+        f.responder = { method, path, _ ->
+            val id = path.removePrefix("/session/").substringBefore('?')
+            if (id == "ses_broken") error("503 unavailable") else if (method == "DELETE") Json.toElement(true) else f.records.getValue(id)
+        }
+        val seen = Json.obj("deletedAt" to Json.obj("ses_broken" to 3_000, "ses_first" to 1_000))
+        assertThrows(IllegalStateException::class.java) { f.send("DELETE", ApiRoutes.Endpoints.SESSION_TRASH, seen) }
+        assertTrue(f.marks.isTrashed("ses_broken"))
+        assertFalse(f.marks.isTrashed("ses_first"))
+    }
+
+    @Test fun `a long bin is cut to what the page accepts`() {
+        val entries = (1..1_500).map { Json.obj("rootID" to "ses_$it", "deletedAt" to it, "sessions" to JsonArray()) }
+        val listed = SessionTrash.limit(entries)
+        assertEquals(1_000, listed.size())
+        assertEquals("ses_1500", listed.first().asObjectOrNull().str("rootID"))
+        val large = JsonArray().apply { repeat(30_000) { add(it) } }
+        assertEquals(1, SessionTrash.limit(listOf(1, 2).map { Json.obj("rootID" to "ses_$it", "deletedAt" to it, "sessions" to large) }).size())
+    }
+
+    @Test fun `pin and ToDo requests change the shared marks`() {
+        val f = Fixture()
+        val session = ApiRoutes.Endpoints.SESSION
+        f.send("POST", "$session/ses_a/pin", Json.obj("pinned" to true))
+        assertEquals(Json.array(listOf("ses_b", "ses_a")), f.send("POST", "$session/ses_b/pin", Json.obj("pinned" to true)))
+        assertEquals(Json.array(listOf("ses_a", "ses_b")), f.send("POST", "$session/ses_a/reorder-pin", Json.obj("targetSessionID" to "ses_b")))
+        assertThrows(IllegalStateException::class.java) { f.send("POST", "$session/ses_a/reorder-pin", Json.obj("targetSessionID" to "gone")) }
+        assertEquals(Json.array(listOf("ses_a")), f.send("POST", "$session/ses_a/todo", Json.obj("todo" to true)))
+        val other = varro.store.SharedSessionMarks(temporary.root.toPath().resolve("session-marks"))
+        assertEquals(listOf("ses_a", "ses_b"), other.pins())
+        assertEquals(listOf("ses_a"), other.todos())
+    }
+
+    @Test fun `scope options name registered worktrees except the current checkout`() {
+        val f = Fixture()
+        val pages = ServerList(listOf(listOf(f.session("root", "/origin"))))
+        f.historyPages(pages)
+        val inventory = f.responder
+        var trees = listOf("/Trees/b", "/origin", "/Trees/a")
+        f.responder = { method, path, directory ->
+            if (path.startsWith("/experimental/worktree")) Json.array(trees.map { Json.obj("strategy" to "git", "directory" to it) } +
+                Json.obj("strategy" to "copy", "directory" to "/copied")) else inventory(method, path, directory)
+        }
+        fun options() = f.send("GET", "$scopePath&options=true").asObjectOrNull()
+        assertEquals(listOf("/Trees/a", "/Trees/b"), options().arr("worktrees")!!.strings())
+        trees = listOf("/origin")
+        assertTrue(f.proxy.history.worktreesUpdated("prj_repo"))
+        assertFalse(options()!!.has("worktrees"))
     }
 
     @Test fun `worktree inventory updates reload only views that read that project`() {

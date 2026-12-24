@@ -302,7 +302,7 @@ internal class TranscriptArchive(private val usage: UsageArchive) {
 
     companion object {
         private const val MAX_BYTES = 64L * 1024 * 1024
-        private fun preservedText(name: String, mime: String) = mime == "text/plain" && Regex("(?:pasted-text|annotation)-[a-f0-9]{8}\\.txt").matches(name)
+        private fun preservedText(name: String, mime: String) = mime == "text/plain" && PromptTextAttachments.isName(name)
         private fun encode(value: String) = java.net.URLEncoder.encode(value, Charsets.UTF_8).replace("+", "%20")
     }
 }

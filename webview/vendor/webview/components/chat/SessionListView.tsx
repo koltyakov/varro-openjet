@@ -59,6 +59,7 @@ import {
   reloadSessions,
 } from '../../hooks/useOpenCode';
 import type { SessionListAction } from '../../hooks/session/session-management';
+import { MAX_RECYCLE_BIN_ENTRIES } from '../../../shared/recycle-bin';
 import { normalizeSessionTitle } from '../../../shared/session-title';
 import {
   getRelativePathWithinWorkspace,
@@ -139,6 +140,7 @@ import {
   copySessionFolderPath,
   deleteSessionWorktree,
   openSessionTerminal,
+  showWorktreeChanges,
   showWorktreeFiles,
 } from './session-location-actions';
 import { sessionStore } from '../../lib/stores/session-store';
@@ -205,10 +207,13 @@ function SessionHistoryScopePicker(props: {
   directory: string;
   hidden: boolean;
   onScopeChange: (scope: SessionHistoryScope, projectID?: string) => void;
+  onWorktreesChange: (worktrees: readonly string[]) => void;
 }) {
   const [scope, setScope] = createSignal<SessionHistoryScope>('directory');
   const [available, setAvailable] = createSignal<SessionHistoryOptions>();
   const [checkingOlder, setCheckingOlder] = createSignal(false);
+  // Until the scoped rows load, a worktree with sessions looks the same as an empty one.
+  const [scopedRowsLoaded, setScopedRowsLoaded] = createSignal(false);
   const unchecked = () => available()?.nested === null || available()?.worktree === null;
   const [open, setOpen] = createSignal(false);
   let root: HTMLDivElement | undefined;
@@ -222,8 +227,16 @@ function SessionHistoryScopePicker(props: {
   const options = createMemo(() =>
     SESSION_HISTORY_SCOPE_OPTIONS.filter((option) => {
       if (option.scope === 'directory') return true;
-      return option.scope === 'descendants' ? available()?.nested : available()?.worktree;
+      return option.scope === 'descendants'
+        ? available()?.nested
+        : available()?.worktree || Boolean(available()?.worktrees?.length);
     })
+  );
+  createEffect(
+    () => (scopedRowsLoaded() ? (available()?.worktrees ?? []) : []),
+    (worktrees) => {
+      props.onWorktreesChange(worktrees);
+    }
   );
   const selected = createMemo(() =>
     SESSION_HISTORY_SCOPE_OPTIONS.find((option) => option.scope === scope())!
@@ -293,6 +306,7 @@ function SessionHistoryScopePicker(props: {
       saveKey += 1;
       setOpen(false);
       setAvailable(undefined);
+      setScopedRowsLoaded(false);
       setScope('directory');
       props.onScopeChange('directory');
       void (async () => {
@@ -304,7 +318,10 @@ function SessionHistoryScopePicker(props: {
           props.onScopeChange(result.scope, projectID);
           scopeLoaded = true;
           refreshOptions();
-          if (result.scope !== 'directory') await reloadSessions();
+          if (result.scope !== 'directory') {
+            await reloadSessions();
+            if (key === requestKey && directory === props.directory) setScopedRowsLoaded(true);
+          }
         } catch (error: unknown) {
           if (key === requestKey && directory === props.directory) {
             setError(error instanceof Error ? error.message : String(error));
@@ -343,10 +360,12 @@ function SessionHistoryScopePicker(props: {
       return;
     }
     const previous = scope();
+    const previousRowsLoaded = scopedRowsLoaded();
     const directory = props.directory;
     const key = ++saveKey;
     requestKey += 1;
     setScope(next);
+    setScopedRowsLoaded(false);
     props.onScopeChange(next, projectID);
     setOpen(false);
     try {
@@ -355,10 +374,13 @@ function SessionHistoryScopePicker(props: {
       setScope(result.scope);
       projectID = result.projectID;
       props.onScopeChange(result.scope, projectID);
-      void reloadSessions();
+      void reloadSessions().then(() => {
+        if (key === saveKey && directory === props.directory) setScopedRowsLoaded(true);
+      });
     } catch (error: unknown) {
       if (key !== saveKey || directory !== props.directory) return;
       setScope(previous);
+      setScopedRowsLoaded(previousRowsLoaded);
       props.onScopeChange(previous, projectID);
       setError(error instanceof Error ? error.message : String(error));
     }
@@ -568,6 +590,44 @@ function openSessionWithDisplayedModel(session: Session, diffSummary: SessionDif
   } else {
     void selectSession(session.id, { directory: session.directory });
   }
+}
+
+function activateSessionRow(
+  session: Session,
+  diffSummary: SessionDiffSummary | null,
+  props: { embedded?: boolean; onActiveSessionReselect?: () => void }
+) {
+  if (revealSessionEditor(session, diffSummary)) return;
+  if (props.embedded && state.activeSessionId === session.id) {
+    props.onActiveSessionReselect?.();
+    return;
+  }
+  openSessionWithDisplayedModel(session, diffSummary);
+  if (!props.embedded) setShowSessionPicker(false);
+}
+
+function openSessionInEditor(session: Session, diffSummary: SessionDiffSummary | null) {
+  postMessage({
+    type: 'session/open-in-editor',
+    payload: {
+      sessionId: session.id,
+      directory: session.directory,
+      rootSessionId: getSessionTreeRootId(session.id) || session.id,
+      title: session.title,
+      model: getSessionDisplayModel(session, diffSummary) ?? undefined,
+    },
+  });
+}
+
+/** Reveals the editor tab that already shows this session tree. Returns false when none does. */
+export function revealSessionEditor(
+  session: Session,
+  diffSummary: SessionDiffSummary | null = null
+): boolean {
+  const treeRootId = getSessionTreeRootId(session.id) || session.id;
+  if (!supportsEditors() || !state.openEditorSessionIds.includes(treeRootId)) return false;
+  openSessionInEditor(session, diffSummary);
+  return true;
 }
 
 export type SessionStatusIndicatorKind =
@@ -1120,8 +1180,17 @@ export function SessionListSectionHeader(props: {
   onToggle: () => void;
   onArchive?: () => void;
   archiveLabel?: string;
+  /** Identifies what the action applies to. A change withdraws an open confirmation. */
+  archiveTargets?: string;
 }) {
   const [isConfirmingArchive, setIsConfirmingArchive] = createSignal(false);
+  createEffect(
+    () => props.archiveTargets,
+    () => {
+      setIsConfirmingArchive(false);
+    },
+    { defer: true }
+  );
   const archiveActionLabel = () => props.archiveLabel || 'Archive';
   const archiveTargetLabel = () =>
     archiveActionLabel().toLowerCase() === props.title.toLowerCase() ? 'sessions' : props.title;
@@ -1331,6 +1400,7 @@ function SessionListWorkspaceSelector(props: {
     };
     const closeOnEscape = (event: KeyboardEvent) => {
       if (event.key !== 'Escape') return;
+      event.preventDefault();
       setShowPicker(false);
       buttonRef?.focus();
     };
@@ -1435,6 +1505,7 @@ export function SessionListView(props: {
   const [sessionHistoryScope, setSessionHistoryScope] =
     createSignal<SessionHistoryScope>('directory');
   const [historyProjectID, setHistoryProjectID] = createSignal<string>();
+  const [historyWorktrees, setHistoryWorktrees] = createSignal<readonly string[]>([]);
   const [allSessionsForSubagent, setAllSessionsForSubagent] = createSignal<Session[] | null>(null);
   const [isResolvingSubagents, setIsResolvingSubagents] = createSignal(false);
   const [nativeSearchResults, setNativeSearchResults] = createSignal<Session[] | null>(null);
@@ -1530,7 +1601,10 @@ export function SessionListView(props: {
   );
   const isWorktreeGroupExpanded = (group: WorktreeSessionGroup) =>
     expandedWorktreeGroups().has(group.key);
-  const arrangeWorktreeRows = (sessions: readonly Session[]) => {
+  const arrangeWorktreeRows = (
+    sessions: readonly Session[],
+    emptyWorktreeDirectories: readonly string[] = []
+  ) => {
     const mainDirectory = sessionHistoryDirectory() ?? state.editorContext.workspacePath ?? null;
     const pinnedIds = new Set(state.pinnedSessionIds);
     const pinnedSessions: Session[] = [];
@@ -1553,6 +1627,16 @@ export function SessionListView(props: {
         isWorktree: session.isGitWorktree === true,
         isMain: isSameWorkspacePath(session.directory, mainDirectory),
         sessions: [session],
+      });
+    }
+    for (const directory of emptyWorktreeDirectories) {
+      const key = normalizeWorkspaceIdentity(directory) ?? directory;
+      groups.set(key, {
+        key,
+        directory,
+        isWorktree: true,
+        isMain: false,
+        sessions: [],
       });
     }
     const orderedGroups = [...groups.values()].toSorted((left, right) => {
@@ -1797,9 +1881,16 @@ export function SessionListView(props: {
     (state.recycleBinEntries || []).filter((entry) => matchesFolderFilter(entry.root))
   );
   const recycleBinSessionIds = createMemo(() => getRecycleBinSessionIds(recycleBinEntries()));
+  const recycleBinIdentity = createMemo(() =>
+    recycleBinEntries()
+      .map((entry) => `${entry.rootID}:${entry.deletedAt}`)
+      .join(' ')
+  );
   const isVisibleSession = (session: Session) => {
     if (isSessionTransferHidden(session, sessionHistoryDirectory())) return false;
-    if (recycleBinSessionIds().has(session.id)) return false;
+    // After a failed reload the bin can still list chats that were restored. The loaded sessions
+    // never include binned ones.
+    if (!state.recycleBinLoadError && recycleBinSessionIds().has(session.id)) return false;
     return !shouldHideEmptySessionFromList(session, {
       isQueued: (sessionId) => queuedMessageCounts().has(sessionId),
       isAwaitingInput: isSessionAwaitingInput,
@@ -1814,6 +1905,17 @@ export function SessionListView(props: {
   const visibleSessionsForList = createMemo(() =>
     state.sessions.filter((session) => isVisibleSession(session) && matchesFolderFilter(session))
   );
+  const emptyWorktrees = createMemo(() => {
+    // After a failed load, missing rows do not mean that a worktree is empty.
+    if (!worktreeGrouped() || !sessionHistoryDirectory() || state.sessionsLoadError) return [];
+    const primary = visibleSessionsForList().filter(isPrimarySession);
+    return historyWorktrees().filter(
+      (directory) =>
+        !primary.some(
+          (session) => getRelativePathWithinWorkspace(session.directory, directory) !== null
+        )
+    );
+  });
   createEffect(
     () =>
       props.onPrimarySessionsCountChange
@@ -1948,7 +2050,7 @@ export function SessionListView(props: {
   const surfacedSessions = createMemo(() => sortSessionsForDisplay(recentSessions(), ageNow()));
   const availableGroupedSections = createMemo(() => {
     const sections: SessionListGroupedSection[] = [];
-    if (surfacedSessions().length > 0) sections.push('recent');
+    if (surfacedSessions().length > 0 || emptyWorktrees().length > 0) sections.push('recent');
     if (olderSessions().length > 0 || state.sessionsHasMore) sections.push('older');
     if (archivedSessions().length > 0) sections.push('archive');
     if (recycleBinEntries().length > 0) sections.push('recycle-bin');
@@ -1959,7 +2061,9 @@ export function SessionListView(props: {
     const active = activeGroupedSection();
     if (active === 'collapsed') return null;
     if (active && sections.includes(active)) return active;
-    return sections.includes('recent') ? 'recent' : (sections[0] ?? null);
+    // Empty worktrees alone do not take the default view from older sessions.
+    if (surfacedSessions().length === 0 && sections.includes('older')) return 'older';
+    return sections[0] ?? null;
   });
   const isDefaultGroupedView = createMemo(
     () => !props.sessionFilter && !props.subagentParentId && !trimmedSearchQuery()
@@ -2211,6 +2315,7 @@ export function SessionListView(props: {
   const canRemoveWorktree = (group: WorktreeSessionGroup) =>
     group.isWorktree &&
     !group.isMain &&
+    group.sessions.length > 0 &&
     state.serverStatus.state === 'running' &&
     state.serverStatus.apiVersion === 2;
   const deleteWorktreeGroup = async (group: WorktreeSessionGroup) => {
@@ -2261,9 +2366,12 @@ export function SessionListView(props: {
       return next;
     });
   };
-  createEffect(selectedIds, () => {
-    setConfirmingDelete(false);
-  });
+  createEffect(
+    () => [selectedIds(), selectionSection() === 'recycle-bin' ? recycleBinIdentity() : ''],
+    () => {
+      setConfirmingDelete(false);
+    }
+  );
   createEffect(
     () => [
       expandedGroupedSection(),
@@ -2455,7 +2563,8 @@ export function SessionListView(props: {
     indexOffset = 0,
     separatePinnedSessions = false,
     reorderPinnedSessions = false,
-    grouped = false
+    grouped = false,
+    emptyWorktreeGroups: () => readonly string[] = () => []
   ) => {
     const orderedSessions = createMemo(() => {
       const items = sessions();
@@ -2470,7 +2579,7 @@ export function SessionListView(props: {
     });
     const rows = createMemo<SessionListRowData[]>(() =>
       grouped
-        ? arrangeWorktreeRows(orderedSessions()).rows
+        ? arrangeWorktreeRows(orderedSessions(), emptyWorktreeGroups()).rows
         : orderedSessions().map((session) => ({
             kind: 'session' as const,
             key: session.id,
@@ -2732,7 +2841,8 @@ export function SessionListView(props: {
                   0,
                   recent && !worktreeGrouped(),
                   recent,
-                  worktreeGrouped()
+                  worktreeGrouped(),
+                  recent ? emptyWorktrees : undefined
                 )}
                 <Show when={!recent}>
                   <SessionListContinuation
@@ -2754,10 +2864,12 @@ export function SessionListView(props: {
             <SessionListSectionHeader
               title="Recycle Bin"
               count={recycleBinEntries().length}
+              incomplete={(state.recycleBinEntries?.length ?? 0) >= MAX_RECYCLE_BIN_ENTRIES}
               expanded={expanded()}
               onToggle={() => toggleGroupedSection('recycle-bin')}
-              onArchive={selecting() ? undefined : () => void emptyRecycleBin()}
+              onArchive={selecting() ? undefined : () => void emptyRecycleBin(recycleBinEntries())}
               archiveLabel="Empty"
+              archiveTargets={recycleBinIdentity()}
             />
             <Show when={expanded()}>
               <div class="session-list-scroll session-list-section-scroll">
@@ -2890,11 +3002,7 @@ export function SessionListView(props: {
           toggleSelection(session.id);
           return;
         }
-        openSessionWithDisplayedModel(
-          session,
-          sessionDiffSummaryCache()[session.id]?.stats ?? null
-        );
-        if (!props.embedded) setShowSessionPicker(false);
+        activateSessionRow(session, sessionDiffSummaryCache()[session.id]?.stats ?? null, props);
       }
       return;
     }
@@ -2959,7 +3067,11 @@ export function SessionListView(props: {
     if (trimmedSearchQuery()) return visibleSessions().length > 0;
     if (props.subagentParentId) return subagentSessions().length > 0;
     if (props.sessionFilter) return filteredSessions().length > 0;
-    return availableGroupedSections().length > 0;
+    const sections = availableGroupedSections();
+    // Empty worktrees alone must not replace a load error and its Retry button.
+    if (loadErrorMessage() && surfacedSessions().length === 0)
+      return sections.some((section) => section !== 'recent');
+    return sections.length > 0;
   });
 
   return (
@@ -3029,6 +3141,7 @@ export function SessionListView(props: {
                   setHistoryProjectID(projectID);
                   setSessionHistoryScope(scope);
                 }}
+                onWorktreesChange={(worktrees) => setHistoryWorktrees(worktrees)}
               />
             )}
           </Show>
@@ -3161,7 +3274,13 @@ export function SessionListView(props: {
                 when={menu().confirming}
                 fallback={
                   <>
-                    <Show when={!menu().group.isMain && supportsEditors()}>
+                    <Show
+                      when={
+                        !menu().group.isMain &&
+                        menu().group.sessions.length > 0 &&
+                        supportsEditors()
+                      }
+                    >
                       <button
                         type="button"
                         role="menuitem"
@@ -3180,7 +3299,7 @@ export function SessionListView(props: {
                         Open in Editor
                       </button>
                     </Show>
-                    <Show when={supportsTerminals()}>
+                    <Show when={menu().group.sessions.length > 0 && supportsTerminals()}>
                       <button
                         type="button"
                         role="menuitem"
@@ -3208,9 +3327,27 @@ export function SessionListView(props: {
                       Copy path
                     </button>
                     <Show
-                      when={menu().group.isWorktree && canShowWorktreeFiles(menu().group.directory)}
+                      when={
+                        menu().group.isWorktree &&
+                        menu().group.sessions.length > 0 &&
+                        canShowWorktreeFiles(menu().group.directory)
+                      }
                     >
                       <div class="session-item-actions-separator" role="separator" />
+                      <button
+                        type="button"
+                        role="menuitem"
+                        onClick={() => {
+                          const current = menu();
+                          setWorktreeMenu(null);
+                          void showWorktreeChanges(
+                            current.group.sessions[0]!.id,
+                            current.group.directory
+                          );
+                        }}
+                      >
+                        Worktree changes
+                      </button>
                       <button
                         type="button"
                         role="menuitem"
@@ -3345,7 +3482,10 @@ function SessionWorktreeGroupHeader(props: {
           <span class="session-worktree-group-name" title={props.group().directory}>
             {getDirectoryName(props.group().directory)}
           </span>{' '}
-          <span class="session-worktree-group-count">({props.group().sessions.length})</span>
+          {/* Unloaded pages may still hold sessions for a group that looks empty. */}
+          <Show when={props.group().sessions.length > 0 || !state.sessionsHasMore}>
+            <span class="session-worktree-group-count">({props.group().sessions.length})</span>
+          </Show>
         </span>
       </button>
       <Tooltip content={newSessionLabel()} delay={500}>
@@ -3800,27 +3940,11 @@ function SessionListItem(props: {
     );
   };
   const openSession = (openInEditor = false) => {
-    const sessionRootId = getSessionTreeRootId(props.session.id) || props.session.id;
-    if (openInEditor || state.openEditorSessionIds.includes(sessionRootId)) {
-      const model = getSessionDisplayModel(props.session, props.diffSummary);
-      postMessage({
-        type: 'session/open-in-editor',
-        payload: {
-          sessionId: props.session.id,
-          directory: props.session.directory,
-          rootSessionId: sessionRootId,
-          title: props.session.title,
-          model: model ?? undefined,
-        },
-      });
+    if (openInEditor && supportsEditors()) {
+      openSessionInEditor(props.session, props.diffSummary);
       return;
     }
-    if (isActive()) {
-      props.onActiveSessionReselect?.();
-      return;
-    }
-    openSessionWithDisplayedModel(props.session, props.diffSummary);
-    if (!props.embedded) setShowSessionPicker(false);
+    activateSessionRow(props.session, props.diffSummary, props);
   };
   const handleRowClick = (event: MouseEvent) => {
     if (openedPointerId !== null) {

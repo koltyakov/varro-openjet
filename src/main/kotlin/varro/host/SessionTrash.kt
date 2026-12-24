@@ -6,12 +6,20 @@ import com.google.gson.JsonObject
 import varro.protocol.*
 import varro.store.VarroStore
 
+/**
+ * This project's recycle bin, plus the chats other Varro hosts moved to theirs. OpenJet's own
+ * entries archive the session on the server; a Varro entry only hides it, so restoring one just
+ * removes the entry, and its retention stays with the host that wrote it.
+ */
 class SessionTrash(
     private val store: VarroStore,
     private val request: (String, String, JsonElement?, String?) -> JsonElement?,
     private val now: () -> Long = System::currentTimeMillis,
     private val journal: varro.store.JsonJournal? = null,
     private val legacyUnarchive: () -> Boolean = { false },
+    private val marks: varro.store.SharedSessionMarks? = null,
+    /** Whether this view's history covers a chat that another host moved to its bin. */
+    private val inScope: (JsonObject) -> Boolean = { false },
 ) {
     init {
         synchronized(store) {
@@ -36,13 +44,21 @@ class SessionTrash(
         store.recycleBin = entries
     }
 
-    fun isHidden(id: String): Boolean = entries().any { entry ->
+    fun isHidden(id: String): Boolean = marks?.isTrashed(id) == true || entries().any { entry ->
         entry.asObjectOrNull().str("rootID") == id ||
             entry.asObjectOrNull().arr("sessions")?.any { it.asObjectOrNull().str("id") == id } == true
     }
 
+    /** Every session a list must leave out, read once. */
+    fun hiddenIds(): Set<String> = buildSet {
+        for (entry in entries().map { it.asObjectOrNull() } + marks?.trash().orEmpty()) {
+            entry.text("rootID")?.let(::add)
+            entry.arr("sessions")?.forEach { it.asObjectOrNull().text("id")?.let(::add) }
+        }
+    }
+
     fun recycle(id: String, directory: String?) = synchronized(operations) {
-        if (entries().any { it.asObjectOrNull().str("rootID") == id }) return@synchronized
+        if (marks?.isTrashed(id) == true || entries().any { it.asObjectOrNull().str("rootID") == id }) return@synchronized
         val root = request("GET", "/session/${encode(id)}", null, directory).asObjectOrNull()
             ?: error("Session could not be loaded")
         val tree = readTree(root, directory)
@@ -65,7 +81,7 @@ class SessionTrash(
             entries.first { it.asJsonObject.str("rootID") == id }.asJsonObject.add("archivedTimes", archivedTimes)
             entries
         }
-        synchronized(store) { store.pinnedSessionIds = store.pinnedSessionIds.filterNot { it in tree } }
+        unpin(tree.keys)
     }
 
     private fun readTree(root: JsonObject, directory: String?): Map<String, JsonObject> {
@@ -97,7 +113,21 @@ class SessionTrash(
                 log.warn("Could not purge expired recycled session $id: ${failure.message}")
             }
         }
-        entries()
+        limit(visible())
+    }
+
+    /** Own entries first: the page rejects a session that two entries contain. */
+    private fun visible(): List<JsonObject> {
+        val own = entries().mapNotNull { it.asObjectOrNull() }
+        val ids = own.flatMapTo(hashSetOf(), ::sessionIds)
+        return own + shared().filter { entry -> sessionIds(entry).none { it in ids } }
+    }
+
+    private fun shared() = marks?.trash().orEmpty().filter { inScope(it.obj("root")!!) }
+    private fun sessionIds(entry: JsonObject) = entry.arr("sessions")?.mapNotNull { it.asObjectOrNull().text("id") }.orEmpty()
+
+    private fun unpin(ids: Collection<String>) {
+        try { marks?.unpin(ids) } catch (failure: Exception) { log.warn("Could not unpin deleted sessions", failure) }
     }
 
     /**
@@ -141,18 +171,31 @@ class SessionTrash(
             if (archivedAt != expectedArchive || updated != expectedUpdate) return forget(id)
         }
         if (saved == null && tree.size > 1) return
-        remove(id, false)
+        remove(id, false, entry.long("deletedAt"))
     }
 
     private fun forget(id: String) = update { entries -> Json.array(entries.filter { it.asObjectOrNull().str("rootID") != id }) }
 
-    fun empty() = synchronized(operations) {
-        entries().forEach { remove(it.asJsonObject.str("rootID")!!, false) }
+    /**
+     * Deletes the entries the user saw, by the time each was moved to the bin, and returns the
+     * deleted roots. One failure does not stop the rest: the view reloads the bin once this ends,
+     * and would keep showing chats deleted later.
+     */
+    fun empty(deletedAt: Map<String, Long>): List<String> {
+        val results = visible().filter { deletedAt[it.str("rootID")] == it.long("deletedAt") }
+            .map { entry -> entry.str("rootID")!!.let { id -> id to runCatching { remove(id, false, entry.long("deletedAt")) } } }
+        results.firstNotNullOfOrNull { it.second.exceptionOrNull() }?.let { throw it }
+        return results.filter { it.second.getOrThrow() }.map { it.first }
     }
 
-    fun remove(id: String, restore: Boolean) = synchronized(operations) {
+    /**
+     * Restores or permanently deletes one entry. False when it is no longer in the bin, or when
+     * [deletedAt] names another entry: a chat restored and moved to the bin again is a new one.
+     */
+    fun remove(id: String, restore: Boolean, deletedAt: Long? = null): Boolean = synchronized(operations) {
         val entry = entries().firstOrNull { it.asObjectOrNull().str("rootID") == id }.asObjectOrNull()
-            ?: error("404 Recycled session not found")
+            ?: return@synchronized removeShared(id, restore, deletedAt)
+        if (!restore && deletedAt != entry.long("deletedAt")) return@synchronized false
         val sessions = entry.arr("sessions") ?: error("Missing recycled session tree")
         if (restore) {
             // Old tombstones may refer to sessions already permanently deleted.
@@ -173,6 +216,8 @@ class SessionTrash(
             try {
                 val path = "/session/${encode(id)}"
                 val directory = entry.obj("root").str("directory")
+                // A folder can have several OpenCode databases, so an equal ID is not proof enough.
+                verifyRoot(entry.obj("root"), request("GET", path, null, directory).asObjectOrNull())
                 val deleted = request("DELETE", path, null, directory)
                 if (deleted?.isJsonPrimitive != true || !deleted.asJsonPrimitive.isBoolean || !deleted.asBoolean) {
                     request("GET", path, null, directory)
@@ -181,11 +226,57 @@ class SessionTrash(
             } catch (failure: Exception) {
                 if (failure.message?.startsWith("404 ") != true) throw failure
             }
+            unpin(sessionIds(entry) + id)
         }
         forget(id)
+        true
+    }
+
+    private fun removeShared(id: String, restore: Boolean, deletedAt: Long?): Boolean {
+        val shared = shared().firstOrNull { it.str("rootID") == id } ?: return false
+        if (!restore && deletedAt != shared.long("deletedAt")) return false
+        if (restore) return marks!!.removeTrash(id, null)
+        return marks!!.removeTrash(id, deletedAt) { entry ->
+            val root = entry.obj("root")!!
+            fun missing(failure: Exception) = failure.message?.startsWith("404 ") == true
+            val current = try { request("GET", "/session/${encode(id)}", null, root.str("directory")).asObjectOrNull() }
+                catch (failure: Exception) { if (missing(failure)) null else throw failure }
+            // The chat can belong to another host's server, where dropping the entry would bring it back.
+            check(current != null && current.str("projectID") == root.str("projectID")) { UNVERIFIED }
+            verifyRoot(root, current)
+            entry.arr("sessions")!!.mapNotNull { it.asObjectOrNull() }.forEach { session ->
+                val path = "/session/${encode(session.str("id") ?: return@forEach)}"
+                try {
+                    val deleted = request("DELETE", path, null, session.str("directory"))
+                    if (deleted?.isJsonPrimitive != true || !deleted.asJsonPrimitive.isBoolean || !deleted.asBoolean) {
+                        request("GET", path, null, session.str("directory"))
+                        error("OpenCode did not confirm session deletion: ${session.str("id")}")
+                    }
+                } catch (failure: Exception) { if (!missing(failure)) throw failure }
+            }
+        }.also { deleted -> if (deleted) unpin(sessionIds(shared)) }
+    }
+
+    /** Older entries lack some of these fields. */
+    private fun verifyRoot(saved: JsonObject?, current: JsonObject?) {
+        val created = saved.obj("time").long("created")
+        val directory = saved.text("directory")
+        check((created == null || created == (current.obj("time").long("created") ?: created)) &&
+            (directory == null || varro.server.WorkspacePaths.isSame(directory, current.text("directory") ?: directory))) { UNVERIFIED }
     }
 
     companion object {
+        private const val UNVERIFIED = "Cannot verify this chat on the connected OpenCode server. Delete it from the server that owns it."
+        private const val MAX_ENTRIES = 1_000
+        private const val MAX_SESSIONS = 50_000
+
+        /** The newest entries the page accepts. It drops the whole list when a limit is exceeded. */
+        internal fun limit(entries: List<JsonObject>): JsonArray {
+            var sessions = 0
+            return Json.array(entries.sortedByDescending { it.long("deletedAt") ?: 0 }.take(MAX_ENTRIES)
+                .takeWhile { sessions += it.arr("sessions")?.size() ?: 0; sessions <= MAX_SESSIONS })
+        }
+
         const val RETENTION_MS = 7L * 24 * 60 * 60 * 1000
 
         /** One operation lock per store: every chat view has its own [SessionTrash]. */

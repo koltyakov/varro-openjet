@@ -36,6 +36,64 @@ class McpDefaultsTest {
         assertEquals(listOf(false), reloads)
     }
 
+    @Test fun `deleting a server names every file and only follows its confirmation`() {
+        val globalFile = write(global.resolve("opencode.json"), config(Json.obj("docs" to server, "kept" to server)))
+        val copy = write(root.resolve("opencode.json"), config(Json.obj("docs" to server.deepCopy().apply { addProperty("disabled", true) })))
+        val before = Files.readString(globalFile)
+        val request = Json.obj("scope" to "global", "name" to "docs")
+        val refreshed = mutableListOf<Boolean>()
+        val defaults = McpDefaults(root, global, true, refresh = refreshed::add)
+        var asked: McpDefaults.Deletion? = null
+        assertNull(defaults.delete(request) { asked = it; false })
+        assertEquals(before, Files.readString(globalFile))
+        assertTrue(refreshed.isEmpty())
+        // The project copy only switches the global server off, so it goes with it.
+        assertEquals(listOf(globalFile, copy).map { it.toRealPath() }, asked!!.targets.map { it.toRealPath() })
+        assertTrue(asked!!.global && asked!!.kept.isEmpty())
+        assertEquals(setOf("kept"), defaults.delete(request) { true }!!.obj("effective")!!.keySet())
+        assertEquals(listOf(true, false), refreshed)
+        assertFalse(Files.readString(copy).contains("docs"))
+        assertThrows(IllegalArgumentException::class.java) { defaults.delete(request) { fail("Asked"); true } }
+        assertThrows(IllegalArgumentException::class.java) { defaults.delete(Json.obj("scope" to "global")) { true } }
+    }
+
+    @Test fun `deleting keeps a customized project server and a missing scope falls back to the defining one`() {
+        write(global.resolve("opencode.json"), config(Json.obj("docs" to server), false))
+        val custom = write(root.resolve("opencode.json"), config(Json.obj("docs" to Json.obj("type" to "local", "command" to listOf("mine"))), false))
+        var asked: McpDefaults.Deletion? = null
+        val defaults = service(false)
+        val result = defaults.delete(Json.obj("scope" to "global", "name" to "docs")) { asked = it; true }!!
+        assertEquals(listOf(custom.toRealPath()), asked!!.kept.map { it.toRealPath() })
+        assertEquals(setOf("docs"), result.obj("project")!!.keySet())
+        defaults.delete(Json.obj("scope" to "global", "name" to "docs")) { asked = it; true }
+        assertFalse(asked!!.global)
+        assertFalse(Files.readString(custom).contains("mine"))
+    }
+
+    @Test fun `a server edited or left unsaved during the confirmation is not deleted`() {
+        val file = write(root.resolve("opencode.json"), config(Json.obj("docs" to server)))
+        val request = Json.obj("scope" to "project", "name" to "docs")
+        assertThrows(IllegalArgumentException::class.java) {
+            service().delete(request) { write(file, config(Json.obj("docs" to Json.obj("type" to "local", "command" to listOf("new"))))); true }
+        }
+        assertTrue(Files.readString(file).contains("new"))
+        var unsaved = false
+        val defaults = McpDefaults(root, global, true, beforeWrite = { require(!unsaved) { "unsaved" } })
+        assertThrows(IllegalArgumentException::class.java) { defaults.delete(request) { unsaved = true; true } }
+        assertTrue(Files.readString(file).contains("new"))
+    }
+
+    @Test fun `a server is located at its entry in the current text`() {
+        val text = "{\n  // docs: a comment\n  \"mcp\": { \"servers\": {\n    \"other\": { \"type\": \"local\", \"docs\": 1 },\n    \"docs\": { \"type\": \"local\" },\n  } }\n}\n"
+        val file = write(root.resolve("opencode.jsonc"), text)
+        val (path, locate) = service().locate("global", "docs")
+        assertEquals(file.toRealPath(), path.toRealPath())
+        assertEquals(text.indexOf("\"docs\": { \"type\""), locate(text))
+        assertNull(locate("{ \"mcp\": "))
+        assertNull(locate("{}"))
+        assertThrows(IllegalArgumentException::class.java) { service().locate("global", "missing") }
+    }
+
     @Test fun `OAuth server names follow effective replacement and legacy merge without exposing credentials`() {
         val remote = Json.obj("type" to "remote", "url" to "https://example.com/mcp", "headers" to Json.obj("Authorization" to "fixture-secret"))
         for (native in listOf(true, false)) {
@@ -162,9 +220,13 @@ class McpDefaultsTest {
         assertThrows(IllegalArgumentException::class.java) { service().open("other") }
         for (route in listOf(ApiRoutes.Endpoints.MCP_CONFIG, ApiRoutes.Endpoints.MCP_CONFIG_OPEN)) {
             assertTrue(ApiRoutes.isAllowed("POST", route))
-            for (method in listOf("GET", "DELETE", "PATCH")) assertFalse(ApiRoutes.isAllowed(method, route))
+            for (method in listOf("GET", "PATCH")) assertFalse(ApiRoutes.isAllowed(method, route))
             assertFalse(ApiRoutes.isAllowed("POST", "$route?directory=/other"))
         }
+        assertTrue(ApiRoutes.isAllowed("DELETE", ApiRoutes.Endpoints.MCP_CONFIG))
+        assertFalse(ApiRoutes.isAllowed("DELETE", ApiRoutes.Endpoints.MCP_CONFIG_OPEN))
+        assertTrue(ApiRoutes.isAllowed("DELETE", ApiRoutes.Endpoints.SKILL))
+        assertFalse(ApiRoutes.isAllowed("POST", ApiRoutes.Endpoints.SKILL))
     }
 
     @Test fun `defaults come from files with v2 replacement and v1 shallow inheritance`() {

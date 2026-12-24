@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `2ac0e7b68397`, version 1.3.0. Tested baselines are V1 1.19.6 and V2 2.6.7. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `e56917e4`, version 1.4.0. Tested baselines are V1 1.19.6 and V2 2.6.7. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4775,10 +4775,44 @@ schema that OpenJet reads. It removes `/api/experimental/secret`, the `wait` too
 and idle compaction, and OpenJet uses none of them. The published 2.6.7 adapter,
 managed-service and moved-session suites passed without skips.
 
-One earlier gap remains: pasted images in an unsent draft are lost when a chat view
-reloads or the IDE restarts. Upstream keeps them through `composer/images-update`
-and `draft-image-store.ts`; OpenJet ignores that message in both draft modes. Text and
-files are restored.
+This sync left one earlier gap: pasted images in an unsent draft were lost when a chat
+view reloaded or the IDE restarted. OpenJet 0.18.0 closes it, as described under the
+1.4.0 sync.
+
+## Varro 1.4.0 sync
+
+Reviewed Varro `2ac0e7b68397..e56917e4`. The OpenCode baselines did not change.
+
+| Upstream change | OpenJet |
+| --- | --- |
+| Pins and ToDo marks shared by every Varro window (`shared-marks-store.ts`) | `SharedSessionMarks` reads and writes the same files. Marks saved per project move there once |
+| Recycle bin shared by every Varro window | OpenJet hides, lists, restores and deletes Varro's entries. Its own entries stay in the project's journal, because it archives binned sessions and keeps them for seven days |
+| Bin deletions name the entry the user saw, and one failure does not stop the rest | Same, through `deletedAt` in `SessionTrash` |
+| Stop reaches a prompt that is still being prepared or admitted | `PromptAdmissions`, shared by every view of the project |
+| Follow-up suggestions see the prompt's attachments | Names and bounded text from the transcript, including deferred parts |
+| Delete an MCP server or skill, or open a server at its entry | Native confirmations, with the Trash for skills |
+| Find File, reveal and Source Control for a worktree | A file picker and reveal action in **Worktree Files**. Changes open in the IDE diff viewer |
+| An unsent New Chat draft moves to the chat it starts | `adoptFrom` in `DraftAttachments` |
+
+The published 2.6.7 adapter, managed-service and moved-session suites passed without
+skips. A sandbox run on IDE 2026.2.2 covered shared pins and ToDo marks, a bin entry
+written by another host, worktree search and changes, the native delete
+confirmations, and stopping a prompt before admission.
+
+Chats that OpenJet moves to its own bin do not appear in VS Code's bin. VS Code
+shows them in **Archive**.
+
+Pasted images in an unsent draft now survive a view reload and an IDE restart in both
+draft modes. `DraftImageStore` handles `composer/images-update` and `DraftAttachments`
+returns the images through `composer/images-sync`, like upstream's
+`draft-image-store.ts`. OpenJet keeps a closed chat tab's images, because reopening the
+tab restores its draft. Instead of clearing them on close, it drops the oldest images
+once a project has more than 512 MB. A sandbox run on IDE 2026.2.2 pasted 9 MB of images
+and checked both modes after a reload and a restart.
+
+That run also found that `WebviewHost.reload()` never reloaded the page:
+`JBCefBrowser.loadURL` ignores the address it already shows. **Reload sidebar** and
+recovery from an overfull message queue left the chat unresponsive. Both now reload.
 
 ## Verification
 

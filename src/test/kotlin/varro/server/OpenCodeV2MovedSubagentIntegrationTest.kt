@@ -172,7 +172,7 @@ class OpenCodeV2MovedSubagentIntegrationTest {
         val selection = history.send("GET", scope).asObjectOrNull()
         assertEquals("project", selection.str("scope"))
         assertNotNull(selection.text("projectID"))
-        assertEquals(Json.obj("nested" to true, "worktree" to true), history.send("GET", "$scope&options=true"))
+        assertEquals(Json.obj("nested" to true, "worktree" to true, "worktrees" to listOf(tree)), history.send("GET", "$scope&options=true"))
         val wildcard = "/session?limit=10&directory=$directory&roots=true&search=*"
         val otherTrees = history.send("GET", wildcard).asObjectOrNull().arr("items")!!
         assertEquals(treeSession, otherTrees.single().asObjectOrNull().text("id"))
@@ -537,7 +537,8 @@ class OpenCodeV2MovedSubagentIntegrationTest {
         }
         private val services = java.lang.reflect.Proxy.newProxyInstance(RestProxy.HostServices::class.java.classLoader,
             arrayOf(RestProxy.HostServices::class.java)) { _, method, _ -> error("Unexpected host service ${method.name}") } as RestProxy.HostServices
-        private val proxy = RestProxy(backend, workspace, window.store, services, { responses += it },
+        private val proxy = RestProxy(backend, workspace, window.store, services,
+            varro.store.SharedSessionMarks(temporary.root.toPath().resolve("session-marks")), { responses += it },
             transfers = window.transfers, grants = window.grants, catalog = window.catalog, scopedCatalogPage = pageSize)
         private var next = 1
 

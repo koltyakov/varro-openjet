@@ -15,7 +15,8 @@ internal class RequestTasks : AutoCloseable {
         internal fun cancel() { cancelled.set(true) }
     }
 
-    fun submit(key: String?, executor: Executor, work: (Ticket) -> Unit) {
+    /** [admit] runs before this returns, in message order. Its result closes once the request ends or is dropped. */
+    fun submit(key: String?, executor: Executor, admit: (Ticket) -> AutoCloseable? = { null }, work: (Ticket) -> Unit) {
         val ticket = synchronized(this) {
             check(!closed) { "REST proxy disposed" }
             require(key == null || key !in keys) { "Duplicate API request cancellation key" }
@@ -24,13 +25,16 @@ internal class RequestTasks : AutoCloseable {
                 key?.let { keys[it] = ticket }
             }
         }
+        var admission: AutoCloseable? = null
+        fun end() { finish(ticket); admission?.close() }
         try {
+            admission = admit(ticket)
             executor.execute {
                 try { if (!ticket.isCancelled()) work(ticket) }
-                finally { finish(ticket) }
+                finally { end() }
             }
         } catch (failure: Exception) {
-            finish(ticket)
+            end()
             throw failure
         }
     }

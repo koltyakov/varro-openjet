@@ -94,7 +94,7 @@ Quota caches belong to each project. Different project windows may temporarily d
 
 ## Sessions or preferences look wrong
 
-Check the session history scope and visible filters first. The catalog can show the current directory, descendants, or project scope. Deleted sessions are hidden from the catalog and retained in the recycle bin for 7 days; restore them from there before they expire.
+Check the session history scope and visible filters first. The catalog can show the current directory, descendants, or project scope. Deleted sessions are hidden from the catalog and retained in the recycle bin for 7 days; restore them from there before they expire. Chats deleted by Varro in VS Code follow that editor's shorter retention.
 
 Model preferences are shared across projects in one IDE. A session's selected model and permission mode belong to its project. Drafts and editor routes belong to individual views. These differences can explain why one setting follows you to another project while another does not.
 

@@ -1,6 +1,9 @@
 import { expect, it, vi } from 'vitest';
 import { parseExtensionMessage } from '../vendor/shared/extension-message';
 import { parseLocalImagePath } from '../vendor/shared/local-images';
+import { STOPPED_BEFORE_ADMISSION } from '../vendor/shared/opencode-endpoints';
+import { VARRO_API_ENDPOINTS } from '../vendor/shared/protocol';
+import { normalizeRecycleBinEntries } from '../vendor/shared/recycle-bin';
 
 it('accepts authoritative pin snapshots without an outstanding RPC', () => {
   for (const sessionIds of [[], ['ses_one', 'ses_two']]) {
@@ -88,4 +91,30 @@ it('hides terminal actions only when the host reports no terminal', async () => 
   } finally {
     vi.unstubAllGlobals();
   }
+});
+
+it('matches the strings the Kotlin host uses for a withheld send and skill deletion', () => {
+  // PromptAdmissions.kt and ApiRoutes.kt repeat these.
+  expect(STOPPED_BEFORE_ADMISSION).toBe('Stopped before sending.');
+  expect(VARRO_API_ENDPOINTS.skill).toBe('/varro/skill');
+});
+
+it('lists OpenJet and Varro recycle-bin entries together', () => {
+  const root = { id: 'ses_a', projectID: 'prj', directory: '/repo', title: 'A', version: '2', time: { created: 1, updated: 2 } };
+  const varro = { rootID: 'ses_a', root, sessions: [root], deletedAt: 10, expiresAt: 20 };
+  const other = { ...root, id: 'ses_b' };
+  const openJet = { rootID: 'ses_b', root: other, sessions: [other], deletedAt: 11, expiresAt: 30, archivedTimes: { ses_b: 11 }, retained: true };
+  expect(normalizeRecycleBinEntries([varro, openJet])?.map((entry) => entry.rootID).sort()).toEqual(['ses_a', 'ses_b']);
+});
+
+it('accepts the pasted images the host restores for the shared draft and a session draft', () => {
+  // DraftImageStore.kt validates and stores exactly these fields.
+  const image = {
+    id: 'image-1', url: 'data:image/png;base64,AAAAAA==', mime: 'image/png', filename: 'pasted-image-1.png',
+    size: 4, contentKey: 'hash', attachmentSequence: 2,
+  };
+  const message = { type: 'composer/images-sync', payload: { images: [image] } };
+  expect(parseExtensionMessage(message)).toEqual(message);
+  const draftKey = 'varro.inputDraft:["sidebar","/repo","ses_one"]:session';
+  expect(parseExtensionMessage({ ...message, draftKey })).toEqual({ ...message, draftKey });
 });

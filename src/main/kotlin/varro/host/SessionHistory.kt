@@ -17,6 +17,7 @@ internal class SessionHistory(
     private val locations: SessionLocations,
     private val catalog: SessionCatalog?,
     private val transfers: SessionTransfers?,
+    private val recycled: () -> Set<String>,
     private val observe: (JsonObject) -> Unit,
 ) {
     private data class Context(val generation: Int, val url: String, val roots: List<String>, val scope: String)
@@ -136,10 +137,12 @@ internal class SessionHistory(
     }
 
     /** Longest matching checkout wins, including a linked checkout inside the main folder. */
-    private class Matcher(val root: String, val git: String?, val main: String, val worktrees: Set<String>?) {
-        private fun checkout(path: String) = worktrees?.filter { WorkspacePaths.relativeWithin(path, it) != null }?.maxByOrNull { it.length }
+    private class Matcher(val root: String, val git: String?, val main: String, val worktrees: Map<String, String>?) {
+        private fun checkout(path: String) = worktrees?.keys?.filter { WorkspacePaths.relativeWithin(path, it) != null }?.maxByOrNull { it.length }
         private val current = checkout(root)
         private val inMain = WorkspacePaths.relativeWithin(root, main) != null
+        /** Every registered worktree except the checkout this root is in. */
+        val others = worktrees.orEmpty().filterKeys { it != current }.values.sorted()
         val canHaveTrees = git != null && worktrees?.isEmpty() != true
 
         fun classify(directory: String, project: String?): String? {
@@ -172,10 +175,7 @@ internal class SessionHistory(
 
     private fun hidden(root: String) = buildSet {
         addAll(store.hiddenSessionIds)
-        store.recycleBin.forEach { entry ->
-            entry.asObjectOrNull().text("rootID")?.let(::add)
-            entry.asObjectOrNull().arr("sessions")?.forEach { it.asObjectOrNull().text("id")?.let(::add) }
-        }
+        addAll(recycled())
         transfers?.list(includeHidden = true, directory = root)?.forEach {
             if (it.obj("transfer").bool("hidden") == true) it.text("id")?.let(::add)
         }
@@ -225,7 +225,9 @@ internal class SessionHistory(
         var worktree = previous?.options.bool("worktree") == true
         fun result(stream: HistoryStream? = null, directories: Map<String, Set<String>>? = null) = Inventory(
             Json.obj("nested" to nested.takeIf { it || stream == null },
-                "worktree" to worktree.takeIf { it || !match.canHaveTrees || stream == null }), stream, directories)
+                "worktree" to worktree.takeIf { it || !match.canHaveTrees || stream == null }).apply {
+                if (match.others.isNotEmpty()) add("worktrees", Json.array(match.others))
+            }, stream, directories)
 
         if (previous?.stream == null && !backend.isAttachOnly()) {
             val local = try {

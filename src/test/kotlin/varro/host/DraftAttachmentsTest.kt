@@ -22,7 +22,7 @@ class DraftAttachmentsTest {
     @Test fun `replies name the draft that requested them after another is selected`() {
         select(first)
         drafts.markReady(perSession = true)
-        val requested = drafts.key
+        val requested = drafts.current
         select(second)
         drafts.post("images/stored", Json.obj("id" to "image"), requested)
         drafts.postToSelected("files/dropped", Json.array(emptyList<String>()))
@@ -46,6 +46,28 @@ class DraftAttachmentsTest {
         drafts.markReady(perSession = false)
         assertFalse(sent.last().has("draftKey"))
         assertEquals(2, sent.size)
+    }
+
+    @Test fun `pending replies follow an adopted draft but not a later one that reuses its key`() {
+        fun adopt(key: String?, from: String?, restore: Boolean = false) =
+            drafts.select(Json.obj("key" to key, "adoptFrom" to from, "restore" to restore))
+        select(first)
+        drafts.markReady(perSession = true)
+        val requested = drafts.current
+        adopt(second, first, restore = true)
+        adopt(null, first)
+        adopt(second, "other")
+        assertEquals(first, drafts.key)
+        adopt(second, first)
+        select(first)
+        val reused = drafts.current
+        drafts.post("files/dropped", Json.array(emptyList<String>()), requested)
+        drafts.post("files/dropped", Json.array(emptyList<String>()), reused)
+        assertEquals(listOf(second, first), sent.map { it.str("draftKey") })
+        // Another draft is already open, so this only selects the destination.
+        adopt(second, "varro.inputDraft:[\"sidebar\",\"/repo\",\"ses_three\"]:session")
+        assertEquals(second, drafts.key)
+        assertEquals(first, reused.key)
     }
 
     @Test fun `malformed draft keys leave the selection unchanged`() {

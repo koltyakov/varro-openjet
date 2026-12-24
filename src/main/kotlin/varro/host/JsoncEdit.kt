@@ -148,6 +148,25 @@ internal object JsoncEdit {
         return text
     }
 
+    /** The offset of the property at [path], or null when it is absent or the text is invalid. */
+    fun find(raw: String, path: List<String>): Int? = runCatching {
+        val parts = tokens(raw)
+        var start = 0
+        var found: Int? = null
+        for (name in path) {
+            require(parts[start].value == "{")
+            var i = start + 1
+            found = null
+            while (parts[i].value != "}") {
+                if (parts[i].value == ",") { i++; continue }
+                if (Json.parse(parts[i].value).asString == name) { found = i; break }
+                i = end(parts, i + 2)
+            }
+            start = (found ?: return null) + 2
+        }
+        found?.let { parts[it].range.first }
+    }.getOrNull()
+
     fun set(raw: String, path: List<String>, value: JsonElement?): String {
         val text = raw.takeIf { it.isNotBlank() } ?: "{}\n"
         val parts = tokens(text)

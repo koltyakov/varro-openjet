@@ -54,13 +54,16 @@ class EditorIntegration(private val project: Project) {
     // --- Opening --------------------------------------------------------------
 
     /** Host-computed config paths can be outside project roots and are not file-citation searches. */
-    fun openConfiguration(path: Path): Boolean {
+    fun openConfiguration(path: Path, locate: (String) -> Int? = { null }): Boolean {
         var opened = false
         ApplicationManager.getApplication().invokeAndWait {
             val file = LocalFileSystem.getInstance().refreshAndFindFileByNioFile(path)
                 ?: error("OpenCode configuration is not available at $path")
             require(!file.isDirectory) { "OpenCode configuration is a directory: $path" }
-            opened = FileEditorManager.getInstance(project).openFile(file, true).isNotEmpty()
+            // The open document can be newer than the file.
+            val offset = com.intellij.openapi.fileEditor.FileDocumentManager.getInstance().getDocument(file)?.text?.let(locate)
+            opened = if (offset == null) FileEditorManager.getInstance(project).openFile(file, true).isNotEmpty()
+                else FileEditorManager.getInstance(project).openTextEditor(OpenFileDescriptor(project, file, offset), true) != null
         }
         return opened
     }
@@ -111,7 +114,7 @@ class EditorIntegration(private val project: Project) {
         }
     }
 
-    private fun workspaceRoots(): List<String> = ApplicationManager.getApplication().runReadAction<List<String>> {
+    internal fun workspaceRoots(): List<String> = ApplicationManager.getApplication().runReadAction<List<String>> {
         (listOfNotNull(projectRoot()) + com.intellij.openapi.roots.ProjectRootManager.getInstance(project).contentRoots.map { it.path }).distinct()
     }
 

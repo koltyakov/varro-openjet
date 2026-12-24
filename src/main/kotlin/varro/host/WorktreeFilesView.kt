@@ -1,6 +1,10 @@
 package varro.host
 
 import com.intellij.icons.AllIcons
+import com.intellij.ide.projectView.ProjectView
+import com.intellij.ide.projectView.impl.ProjectViewPane
+import com.intellij.notification.NotificationGroupManager
+import com.intellij.notification.NotificationType
 import com.intellij.openapi.Disposable
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
@@ -8,6 +12,8 @@ import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.fileEditor.FileEditorManager
+import com.intellij.openapi.fileEditor.FileEditorManagerEvent
+import com.intellij.openapi.fileEditor.FileEditorManagerListener
 import com.intellij.openapi.project.DumbAware
 import com.intellij.openapi.project.Project
 import com.intellij.openapi.roots.ModuleRootEvent
@@ -84,6 +90,10 @@ internal class WorktreeTree(root: Path) {
         node.listed = true
     }
 
+    /** The parsed child of [folder] named [name], once that folder was listed. */
+    fun child(folder: Node, name: String): Node? =
+        folder.children().asSequence().filterIsInstance<Node>().firstOrNull { it.file.toString() == name }
+
     companion object {
         /** Folders first, then by name. Git metadata is not a project file. */
         fun read(folder: Path): List<WorktreeFile> = Files.list(folder).use { paths ->
@@ -103,6 +113,7 @@ class WorktreeFilesView(private val project: Project, private val roots: () -> L
     private var polling: ScheduledFuture<*>? = null
     @Volatile private var tree: WorktreeTree? = null
     @Volatile private var disposed = false
+    private var picker: WorktreeFilePicker? = null
     private val component: Tree by lazy { createComponent() }
 
     init {
@@ -110,6 +121,9 @@ class WorktreeFilesView(private val project: Project, private val roots: () -> L
             override fun rootsChanged(event: ModuleRootEvent) = app.invokeLater {
                 tree?.let { if (isInsideProject(it.root.file.path.toString())) close() }
             }
+        })
+        project.messageBus.connect(this).subscribe(FileEditorManagerListener.FILE_EDITOR_MANAGER, object : FileEditorManagerListener {
+            override fun selectionChanged(event: FileEditorManagerEvent) = followEditor()
         })
     }
 
@@ -120,6 +134,7 @@ class WorktreeFilesView(private val project: Project, private val roots: () -> L
         check(Files.isDirectory(root)) { "The worktree folder no longer exists" }
         app.invokeAndWait {
             check(!disposed && !project.isDisposed) { "Project is closed" }
+            closePicker()
             val window = window() ?: error("The Worktree Files tool window is unavailable")
             stopPolling()
             val next = WorktreeTree(root)
@@ -129,7 +144,7 @@ class WorktreeFilesView(private val project: Project, private val roots: () -> L
             window.setAvailable(true)
             attach(window, next.root.file.toString(), directory)
             list(next, next.root)
-            window.activate(null, true)
+            window.activate(::followEditor, true)
             polling = AppExecutorUtil.getAppScheduledExecutorService().scheduleWithFixedDelay({
                 if (component.isShowing && next.folders.changed()) refresh()
             }, POLL_MS, POLL_MS, TimeUnit.MILLISECONDS)
@@ -152,6 +167,8 @@ class WorktreeFilesView(private val project: Project, private val roots: () -> L
                 it.isCloseable = false
                 window.contentManager.addContent(it)
                 window.setTitleActions(listOf(
+                    action("Find File in Worktree", AllIcons.Actions.Find) { findFile() },
+                    action("Select Opened File", AllIcons.General.Locate) { revealOpenedFile() },
                     action("Refresh", AllIcons.Actions.Refresh) { refresh() },
                     action("Close Worktree Files", AllIcons.Actions.Close) { close() },
                 ))
@@ -199,7 +216,70 @@ class WorktreeFilesView(private val project: Project, private val roots: () -> L
         return true
     }
 
-    private fun list(owner: WorktreeTree, node: WorktreeTree.Node) = executor.execute {
+    private fun findFile() {
+        val owner = tree ?: return
+        closePicker()
+        val root = owner.root.file.path
+        val next = WorktreeFilePicker(project, executor, "Find File in ${owner.root.file}") { path ->
+            openFound(owner, path)
+        }
+        picker = next
+        next.show()
+        AppExecutorUtil.getAppExecutorService().execute {
+            val files = try { WorktreeGit.list(root) { if (disposed || tree !== owner) throw java.util.concurrent.CancellationException() } }
+                catch (_: java.util.concurrent.CancellationException) { return@execute }
+            app.invokeLater({ if (picker === next && tree === owner) next.loaded(files) }, project.disposed)
+        }
+    }
+
+    /** Git also lists submodules, links to folders, and files that are not checked out. */
+    private fun openFound(owner: WorktreeTree, path: String) = executor.execute {
+        val file = owner.root.file.path.resolve(path)
+        val target = if (Files.isDirectory(file)) null else LocalFileSystem.getInstance().refreshAndFindFileByNioFile(file)
+        app.invokeLater({
+            if (tree !== owner) return@invokeLater
+            if (target == null || !target.isValid) {
+                val problem = if (Files.isDirectory(file)) "$path is a folder, not a file." else "Could not open $path. It may have been deleted."
+                NotificationGroupManager.getInstance().getNotificationGroup("Varro Notifications")
+                    .createNotification(problem, NotificationType.WARNING).notify(project)
+            } else {
+                FileEditorManager.getInstance(project).openFile(target, true)
+                reveal(owner, path.split('/'))
+            }
+        }, project.disposed)
+    }
+
+    /** Follows the editor when the Project view is set to always select the opened file. */
+    private fun followEditor() {
+        if (tree == null || !component.isShowing) return
+        val view = ProjectView.getInstance(project) ?: return
+        if (view.isAutoscrollFromSource(view.currentViewId ?: ProjectViewPane.ID)) revealOpenedFile()
+    }
+
+    private fun revealOpenedFile() {
+        val owner = tree ?: return
+        val file = FileEditorManager.getInstance(project).selectedFiles.firstOrNull()?.takeIf { it.isInLocalFileSystem } ?: return
+        val relative = WorkspacePaths.relativeWithin(file.path, owner.root.file.path.toString())?.takeIf { it != "." } ?: return
+        reveal(owner, relative.split('/'))
+    }
+
+    /** Lists each unopened folder on the way. Stops quietly at an entry the tree does not show. */
+    private fun reveal(owner: WorktreeTree, names: List<String>, folder: WorktreeTree.Node = owner.root) {
+        if (tree !== owner) return
+        if (!folder.listed) return list(owner, folder) { if (folder.listed) reveal(owner, names, folder) }
+        val node = owner.child(folder, names.first()) ?: return
+        if (names.size > 1) return if (node.file.directory) reveal(owner, names.drop(1), node) else Unit
+        val path = javax.swing.tree.TreePath(node.path)
+        component.selectionPath = path
+        component.scrollPathToVisible(path)
+    }
+
+    private fun closePicker() {
+        picker?.close()
+        picker = null
+    }
+
+    private fun list(owner: WorktreeTree, node: WorktreeTree.Node, then: () -> Unit = {}) = executor.execute {
         if (tree !== owner || disposed) return@execute
         val files = try { owner.folders.read(node.file.path) } catch (failure: Exception) {
             log.warn("Could not read worktree folder ${node.file.path}", failure)
@@ -211,6 +291,7 @@ class WorktreeFilesView(private val project: Project, private val roots: () -> L
             owner.update(node, files.orEmpty())
             // An empty root has no row to expand, and new rows stay hidden until it is expanded.
             if (node === owner.root) component.expandPath(javax.swing.tree.TreePath(node))
+            then()
         }, project.disposed)
     }
 
@@ -235,6 +316,7 @@ class WorktreeFilesView(private val project: Project, private val roots: () -> L
 
     private fun close() {
         if (tree == null) return
+        closePicker()
         stopPolling()
         tree = null
         component.model = DefaultTreeModel(null)

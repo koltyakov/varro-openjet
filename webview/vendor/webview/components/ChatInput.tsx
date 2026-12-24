@@ -24,7 +24,12 @@ import { isSameWorkspacePath } from '../../shared/workspace-path';
 import { requestWorkspaceSelection } from '../lib/workspace-selection';
 import { toggleIssuesEnabled } from '../lib/state-attachments';
 import { attachmentDraftKey } from '../lib/input-draft-persistence';
-import type { DroppedFile, DatabaseTableReference, ExtensionMessage } from '../../shared/protocol';
+import type {
+  DroppedFile,
+  DatabaseTableReference,
+  ExtensionMessage,
+  SessionWorkspaceTarget,
+} from '../../shared/protocol';
 import {
   PROBLEMS_REFERENCE,
   problemReferenceMarker,
@@ -60,6 +65,7 @@ import {
   getModelDisplayName,
   toggleCurrentDocumentEnabled,
   getSessionTreeRootId,
+  getOpeningAgentForSession,
   getStoredVariantForModel,
   isSessionCompacting,
   setNativePdfContextFile,
@@ -117,6 +123,7 @@ import { RichComposerArea } from './chat-input/RichComposerArea';
 import { DropOverlay } from './chat-input/DropOverlay';
 import { PendingSteers, QueuedMessages } from './chat-input/QueuedMessages';
 import { BackgroundServices } from './chat-input/BackgroundServices';
+import { SideQuestionRow } from './chat-input/SideQuestionRow';
 import { SessionGoalRow } from './chat-input/SessionGoalRow';
 import { ComposerBlockGroup, type ComposerBlock } from './chat-input/ComposerBlockGroup';
 import { SessionRewindRow } from './chat-input/SessionRewindRow';
@@ -145,7 +152,12 @@ import {
   getAgentBadgeLine,
   getCompletionSelection,
 } from './chat-input/completion';
-import { SIDE_QUESTION_IMAGE_HINT } from './chat/side-question';
+import {
+  holdSideQuestionUndo,
+  parkedSideQuestionView,
+  sideQuestionParkedKey,
+  SIDE_QUESTION_IMAGE_HINT,
+} from './chat/side-question';
 import { readFileAsDataUrl } from './chat-input/drop-paths';
 import { logError } from '../lib/log';
 import {
@@ -155,6 +167,7 @@ import {
   steeringQueuedMessageIds,
 } from './chat-input/queued-steer';
 import { LspPicker } from './LspPicker';
+import { registerFollowupPromptTarget } from '../lib/followup-prompt-target';
 import { ChatTextAnnotation } from './chat-input/ChatTextAnnotation';
 import { McpPicker } from './McpPicker';
 import { ModelPicker } from './ModelPicker';
@@ -186,6 +199,7 @@ import {
   createAttachmentID,
 } from './chat-input/composer-context';
 import { captureEditDraftBackup, normalizeEditFiles } from './chat-input/edit-context';
+import { pendingDraftTarget, pendingStop, preparingPrompt } from '../lib/prompt-admission';
 import type { PasteTransaction } from './chat-input/composer-paste';
 import { createComposerPaste } from './chat-input/composer-paste';
 import { createComposerCommands } from './chat-input/composer-commands';
@@ -249,6 +263,7 @@ export function ChatInput(
   props: {
     newSession?: boolean;
     onBeforeSend?: () => void;
+    onCommandAccepted?: () => void;
     onQuotaResetSection?: (section: QuotaResetSection | null) => void;
   } = {}
 ) {
@@ -317,6 +332,12 @@ export function ChatInput(
     composerEditingMessage()
       ? (editSelectedAgent() ?? composerEditingMessage()?.agent ?? state.selectedAgent)
       : state.selectedAgent;
+  // A chat in another folder takes over the view before its folder is active. Show its agent
+  // without selecting it, so a failed switch leaves the previous chat's choice alone.
+  const toolbarAgent = () =>
+    (!props.newSession && !composerEditingMessage() && state.pendingSessionSelectionId
+      ? getOpeningAgentForSession(state.pendingSessionSelectionId)
+      : null) ?? composerSelectedAgent();
   const [submittingEdit, setSubmittingEdit] = createSignal<MessageEditRequest | null>(null);
   const editReconciliationPending = () => {
     const editing = composerEditingMessage();
@@ -331,6 +352,13 @@ export function ChatInput(
         !getMessageLookup().bySessionId.get(composerSessionId() ?? '')?.length)
   );
   const selectedWorkspacePath = createMemo(() => getComposerWorkspacePath(props.newSession));
+  function getNewSessionWorkspace(): SessionWorkspaceTarget {
+    const selectedPath = selectedWorkspacePath();
+    const { workspaceFolders = [], workspacePath, workspaceDirectory } = state.editorContext;
+    return selectedPath || workspaceFolders.length <= 1
+      ? { scope: 'folder', directory: selectedPath ?? workspacePath }
+      : { scope: 'workspace', directory: workspaceDirectory ?? workspaceFolders[0]?.path ?? null };
+  }
 
   const previousDraftNonempty = untrack(
     () =>
@@ -615,9 +643,18 @@ export function ChatInput(
     attachPlanText,
     captureComposerSnapshot,
     attachChatAnnotation,
+    attachFollowup,
     composerHistory,
     applyComposerHistoryAction,
   } = history;
+  onCleanup(
+    registerFollowupPromptTarget(({ sessionId, action, inline }) => {
+      if (props.newSession || composerSessionId() !== sessionId || composerEditingMessage())
+        return false;
+      attachFollowup(action, inline);
+      return true;
+    })
+  );
 
   const currentModel = createComposerModel({ editSelectedModel, composerEditingMessage });
 
@@ -709,6 +746,7 @@ export function ChatInput(
 
   const commands = createComposerCommands({
     props,
+    getNewSessionWorkspace,
     isPastedPath: history.isPastedPath,
     ownsQueuedMessage,
     setShowBusyMenu,
@@ -1231,7 +1269,8 @@ export function ChatInput(
     if (focusKey === 0) return;
 
     queueMicrotask(() => {
-      if (richEditorRef) {
+      // An open side question covers this composer and answers the request itself.
+      if (richEditorRef && !richEditorRef.closest('.chat-main-column-shell[inert]')) {
         richEditorRef.focus();
         setCaretPosition(inputText().length);
         setIsFocused(true);
@@ -1458,7 +1497,7 @@ export function ChatInput(
     submittingEdit,
     setSubmittingEdit,
     editReconciliationPending,
-    selectedWorkspacePath,
+    getNewSessionWorkspace,
     setHistoryIndex,
     setHistoryDraft,
     pendingTableCount,
@@ -1499,7 +1538,7 @@ export function ChatInput(
 
   const toolbarFitDependencies = createMemo(() => ({
     agents: state.agents.length,
-    selectedAgent: composerSelectedAgent(),
+    selectedAgent: toolbarAgent(),
     modelProvider: currentModel().providerID,
     modelId: currentModel().modelID,
     modelName: currentModel().modelName,
@@ -1590,7 +1629,7 @@ export function ChatInput(
     });
 
   const selectedAgentLabel = () => {
-    const name = composerSelectedAgent();
+    const name = toolbarAgent();
     if (!name) return 'Agent';
     const agent = state.agents.find((a) => a.name === name);
     const label = formatAgentLabel(agent?.name || name);
@@ -1611,17 +1650,17 @@ export function ChatInput(
 
   const isToolbarControlVisible = (control: ToolbarControl) =>
     !isToolbarControlHidden(toolbarCompactMode(), control);
+  const stopping = () => !props.newSession && !!pendingStop(composerSessionId());
+  const busyOrSending = () =>
+    stopping() ||
+    isDisplayBusyWithoutInterruption() ||
+    (props.newSession ? pendingDraftTarget() !== undefined : preparingPrompt(composerSessionId()));
   const showStopButton = createMemo(
-    () =>
-      isDisplayBusyWithoutInterruption() &&
-      isToolbarControlVisible('stop') &&
-      !canSend() &&
-      !isSideQuestionDraft()
+    () => busyOrSending() && isToolbarControlVisible('stop') && !canSend() && !isSideQuestionDraft()
   );
   const showSendControl = createMemo(
     () =>
-      isToolbarControlVisible('send') &&
-      (!isDisplayBusyWithoutInterruption() || canSend() || isSideQuestionDraft())
+      isToolbarControlVisible('send') && (!busyOrSending() || canSend() || isSideQuestionDraft())
   );
 
   createEffect(toolbarFitDependencies, (deps) => {
@@ -1870,7 +1909,44 @@ export function ChatInput(
       <ChangedFilesList onSummaryChange={setChangedFilesSummary} />
     </Show>
   );
+  const parkedSideQuestion = createMemo(() =>
+    showComposerSessionRows() ? (parkedSideQuestionView()?.thread ?? null) : null
+  );
+  const sideQuestionStatus = () => {
+    const thread = parkedSideQuestion();
+    if (!thread || thread.undoSeconds() !== null) return null;
+    if (thread.pending()) return 'running';
+    const unseen = thread.unseen();
+    return unseen === 'answer' ? 'ready' : unseen === 'error' ? 'failed' : null;
+  };
   const composerBlocks: ComposerBlock[] = [
+    {
+      kind: 'side',
+      count: () => (parkedSideQuestion() ? 1 : null),
+      // Only a closed side question counts anything: the seconds left to restore it.
+      countLabel: () => {
+        const seconds = parkedSideQuestion()?.undoSeconds() ?? null;
+        return seconds === null ? null : `${seconds}s`;
+      },
+      status: sideQuestionStatus,
+      tabLabel: () => {
+        const status = sideQuestionStatus();
+        const detail =
+          (parkedSideQuestion()?.undoSeconds() ?? null) !== null
+            ? 'closed'
+            : status === 'ready'
+              ? 'answer ready'
+              : status;
+        return detail ? `Side question, ${detail}` : 'Side question';
+      },
+      selectKey: sideQuestionParkedKey,
+      tabRef: holdSideQuestionUndo,
+      render: () => (
+        <Show when={parkedSideQuestion()}>
+          <SideQuestionRow />
+        </Show>
+      ),
+    },
     {
       kind: 'queue',
       count: queueCount,
@@ -2510,7 +2586,7 @@ export function ChatInput(
             autoApproveJudgeModel={autoApproveJudgeModel()}
             showPermissionPicker={showPermissionModePicker()}
             agents={state.agents}
-            selectedAgent={composerSelectedAgent()}
+            selectedAgent={toolbarAgent()}
             selectedAgentLabel={selectedAgentLabel() ?? ''}
             agentCompacted={isToolbarControlCompacted(toolbarCompactMode(), 'agent')}
             agentFocusIndex={agentFocusIndex()}
@@ -2551,6 +2627,7 @@ export function ChatInput(
             contextCompactDisabled={isComposerBusy() || isSessionCompacting()}
             showAttachmentsControl={isToolbarControlVisible('attachments')}
             showStopButton={showStopButton()}
+            stopping={stopping()}
             showSendControl={showSendControl()}
             showBusySendControls={showBusySendControls()}
             showBusySendOptions={showBusySendOptions()}
@@ -2642,7 +2719,7 @@ export function ChatInput(
           autoApproveJudgeModel={autoApproveJudgeModel()}
           showPermissionPicker={showPermissionModePicker()}
           agents={state.agents}
-          selectedAgent={composerSelectedAgent()}
+          selectedAgent={toolbarAgent()}
           selectedAgentLabel={selectedAgentLabel() ?? ''}
           agentFocusIndex={agentFocusIndex()}
           showAgentPicker={showAgentPicker()}
@@ -2672,6 +2749,7 @@ export function ChatInput(
           contextCompactDisabled={isComposerBusy() || isSessionCompacting()}
           showAttachmentsControl={isToolbarControlVisible('attachments')}
           showStopButton={showStopButton()}
+          stopping={stopping()}
           showSendControl={showSendControl()}
           showBusySendControls={showBusySendControls()}
           showBusySendOptions={showBusySendOptions()}

@@ -4371,7 +4371,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
 
     const nextBottomScrollTop = bottomScrollTop();
     return (
-      nextBottomScrollTop > containerRef.scrollTop + 1 ||
+      getDistanceFromBottom(containerRef) > 1 ||
       (nextBottomScrollTop < lastAutoScrolledBottomScrollTop - 1 &&
         containerRef.scrollTop < lastObservedScrollTop - 1 &&
         Math.abs(containerRef.scrollTop - nextBottomScrollTop) <= 1)
@@ -5460,14 +5460,16 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       // Chromium can round a fractional spring step to a one-pixel gap while the
       // spring is still farther away. Finish it so a later live edit lands immediately.
       const belowBottomTarget =
-        containerRef.scrollTop < currentBottomScrollTop - (bottomFollowMotion.active ? 0 : 1);
+        getDistanceFromBottom(containerRef) > (bottomFollowMotion.active ? 0 : 1);
       const trackGrew = currentHeight > lastAutoScrolledTrackHeight + 1;
-      // Mounted measurements can shrink the provisional tail after the last follow write.
+      // Mounted measurements can shrink the provisional tail after the last follow write, and a
+      // departing composer block can grow the viewport without changing the track.
       // The browser already clamped to the new bottom; settle against that geometry.
       if (
         initialPositioningSessionId() === sessionId &&
         !belowBottomTarget &&
-        currentHeight < lastAutoScrolledTrackHeight - 1 &&
+        (currentHeight < lastAutoScrolledTrackHeight - 1 ||
+          currentBottomScrollTop < lastAutoScrolledBottomScrollTop - 1) &&
         activityExitBottomTarget === null
       ) {
         lastAutoScrolledTrackHeight = currentHeight;
@@ -6381,7 +6383,10 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     cancelDeferredLayoutAnchor(true);
     virtualPlaceholderReleaseBlockedUntil = lastWheelAt + USER_SCROLL_IDLE_MS;
     if (deltaY > 0.5) lastWheelUpAt = Number.NEGATIVE_INFINITY;
-    if (initialScrollRafId) {
+    // A gesture that started in the previous chat keeps reaching this list while its transcript is
+    // still covered. Downward input agrees with initial positioning, and nothing would reschedule
+    // the frame that takes the cover down. Upward input releases the cover below.
+    if (initialScrollRafId && initialPositioningSessionId() !== state.activeSessionId) {
       cancelAnimationFrame(initialScrollRafId);
       initialScrollRafId = 0;
       activeFollowLoopSessionId = null;
@@ -7361,8 +7366,12 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       rememberThinkingReadingAnchor(anchor);
       if (widthResizeActive) {
         publishPendingWidthMeasurements({ preserveVisibleAnchor: false });
+        const resumeFollow = pendingWidthFollowCorrection && autoScroll();
         cancelWidthResize(anchor?.messageId ?? null);
         restoreVisibleScrollAnchor(anchor);
+        // The reflow suspended the follower and its settlement no longer runs to restart it.
+        const sessionId = state.activeSessionId;
+        if (resumeFollow && sessionId) startFollowLoop(sessionId);
       } else {
         setWidthResizePinnedMessageId(anchor?.messageId ?? null);
       }
@@ -8129,7 +8138,14 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   });
 
   createEffect(
-    () => [state.activeSessionId, messages().length, state.messagesLoading] as const,
+    () =>
+      [
+        state.activeSessionId,
+        messages().length,
+        // A pending switch removes the rows even after this session's own load has finished.
+        // Position them once they return, or nothing releases the cover the return puts up.
+        state.messagesLoading || !!state.pendingSessionSelectionId,
+      ] as const,
     ([sessionId, length, loading]) => {
       if (loading) return;
       if (length === 0) {

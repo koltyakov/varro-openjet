@@ -56,6 +56,8 @@ data class RequestOptions(
     val sessionDirectoryFilter: ((String, String?) -> Boolean)? = null,
     /** Optional work that logs its own outcome. Failures are recorded at info, not warn. */
     val quietFailures: Boolean = false,
+    /** V2 calls this at the native admission POST, after session setup and before `/wait`. */
+    val admitPrompt: ((post: () -> Any?) -> Any?)? = null,
 ) {
     fun checkCancelled() {
         if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
