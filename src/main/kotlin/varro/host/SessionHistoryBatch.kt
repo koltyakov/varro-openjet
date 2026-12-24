@@ -15,6 +15,8 @@ import java.util.concurrent.atomic.AtomicLong
 internal data class HistoryStream(
     val directory: String? = null,
     val projectID: String? = null,
+    /** [directory] is another spelling that sessions were saved under, sent as it is. */
+    val exactDirectory: Boolean = false,
     var size: Int = 250,
     var recent: List<String> = emptyList(),
     var done: Boolean = false,
@@ -58,7 +60,7 @@ internal class SessionHistoryBatch(
             val endpoint = if (stream.directory == null) "/experimental/session" else "/session"
             val cursor = stream.recent.lastOrNull()?.let { "&cursor=${URLEncoder.encode(it, Charsets.UTF_8)}" }.orEmpty()
             val path = "$endpoint?roots=true&archived=true&limit=${stream.size}$cursor"
-            val options = options(stream.directory).copy(captureNextCursor = true, sessionProjectID = stream.projectID,
+            val options = options(stream.directory).copy(captureNextCursor = true, sessionProjectID = stream.projectID, exactDirectory = stream.exactDirectory,
                 sessionDirectoriesOnly = filter == null, sessionDirectoryFilter = filter)
             pages++
             val response = try {

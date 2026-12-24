@@ -61,7 +61,7 @@ object ServerEvents {
         "workspace.ready", "workspace.failed", "workspace.status",
         "worktree.ready", "worktree.failed", "worktree.updated",
         "session.next.agent.switched", "session.next.model.switched", "session.next.moved",
-        "session.next.prompted", "session.next.prompt.admitted", "session.next.context.updated",
+        "session.next.prompted", "session.next.prompt.admitted", "session.next.inbox.updated", "session.next.context.updated",
         "session.next.synthetic", "session.next.shell.started", "session.next.shell.ended",
         "session.next.step.started", "session.next.step.ended", "session.next.step.failed",
         "session.next.text.started", "session.next.text.delta", "session.next.text.ended",

@@ -44,8 +44,9 @@ internal object OpenCodeV2SideQuestions {
             add("Do not call any tools and do not take any actions.")
             add("File and line references do not imply file contents. Use only included text or existing conversation context, and do not claim to read files.")
             if (turns.isNotEmpty()) {
-                add("Previous side questions and answers, for context only:")
+                add("This is a follow-up in a side conversation. Its earlier questions and answers, oldest first:")
                 add(Json.stringify(turns))
+                add("These earlier side questions and answers take priority over the main conversation. When the follow-up refers to something said earlier, look for it here first, and use the main conversation only if it is not here.")
                 add("Answer the following follow-up:")
             }
             add("")

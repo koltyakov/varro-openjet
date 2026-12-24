@@ -19,7 +19,10 @@ import { getPresentationPartKey } from './streaming-presentation';
 import { isPlanImplementationMessage } from './plan-actions';
 import { getFollowupActionTitle } from '../../../shared/followups';
 import { getStopProcessActionLabel } from '../../lib/background-process-action';
-import { getFollowupExpansionKey } from '../../lib/tool-call-expansion-state';
+import {
+  getFollowupExpansionKey,
+  getPromptExpansionKey,
+} from '../../lib/tool-call-expansion-state';
 
 export type StreamingLayoutProjection = {
   partId: string | null;
@@ -121,14 +124,20 @@ export function getMessageBlockBoundaryMap(
       const parsed = content ?? parseUserMessageContent(message.parts);
       const hasContent =
         hasUserMessageContent(parsed) || message.info.summary?.diffsOmitted === true;
-      const followup = getFollowupActionTitle(message.info, message.parts) !== null;
+      const followup =
+        !message.info.originSessionID &&
+        getFollowupActionTitle(message.info, message.parts) !== null;
       const expandedFollowup =
         followup && options.expandedActivityGroup(getFollowupExpansionKey(messageId));
+      const origin = message.info.originSessionID ? ':origin' : '';
+      const expandedPrompt =
+        !followup && options.expandedActivityGroup(getPromptExpansionKey(messageId));
       const hasBorder =
         hasContent &&
-        !isPlanImplementationMessage(message.info, message.parts) &&
-        !followup &&
-        getStopProcessActionLabel(message.info, message.parts) === null;
+        (!!origin ||
+          (!isPlanImplementationMessage(message.info, message.parts) &&
+            !followup &&
+            getStopProcessActionLabel(message.info, message.parts) === null));
       const interruptedStart = options.modelChangeMessageIds?.has(messageId) ?? false;
       const interruptedEnd =
         (options.dialogSummaryMessageIds?.has(messageId) ?? false) ||
@@ -136,7 +145,7 @@ export function getMessageBlockBoundaryMap(
       boundaries.set(messageId, {
         startsBordered: hasBorder && !interruptedStart,
         endsBordered: hasBorder && !interruptedEnd,
-        signature: `user:${hasContent ? 'content' : 'empty'}:${hasBorder && !interruptedStart ? 'b' : 'u'}:${hasBorder && !interruptedEnd ? 'b' : 'u'}${expandedFollowup ? ':followup-open' : ''}${parsed.automaticActions.length ? `:${parsed.automaticActions.join('|')}` : ''}`,
+        signature: `user:${hasContent ? 'content' : 'empty'}:${hasBorder && !interruptedStart ? 'b' : 'u'}:${hasBorder && !interruptedEnd ? 'b' : 'u'}${origin}${expandedPrompt ? ':prompt-open' : ''}${expandedFollowup ? ':followup-open' : ''}${parsed.automaticActions.length ? `:${parsed.automaticActions.join('|')}` : ''}`,
       });
       continue;
     }

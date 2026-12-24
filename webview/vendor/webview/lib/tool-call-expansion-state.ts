@@ -62,6 +62,15 @@ export function getFollowupExpansionKey(messageId: string) {
   return `followup:${messageId}`;
 }
 
+export function getPromptExpansionKey(messageId: string) {
+  return `prompt:${messageId}`;
+}
+
+export function isPromptExpanded(messageId: string) {
+  trackMessageBlockExpansionState();
+  return getMessageBlockExpanded(getPromptExpansionKey(messageId)) ?? false;
+}
+
 export function setMessageBlockExpanded(key: string, expanded: boolean) {
   writeEntry(messageBlockExpansionState, key, expanded);
   setMessageBlockExpansionVersion((version) => version + 1);

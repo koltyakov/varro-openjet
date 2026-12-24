@@ -118,3 +118,27 @@ it('accepts the pasted images the host restores for the shared draft and a sessi
   const draftKey = 'varro.inputDraft:["sidebar","/repo","ses_one"]:session';
   expect(parseExtensionMessage({ ...message, draftKey })).toEqual({ ...message, draftKey });
 });
+
+it('accepts the host notice that a hidden view is shown again', () => {
+  expect(parseExtensionMessage({ type: 'view/shown' })).toEqual({ type: 'view/shown' });
+});
+
+it('asks the host to show a sending session, but only the folder for a plain session link', async () => {
+  const requests: unknown[] = [];
+  vi.stubGlobal('window', Object.assign(new EventTarget(), {
+    __sendToExtension: (message: unknown) => { requests.push(message); },
+  }));
+  try {
+    const { client } = await import('../vendor/webview/lib/client');
+    void client.varro.session.openReference('ses_source', { reveal: true }).catch(() => {});
+    void client.varro.session.openReference('ses_source').catch(() => {});
+    await Promise.resolve();
+    // RestProxy.kt reads `reveal` from this body.
+    expect(requests).toMatchObject([
+      { type: 'api/request', payload: { method: 'POST', path: '/varro/session/ses_source/reference', body: { reveal: true } } },
+      { type: 'api/request', payload: { method: 'POST', path: '/varro/session/ses_source/reference' } },
+    ]);
+  } finally {
+    vi.unstubAllGlobals();
+  }
+});

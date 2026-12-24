@@ -4,8 +4,11 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.intellij.openapi.diagnostic.logger
 import varro.protocol.Json
+import varro.protocol.arr
+import varro.protocol.asArrayOrNull
 import varro.protocol.asObjectOrNull
 import varro.protocol.bool
+import varro.protocol.num
 import varro.protocol.obj
 import varro.protocol.str
 import java.io.InputStream
@@ -49,6 +52,10 @@ data class RequestOptions(
     val deadlineNanos: Long? = null,
     /** Local database maintenance must compare and address exact native stored paths. */
     val nativePaths: Boolean = false,
+    /** Send [directory] as spelled instead of resolving symlinks. Responses still use workspace paths. */
+    val exactDirectory: Boolean = false,
+    /** Send the exact directory this session was saved under, which decides its V2 configuration. */
+    val sessionLocation: String? = null,
     val onResponseBytes: ((Int) -> Unit)? = null,
     val sessionProjectID: String? = null,
     /** Discovery must not teach the transport about sessions outside the selected scope. */
@@ -99,16 +106,27 @@ class OpenCodeTransport(
     persistSavedPermissions: (com.google.gson.JsonArray) -> Unit = {},
     canAliasWorkspacePaths: () -> Boolean = { true },
     private val beforeReload: () -> Unit = {},
+    isWorkspaceFolder: (String) -> Boolean = { false },
+    /** Reads session directories saved through a symlink from OpenCode's local database. */
+    private val readSymlinkedDirectories: ((Int) -> Map<String, String>)? = null,
 ) {
     private val log = logger<OpenCodeTransport>()
-    private val pathAliases = OpenCodePathAliases(canAliasWorkspacePaths)
+    private val pathAliases = OpenCodePathAliases(canAliasWorkspacePaths, isWorkspaceFolder = isWorkspaceFolder)
+    private class SavedRead(val apiVersion: Int, val result: CompletableFuture<Void>) {
+        @Volatile var finishedAt: Long? = null
+    }
+    private val savedReadLock = Any()
+    private var savedRead: SavedRead? = null
+    @Volatile private var savedReadFailed = false
+    /** The saved spelling whose location owns a background shell. */
+    private val shellDirectories = ConcurrentHashMap<String, String>()
     @Volatile var apiVersion: Int = 1
         private set
     @Volatile var healthFailure: String? = null
         private set
     @Volatile internal var backgroundJudgeModel: (JsonObject?, RequestOptions) -> JsonObject? = { model, _ -> model }
     @Volatile private var localServerCandidate: Pair<String, Long>? = null
-    private val v2 = OpenCodeV2Adapter(::performRequest,
+    private val v2 = OpenCodeV2Adapter(::requestLocations,
         sessionStateDirectory?.let(::OpenCodeV2SessionState) ?: OpenCodeV2SessionState(),
         BackgroundProcessJudge({ model, options -> backgroundJudgeModel(model, options) }, ::request)::classify,
         ::publishBackgroundStatus, ::sampleShell)
@@ -132,13 +150,20 @@ class OpenCodeTransport(
             addProperty("backgroundServices", v2.backgroundServiceCount(sessionID))
         }
         if (disposed.get() || isDisposing() || apiVersion != 2) return
-        val event = Json.obj("type" to "session.status", "workspaceDirectory" to directory,
-            "properties" to Json.obj("sessionID" to sessionID, "status" to status))
+        val event = Json.obj("type" to "session.status", "workspaceDirectory" to directory?.let(pathAliases::fromServerDirectory),
+            "properties" to Json.obj("sessionID" to sessionID, "status" to status).apply {
+                // The turn's own end event still said busy, so this idle carries its server time.
+                // Without it, views and notifications cannot tell this reply from an earlier one.
+                if (status.str("type") == "idle") v2.executionEndedAt(sessionID)?.let { addProperty("timestamp", it) }
+            })
         ServerEvents.observe(event, pendingAttentionRequests, observedSessionDirectories)
         emitEvent(event)
     }
 
-    fun resetProtocol() { apiVersion = 1; localServerCandidate = null; v2.reset(); savedPermissions.reset() }
+    fun resetProtocol() {
+        apiVersion = 1; localServerCandidate = null; v2.reset(); savedPermissions.reset(); shellDirectories.clear()
+        synchronized(savedReadLock) { savedRead = null }
+    }
 
     private val client: HttpClient = HttpClient.newBuilder()
         .connectTimeout(Duration.ofSeconds(10))
@@ -224,18 +249,205 @@ class OpenCodeTransport(
         if (method.uppercase() !in setOf("GET", "HEAD")) lastMutationAt.set(System.currentTimeMillis())
         try {
             val allowances = savedPermissions.prepare(method.uppercase(), path, body, bounded)
-            val response = if (apiVersion == 2) v2.request(method.uppercase(), path, body,
-                bounded.copy(directory = bounded.directory ?: if (bounded.unscoped) null else workspaceDirectoryForRequest(method, path)))
-            else performRequest(method, path, body, bounded, order)
+            val response = requestSpellings(method.uppercase(), path, body, bounded, order)
             if (allowances.isNotEmpty()) savedPermissions.approved(allowances, bounded)
-            if (apiVersion == 2 && !bounded.nativePaths && !bounded.sessionDirectoriesOnly && bounded.sessionDirectoryFilter == null)
-                observeSessions(method, path, response.data, order)
             runCatching { onRequestSucceeded(method, path) }
                 .onFailure { log.warn("Request observer failed", it) }
             return response
         }
         finally { activeRequestCount.decrementAndGet() }
     }
+
+    private fun requestDirectory(method: String, path: String, body: JsonElement?, options: RequestOptions, order: Long): OpenCodeResponse {
+        if (apiVersion != 2) return performRequest(method, path, body, options, order)
+        val response = v2.request(method, path, body,
+            options.copy(directory = options.directory ?: if (options.unscoped) null else workspaceDirectoryForRequest(method, path)))
+        if (!options.nativePaths && !options.sessionDirectoriesOnly && options.sessionDirectoryFilter == null)
+            observeSessions(method, path, response.data, order)
+        return response
+    }
+
+    /** Resolves [RequestOptions.sessionLocation] and lists a folder's sessions under every saved spelling. */
+    private fun requestSpellings(method: String, path: String, body: JsonElement?, options: RequestOptions, order: Long): OpenCodeResponse {
+        options.sessionLocation?.let { id ->
+            val rest = options.copy(sessionLocation = null)
+            val directory = sessionLocation(id, rest) ?: return requestDirectory(method, path, body, rest, order)
+            return requestDirectory(method, path, body, rest.copy(directory = directory, exactDirectory = true), order)
+        }
+        // Cursors belong to one directory, so callers that page with them name each spelling.
+        if (method != "GET" || path.substringBefore('?') != "/session" || options.exactDirectory || options.nativePaths ||
+            options.captureNextCursor) return requestDirectory(method, path, body, options, order)
+        val directory = requestedDirectory(method, path, options)
+        val saved = if (directory == null || queryValue(path, "scope") == "project" || queryValue(path, "cursor") != null) emptyList()
+            else savedDirectories(directory, options)
+        if (saved.isEmpty()) return requestDirectory(method, path, body, options, order)
+        val lists = mutableListOf(requestDirectory(method, path, body, options, order).data)
+        if (apiVersion == 1) lists.add(scanV1Sessions(path, directory!!, options, order))
+        else saved.mapTo(lists) { spelling ->
+            requestDirectory(method, pathInDirectory(path, spelling), body,
+                options.copy(directory = spelling, exactDirectory = true), order).data
+        }
+        // Each response holds its newest rows, so the merged page has the newest rows of all.
+        val limit = queryValue(path, "limit")?.toIntOrNull()?.takeIf { it > 0 } ?: Int.MAX_VALUE
+        return OpenCodeResponse(Json.array(mergeRows(lists).sortedWith(NEWEST_SESSION_FIRST).take(limit)))
+    }
+
+    /**
+     * V1 resolves symlinks in every directory filter, so no filter matches a saved spelling.
+     * Read the newest sessions of the whole server until enough belong to this folder.
+     */
+    private fun scanV1Sessions(path: String, directory: String, options: RequestOptions, order: Long): JsonElement {
+        val folder = pathAliases.fromServerDirectory(pathAliases.toServerDirectory(directory)!!)
+        val limit = queryValue(path, "limit")?.toIntOrNull()?.takeIf { it > 0 } ?: Int.MAX_VALUE
+        val filters = path.substringAfter('?', "").split('&').filter { pair ->
+            pair.isNotEmpty() && decodeQuery(pair.substringBefore('=')) !in setOf("directory", "limit", "archived")
+        }
+        // `/session` includes archived sessions; this route hides them unless asked.
+        val target = "/experimental/session?" + (filters + listOf("archived=true", "limit=250")).joinToString("&")
+        val found = mutableListOf<JsonElement>()
+        val seen = HashSet<String>()
+        var cursor: String? = null
+        do {
+            options.checkCancelled()
+            val known = seen.size
+            val response = performRequest("GET", target + cursor?.let { "&cursor=${encodeQuery(it)}" }.orEmpty(), null,
+                options.copy(directory = null, unscoped = true, captureNextCursor = true), order)
+            for (row in listRows(response.data)) {
+                val session = row.asObjectOrNull()
+                val id = session.str("id") ?: continue
+                // V2 writes shared session headers, but V1 cannot read their transcripts.
+                if (seen.add(id) && session.str("directory") == folder && session.str("version")?.startsWith("2.") != true) found.add(row)
+            }
+            // The cursor is a time that the next page excludes. Read that millisecond again, because
+            // it can hold more sessions, unless the last page was already nothing but repeats.
+            cursor = response.nextCursor?.let { next ->
+                if (seen.size > known) next.toLongOrNull()?.let { (it + 1).toString() } ?: next else next
+            }
+        } while (cursor != null && found.size < limit)
+        return Json.array(found).also { observeSessions("GET", "/session", it, order) }
+    }
+
+    /** The directory text OpenCode stores for a session, before any path mapping. */
+    private fun sessionLocation(id: String, options: RequestOptions): String? {
+        if (apiVersion != 2 || !pathAliases.enabled()) return null
+        val response = performRequest("GET", "/api/session/${encodeQuery(id)}", null, RequestOptions(unscoped = true, nativePaths = true,
+            isCancelled = options.isCancelled, deadlineNanos = options.deadlineNanos))
+        return response.data.asObjectOrNull().obj("data").obj("location").str("directory")?.takeIf { it.isNotEmpty() }
+            ?: error("OpenCode returned a session without a location")
+    }
+
+    /**
+     * Other spellings of a directory that sessions were saved under, such as `/home/me/app` for
+     * `/var/home/me/app`. Also makes responses report those sessions under the workspace spelling.
+     */
+    internal fun savedDirectories(directory: String, options: RequestOptions = RequestOptions()): List<String> {
+        if (!pathAliases.enabled()) return emptyList()
+        readSymlinkedDirectories?.let { read ->
+            val current = synchronized(savedReadLock) {
+                savedRead?.takeIf { it.apiVersion == apiVersion && it.finishedAt.let { at ->
+                    at == null || System.nanoTime() - at < SAVED_DIRECTORIES_CACHE_NANOS } }
+                    ?: apiVersion.let { version ->
+                        SavedRead(version, CompletableFuture.runAsync({ readSavedDirectories(read, version) }, bodyExecutor)).also { entry ->
+                            entry.result.whenComplete { _, _ -> entry.finishedAt = System.nanoTime() }
+                            savedRead = entry
+                        }
+                    }
+            }
+            while (!current.result.isDone) {
+                options.checkCancelled()
+                if (disposed.get()) throw java.util.concurrent.CancellationException("OpenCode transport disposed")
+                try { current.result.get(100, java.util.concurrent.TimeUnit.MILLISECONDS) }
+                catch (_: java.util.concurrent.TimeoutException) { /* Recheck cancellation and the deadline. */ }
+            }
+        }
+        return pathAliases.savedDirectories(directory)
+    }
+
+    private fun readSavedDirectories(read: (Int) -> Map<String, String>, version: Int) {
+        try {
+            val startedAt = pathAliases.loadedReads
+            pathAliases.replaceSavedDirectories(read(version), startedAt)
+            savedReadFailed = false
+        } catch (failure: Exception) {
+            // Keep the spellings already found. A database that never opens is reported once.
+            if (!savedReadFailed) log.warn("Could not look up symlinked session folders: ${failure.message}")
+            savedReadFailed = true
+        }
+    }
+
+    /**
+     * Resolves the locations V2 has loaded, so sessions saved under another spelling are matched
+     * to their workspace even when the database lookup is stale or failed.
+     */
+    internal fun learnLoadedDirectories(options: RequestOptions = RequestOptions()): List<String> {
+        if (apiVersion != 2 || !pathAliases.enabled()) return emptyList()
+        val response = performRequest("GET", LOADED_LOCATIONS_PATH, null, RequestOptions(unscoped = true,
+            isCancelled = options.isCancelled, deadlineNanos = options.deadlineNanos))
+        val loaded = listRows(response.data).map { location ->
+            location.asObjectOrNull().str("directory")?.takeIf { it.isNotEmpty() }
+                ?: error("OpenCode returned an invalid loaded location list")
+        }
+        val resolved = RealPaths.resolve(loaded, options::checkCancelled)
+        pathAliases.replaceLoadedDirectories(loaded.associateWith { resolved[it] })
+        return loaded
+    }
+
+    /**
+     * Other spellings of a directory that V2 has loaded. Pending requests and shells live in
+     * memory, so an unloaded spelling has none, and asking would start its plugins and MCP servers.
+     */
+    private fun loadedSpellings(directory: String, options: RequestOptions): List<String> {
+        val loaded = learnLoadedDirectories(options)
+        val spellings = pathAliases.savedDirectories(directory).toSet()
+        return loaded.filter { it in spellings }.distinct()
+    }
+
+    private fun readSavedShells(directory: String, options: RequestOptions): List<JsonElement> =
+        loadedSpellings(directory, options).flatMap { spelling ->
+            val response = performRequest("GET", "/api/shell?location%5Bdirectory%5D=${encodeQuery(spelling)}", null,
+                RequestOptions(directory = spelling, exactDirectory = true, isCancelled = options.isCancelled, deadlineNanos = options.deadlineNanos))
+            listRows(response.data).onEach { row -> row.asObjectOrNull().str("id")?.let { shellDirectories[it] = spelling } }
+        }
+
+    /** V2 keeps pending requests and shells in memory, separately for each directory spelling. */
+    private fun requestLocations(method: String, path: String, body: JsonElement?, options: RequestOptions): OpenCodeResponse {
+        fun direct() = performRequest(method, path, body, options)
+        val route = path.substringBefore('?')
+        val pending = method == "GET" && route in PENDING_REQUEST_PATHS
+        val shell = SHELL_ROUTE.find(route)
+        if (apiVersion != 2 || options.exactDirectory || options.nativePaths || !pending && shell == null || !pathAliases.enabled()) return direct()
+        val directory = requestedDirectory(method, path, options) ?: return direct()
+        fun send(spelling: String) = performRequest(method, pathInDirectory(path, spelling), body,
+            options.copy(directory = spelling, exactDirectory = true))
+        if (shell == null) {
+            val response = direct()
+            val others = loadedSpellings(directory, options).map { send(it).data }
+            return if (others.isEmpty()) response else withRows(response, others)
+        }
+        val id = shell.groupValues[1].takeIf { it.isNotEmpty() }?.let(::decodeQuery)
+        // Shells belong to saved sessions, so the database is enough to rule out other spellings.
+        // Pending requests must not depend on it: an omission reads as a resolved prompt.
+        if ((id == null || !shellDirectories.containsKey(id)) && savedDirectories(directory, options).isEmpty()) return direct()
+        if (id != null) {
+            if (!shellDirectories.containsKey(id)) readSavedShells(directory, options)
+            val owner = shellDirectories[id] ?: return direct()
+            return send(owner).also { if (method == "DELETE") shellDirectories.remove(id) }
+        }
+        if (method != "GET") return direct()
+        val response = direct()
+        val saved = readSavedShells(directory, options)
+        return if (saved.isEmpty()) response else withRows(response, listOf(Json.array(saved)))
+    }
+
+    private fun withRows(response: OpenCodeResponse, others: List<JsonElement?>): OpenCodeResponse {
+        val merged = Json.array(mergeRows(listOf(response.data) + others))
+        val record = response.data.asObjectOrNull() ?: return response.copy(data = merged)
+        return response.copy(data = JsonObject().apply { record.entrySet().forEach { add(it.key, it.value) }; add("data", merged) })
+    }
+
+    private fun requestedDirectory(method: String, path: String, options: RequestOptions): String? =
+        queryValue(path, "location[directory]") ?: queryValue(path, "directory")
+            ?: if (options.unscoped) null else options.directory ?: workspaceDirectoryForRequest(method, path)
 
     private fun performRequest(method: String, path: String, body: JsonElement?, options: RequestOptions, order: Long = ReadOrder.next()): OpenCodeResponse {
         val timeoutMs = if (method == "POST" && SESSION_GENERATE_ROUTE.matches(path.substringBefore('?')))
@@ -257,8 +469,9 @@ class OpenCodeTransport(
         } else {
             options.directory ?: workspaceDirectoryForRequest(method, path)
         }
-        val scoped = OpenCodeRequestScope.scope(getUrl(), if (options.nativePaths) path else pathAliases.toServerRequestPath(path),
-            if (options.nativePaths) directory else pathAliases.toServerDirectory(directory), legacyDirectoryDecoding = apiVersion == 1)
+        val asSpelled = options.nativePaths || options.exactDirectory
+        val scoped = OpenCodeRequestScope.scope(getUrl(), if (asSpelled) path else pathAliases.toServerRequestPath(path),
+            if (asSpelled) directory else pathAliases.toServerDirectory(directory), legacyDirectoryDecoding = apiVersion == 1)
 
         val normalizedMethod = method.uppercase()
         val builder = HttpRequest.newBuilder(URI.create(scoped.url))
@@ -323,7 +536,9 @@ class OpenCodeTransport(
             }
         }
         checkActive()
-        val data = Json.parseOrNull(text).let { if (options.nativePaths) it else pathAliases.fromServer(it) }
+        // Loaded locations are keyed by OpenCode's spelling; merging two would hide one.
+        val rawPaths = options.nativePaths || path.substringBefore('?') == LOADED_LOCATIONS_PATH
+        val data = Json.parseOrNull(text).let { if (rawPaths) it else pathAliases.fromServer(it) }
 
         if (response.statusCode() !in 200..299) {
             throw OpenCodeRequestException(
@@ -730,12 +945,13 @@ class OpenCodeTransport(
     fun pendingAttentionSessionId(requestId: String): String? = pendingAttentionRequests[requestId]
 
     fun pendingAttentionDirectory(requestId: String): String? =
-        pendingAttentionRequests[requestId]?.let { observedSessionDirectories[it] }
+        pendingAttentionRequests[requestId]?.let(::observedSessionDirectory)
 
-    fun observedSessionDirectories(): Map<String, String> = observedSessionDirectories.toMap()
+    // Mapped on read, because a session can be observed before its saved spelling is known.
+    fun observedSessionDirectories(): Map<String, String> = observedSessionDirectories.mapValues { pathAliases.fromServerDirectory(it.value) }
 
     /** One session's observed directory, without copying the whole map. */
-    fun observedSessionDirectory(sessionId: String): String? = observedSessionDirectories[sessionId]
+    fun observedSessionDirectory(sessionId: String): String? = observedSessionDirectories[sessionId]?.let(pathAliases::fromServerDirectory)
 
     fun abortRequests() {
         inFlight.forEach { it.cancel(true) }
@@ -786,6 +1002,40 @@ class OpenCodeTransport(
 
         const val RESPONSE_MAX_BYTES = 16L * 1024 * 1024
         const val MAX_SERVER_EVENT_ID_LENGTH = 512
+
+        private val SAVED_DIRECTORIES_CACHE_NANOS = java.util.concurrent.TimeUnit.SECONDS.toNanos(30)
+        // V2 keeps these in memory, separately for each directory spelling. V1 resolves symlinks first.
+        private val PENDING_REQUEST_PATHS = setOf("/api/permission/request", "/api/form")
+        private val SHELL_ROUTE = Regex("^/api/shell(?:/([^/]+)|$)")
+        private const val LOADED_LOCATIONS_PATH = "/api/debug/location"
+
+        /** OpenCode's own order: newest first, then the highest ID. */
+        private val NEWEST_SESSION_FIRST = compareByDescending<JsonElement> { row ->
+            row.asObjectOrNull().obj("time").let { it.num("updated") ?: it.num("created") } ?: 0.0
+        }.thenByDescending { it.asObjectOrNull().str("id").orEmpty() }
+
+        private fun listRows(value: JsonElement?): List<JsonElement> =
+            (value.asArrayOrNull() ?: value.asObjectOrNull().arr("data"))?.toList() ?: error("Malformed OpenCode list response")
+
+        /** Joins lists read from several spellings of one directory; the first copy of an ID wins. */
+        private fun mergeRows(responses: List<JsonElement?>): List<JsonElement> {
+            val seen = HashSet<JsonElement>()
+            return responses.flatMap(::listRows).filter { row -> row.asObjectOrNull()?.get("id")?.let(seen::add) ?: true }
+        }
+
+        private fun decodeQuery(value: String): String = java.net.URLDecoder.decode(value.replace("+", "%20"), Charsets.UTF_8)
+        private fun encodeQuery(value: String): String = java.net.URLEncoder.encode(value, Charsets.UTF_8).replace("+", "%20")
+
+        private fun queryValue(path: String, key: String): String? = path.substringAfter('?', "").split('&')
+            .firstOrNull { it.isNotEmpty() && decodeQuery(it.substringBefore('=')) == key }?.let { decodeQuery(it.substringAfter('=', "")) }
+
+        private fun pathInDirectory(path: String, directory: String): String {
+            if ('?' !in path) return path
+            return path.substringBefore('?') + "?" + path.substringAfter('?').split('&').joinToString("&") { pair ->
+                val key = pair.substringBefore('=')
+                if (decodeQuery(key) in setOf("directory", "location[directory]")) "$key=${encodeQuery(directory)}" else pair
+            }
+        }
 
         private const val HEALTH_TIMEOUT_MS = 2_000L
         private const val REQUEST_TIMEOUT_MS = 30_000L

@@ -44,6 +44,20 @@ class OpenCodeV2SideQuestionsTest {
         assertEquals(listOf("GET /api/session/ses_side", "POST /api/session/ses_side/generate"), calls)
     }
 
+    @Test fun `earlier side questions come before the main conversation only in follow-ups`() {
+        val prompts = mutableListOf<String>()
+        val native = adapter { _, path, body, _ ->
+            if (path.endsWith("/generate")) { prompts += body.asObjectOrNull().str("prompt")!!; Json.obj("text" to "Answer") }
+            else Json.obj("id" to "ses_side", "location" to Json.obj("directory" to "/repo"))
+        }
+        fun ask(body: JsonElement) = native.request("POST", "/session/ses_side/side-question", body, RequestOptions(directory = "/repo"))
+        ask(Json.obj("question" to "Why?"))
+        ask(Json.obj("question" to "And before that?", "history" to listOf(Json.obj("question" to "Why?", "answer" to "Because"))))
+        val priority = "take priority over the main conversation"
+        assertFalse(prompts[0].contains(priority)); assertTrue(prompts[1].contains(priority))
+        assertTrue(prompts.none { it.contains("for context only") })
+    }
+
     @Test fun `invalid questions history and aggregate context fail before wire requests`() {
         val native = adapter { _, _, _, _ -> error("Invalid input must not reach the server") }
         val turn = Json.obj("question" to "Why?", "answer" to "Because")

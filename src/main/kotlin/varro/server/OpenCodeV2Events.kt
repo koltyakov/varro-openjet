@@ -69,7 +69,16 @@ internal object OpenCodeV2Events {
             "form.created" -> return data.obj("form")?.takeIf { it.str("sessionID") != "global" }?.let { listOf(emit("question.asked", OpenCodeV2Projection.form(it))) }.orEmpty()
             "form.replied", "form.cancelled" -> return if (sessionID == "global") emptyList() else listOf(emit(if (type == "form.replied") "question.replied" else "question.rejected",
                 Json.obj("sessionID" to data.get("sessionID"), "requestID" to data.get("id"))))
-            "session.inbox.enqueued", "session.inbox.delivered" -> return listOf(emit(if (type.endsWith("enqueued")) "session.next.prompt.admitted" else "session.next.prompted", properties.apply { add("messageID", data.get("inboxID")) }))
+            "session.inbox.enqueued" -> return listOf(emit("session.next.prompt.admitted", properties.apply {
+                val item = data.obj("item")
+                if (item.str("type") == "user") OpenCodeV2Projection.promptOrigin(item.obj("payload").obj("metadata"), sessionID)
+                    ?.let { addProperty("originSessionID", it) }
+                add("messageID", data.get("inboxID"))
+            }))
+            "session.inbox.delivered" -> return listOf(emit("session.next.prompted", properties.apply { add("messageID", data.get("inboxID")) }))
+            // Another client can remove a waiting message or change when it is delivered.
+            "session.inbox.cancelled", "session.inbox.delivery.changed" ->
+                return listOf(emit("session.next.inbox.updated", Json.obj("sessionID" to sessionID, "messageID" to data.get("inboxID"))))
             "session.skill.activated" -> return listOf(emit("session.next.synthetic"))
             "session.shell.started", "session.shell.ended" -> return next(properties.apply { add("callID", data.obj("shell")?.get("id")); add("output", data.obj("output")?.get("output")) })
             "session.agent.selected" -> return listOf(emit("session.next.agent.switched"))

@@ -106,6 +106,10 @@ internal object OpenCodeV2Projection {
     fun transcript(message: JsonObject) = message.str("type") in setOf("user", "synthetic", "assistant", "compaction", "skill", "shell") ||
         (message.str("type") == "idle" && message.str("outcome") in setOf("failed", "interrupted"))
 
+    /** The session that sent a prompt to [sessionID], when an agent there sent it instead of the user. */
+    fun promptOrigin(metadata: JsonObject?, sessionID: String): String? = metadata.obj("sessionOrigin").str("sessionID")
+        ?.takeIf { it != sessionID && Regex("ses_[A-Za-z0-9_-]+").matches(it) }
+
     fun goalKickoff(message: JsonObject?) = message.obj("metadata").str("source") == "goal" && !message.str("description").isNullOrEmpty()
 
     fun userPrompt(message: JsonObject) = message.str("type") == "user" || message.str("type") == "synthetic" && goalKickoff(message)
@@ -209,6 +213,7 @@ internal object OpenCodeV2Projection {
         } else {
             info.add("model", Json.obj("providerID" to model.str("providerID").orEmpty(), "modelID" to model.str("id").orEmpty(), "variant" to model?.get("variant")))
             if (type == "user") {
+                promptOrigin(value.obj("metadata"), sessionID)?.let { info.addProperty("originSessionID", it) }
                 varro.protocol.Followups.title(value.obj("metadata").str("varroFollowupTitle"))?.let { info.addProperty("followupTitle", it) }
                 value.obj("metadata").str("varroDelivery")?.takeIf { it == "steer" || it == "queue" }?.let {
                     info.addProperty("delivery", it)

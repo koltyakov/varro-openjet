@@ -245,8 +245,12 @@ internal class AttentionNotifications(
     private fun idleAt(sessionId: String, timestamp: Long) {
         if (sessionId !in runs) return
         val previous = completions[sessionId]
-        if (previous?.completedAt != null) return
-        completions[sessionId] = Completion(previous?.messageId, timestamp, previous?.observedAt ?: now())
+        if (previous?.completedAt != null) {
+            if (timestamp <= previous.completedAt) return
+            // Background work can start another turn without a prompt. Its finish is a new completion.
+            finished.remove(sessionId)
+        }
+        completions[sessionId] = Completion(previous?.messageId, timestamp, previous?.observedAt?.takeIf { previous.completedAt == null } ?: now())
         if (completions.size > 4096) completions.remove(completions.keys.first())
     }
 

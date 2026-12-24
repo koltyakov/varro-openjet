@@ -62,6 +62,52 @@ class OpenCodeV2SyncTest {
         }
     }
 
+    @Test fun `prompts from another session keep their sender while waiting and in history`() {
+        fun metadata(id: Any?) = Json.obj("sessionOrigin" to Json.obj("sessionID" to id))
+        fun prompt(metadata: JsonObject) = Json.obj("id" to "msg_steer", "type" to "user", "text" to "Focus on the adapter",
+            "time" to Json.obj("created" to 3), "metadata" to metadata)
+        fun admitted(type: String, metadata: JsonObject) = OpenCodeV2Events.project(Json.obj("type" to "session.inbox.enqueued", "data" to Json.obj(
+            "sessionID" to "ses_one", "inboxID" to "msg_steer", "item" to Json.obj("type" to type, "payload" to Json.obj("metadata" to metadata)))), Json.obj())
+            .single().also { assertEquals("session.next.prompt.admitted", it.str("type")) }.obj("properties")
+        assertEquals("ses_source", admitted("user", metadata("ses_source")).str("originSessionID"))
+        assertEquals("msg_steer", admitted("user", metadata("ses_source")).str("messageID"))
+        assertFalse(admitted("synthetic", metadata("ses_source"))!!.has("originSessionID"))
+
+        val native = adapter { _, path, _ -> Json.obj("data" to if (!path.endsWith("/inbox")) emptyList<Any>() else listOf(Json.obj(
+            "id" to "msg_steer", "sessionID" to "ses_one", "type" to "user", "delivery" to "steer", "time" to Json.obj("created" to 3),
+            "payload" to Json.obj("text" to "Focus on the adapter", "metadata" to metadata("ses_source"))))) }
+        val waiting = native.request("GET", "/session/ses_one/message", null, RequestOptions()).data.asArrayOrNull()!!.single().asObjectOrNull().obj("info")
+        assertEquals("ses_source", waiting.str("originSessionID")); assertEquals("steer", waiting.str("pendingDelivery"))
+        val delivered = OpenCodeV2Projection.message(prompt(metadata("ses_source")), "ses_one").obj("info")
+        assertEquals("ses_source", delivered.str("originSessionID")); assertFalse(delivered!!.has("pendingDelivery"))
+
+        // Only OpenCode's own metadata counts, and a session cannot name itself.
+        for (id in listOf(null, "ses_one", "ses_bad/path", 123)) {
+            assertFalse("$id", OpenCodeV2Projection.message(prompt(metadata(id)), "ses_one").obj("info")!!.has("originSessionID"))
+            assertFalse("$id", admitted("user", metadata(id))!!.has("originSessionID"))
+        }
+    }
+
+    @Test fun `a waiting message changed by another client reaches the view`() {
+        for (type in listOf("session.inbox.cancelled", "session.inbox.delivery.changed")) {
+            val event = OpenCodeV2Events.project(Json.obj("type" to type, "data" to Json.obj("sessionID" to "ses_one", "inboxID" to "msg_steer")), Json.obj()).single()
+            assertEquals("session.next.inbox.updated", event.str("type"))
+            assertEquals(Json.obj("sessionID" to "ses_one", "messageID" to "msg_steer"), event.obj("properties"))
+            assertNotNull(ServerEvents.parse(event))
+        }
+    }
+
+    @Test fun `a finished turn keeps its server time until another turn starts`() {
+        val native = adapter { method, path, _ -> error("Unexpected $method $path") }
+        fun execution(state: String, at: Long) = native.events(Json.obj("type" to "session.execution.$state", "created" to at, "data" to Json.obj("sessionID" to "ses_one")))
+        assertNull(native.executionEndedAt("ses_one"))
+        execution("started", 1000); assertNull(native.executionEndedAt("ses_one"))
+        execution("succeeded", 2000); assertEquals(2000L, native.executionEndedAt("ses_one"))
+        assertNull(native.executionEndedAt("ses_two"))
+        execution("started", 3000); assertNull(native.executionEndedAt("ses_one"))
+        execution("interrupted", 4000); assertNull(native.executionEndedAt("ses_one"))
+    }
+
     @Test fun `native parent identity overrides stale compatibility annotations`() {
         val state = OpenCodeV2SessionState(temporary.newFolder().toPath())
         state.update("child", Json.obj("parentID" to "stale-parent"))

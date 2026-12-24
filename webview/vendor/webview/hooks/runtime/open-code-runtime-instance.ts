@@ -52,7 +52,11 @@ import {
 import { uiStore } from '../../lib/stores/ui-store';
 import { toApprovedPermissionReference, toPlainJudgeModel } from '../../lib/judge-request';
 import { resetMessageEditState } from '../../lib/message-edit-state';
-import { collectSteeringMessages } from '../../lib/message-steering';
+import {
+  setMissedTranscriptPending,
+  shouldRemovePermissionGroup,
+} from '../../lib/message-list-layout';
+import { collectSteeringMessages, isDeliveredLocalPrompt } from '../../lib/message-steering';
 import { isWorkspaceDirectoryText } from '../../lib/part-utils';
 import { parseSkillAttachment } from '../../lib/skill-reference';
 import { resolveTaskSessionId } from '../../lib/task-session';
@@ -117,6 +121,7 @@ import {
 import {
   createStateBoundDataLoaderOperations,
   hydrateSessionStatusesWithDependencies,
+  type SessionLoadOptions,
 } from '../data-loaders';
 import {
   createMountBridgeOperations,
@@ -169,6 +174,7 @@ import {
   ensureSessionPermissionWithDependencies,
   SessionSendOperations,
   type QueuedAttachmentSnapshot,
+  type UnconfirmedPromptHandler,
 } from '../session/session-send';
 import { SessionStatusOperations } from '../session/session-status';
 import { resolveMessagesSelectedModel, SessionSyncOperations } from '../session/session-sync';
@@ -207,6 +213,8 @@ export type SendMessageOptions = {
   detachComposer?: boolean;
   onBlockedByEarlierSend?: (unsent: readonly string[]) => void;
   onStopped?: () => void;
+  onUnconfirmed?: UnconfirmedPromptHandler;
+  wasAdmitted?: () => Promise<boolean>;
   onOptimisticPublish?: () => void;
   validateBeforeSend?: () => Promise<boolean>;
 };
@@ -216,6 +224,7 @@ export type EditMessageOptions = {
   queuedAttachments?: QueuedAttachmentSnapshot;
   selectedModel?: SelectedModel;
   selectedAgent?: string;
+  onUnconfirmed?: UnconfirmedPromptHandler;
   onOptimisticPublish?: () => void;
 };
 
@@ -248,7 +257,7 @@ export interface OpenCodeRuntime {
   restoreSession(rootID: string): Promise<void>;
   deleteSessionPermanently(rootID: string): Promise<void>;
   emptyRecycleBin(entries: readonly RecycleBinEntry[]): Promise<void>;
-  reloadSessions(options?: { fresh?: boolean }): Promise<void>;
+  reloadSessions(options?: SessionLoadOptions): Promise<void>;
   loadMoreSessions(): Promise<void>;
   sendMessage(text: string, options?: SendMessageOptions): Promise<boolean>;
   retryMessage(messageId: string, sessionId?: string | null): Promise<void>;
@@ -344,6 +353,8 @@ type PermissionJudgeAttempt = {
   automationLease?: number;
   decisionTurnMessageId?: string;
   status: 'judging' | 'visible' | 'responded';
+  /** A manual reply is in flight. A snapshot that still lists the request keeps its prompt. */
+  replying?: boolean;
   countedInFlight: boolean;
   promise: Promise<void>;
 };
@@ -439,6 +450,7 @@ function clearReviewingAutoApproveActivity(permission: Pick<Permission, 'id' | '
 }
 
 const FULL_ACCESS_REPLY_RETRY_DELAYS_MS = [1_000, 4_000, 15_000] as const;
+const MISSED_TRANSCRIPT_RETRY_DELAYS_MS = [1_000, 4_000, 15_000] as const;
 const RESOLVED_FULL_ACCESS_REPLY_LIMIT = 500;
 
 function showPermissionAfterJudge(
@@ -944,8 +956,7 @@ const promptHistoryPageLoads = new Map<
 
 function hasPreviewablePromptContent(entry: MessageEntry, steeringIds: ReadonlySet<string>) {
   if (
-    entry.info.role !== 'user' ||
-    entry.info.pendingDelivery ||
+    !isDeliveredLocalPrompt(entry.info) ||
     steeringIds.has(entry.info.id) ||
     getFollowupActionTitle(entry.info, entry.parts) !== null
   ) {
@@ -1333,6 +1344,9 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     }
   }
   const permissionJudgeAttempts = new Map<string, PermissionJudgeAttempt>();
+  // `always` hides a whole group after one confirmation. The other members stay here until
+  // OpenCode confirms or omits them, so one it left pending can be shown again.
+  const unconfirmedGroupPeers = new Map<string, Permission>();
   const pendingPermissionSnapshot = new Map<string, Permission>();
   // Full access keeps a failed automatic reply hidden while its rules settle, then retries it
   // through fresh pending snapshots and reveals it after the final retry.
@@ -1382,6 +1396,12 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
   const statusSnapshotStartedAt = new WeakMap<Record<string, SessionStatus>, number>();
   const statusSnapshots = createSessionStatusSnapshotCoordinator(() => client.session.status());
   const messageSyncGenerations = createPerSessionMessageSyncGenerations();
+  type MissedTranscript = {
+    sessionId: string;
+    failures: number;
+    retryTimer?: ReturnType<typeof setTimeout>;
+  };
+  let missedTranscript: MissedTranscript | null = null;
   // Diagnostics only: why the running message-history request for each session was made.
   const activeMessageSyncReasons = new Map<string, readonly string[]>();
   const sessionMessageSyncCoordinator = createSessionMessageSyncCoordinator((sessionId, reasons) =>
@@ -1538,6 +1558,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
         syncSession: sessionSyncOperations.syncSession,
         syncSessionMessages: (sessionId) => syncSessionMessages(sessionId),
         noteMessageSyncReason: sessionMessageSyncCoordinator.noteReason,
+        expectMissedTranscript,
       },
       repairSessionTitle,
       userMessageUpdated: recordPermissionDecisionTurn,
@@ -1703,6 +1724,10 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
             logError('permission.actionable', err)
           );
         },
+        viewShown: () => {
+          const sessionId = appStore.state.activeSessionId;
+          if (sessionId) syncMissedTranscript(sessionId);
+        },
         queueInterruptedSessionRecovery: (claimId, sessionIds) =>
           connectionBootstrapOperations.queueInterruptedSessionRecovery(claimId, sessionIds),
       });
@@ -1777,11 +1802,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
         recheckSessionStatus: (sessionId) => {
           void recheckSessionStatus(sessionId);
         },
-        syncSessionMessages: (sessionId) => {
-          void syncSessionMessages(sessionId, 'visibility').catch((err) =>
-            logError('visibilitySessionSync', err)
-          );
-        },
+        syncSessionMessages: syncMissedTranscript,
         refreshProviders: () => {
           void refreshRoutingState();
         },
@@ -2044,6 +2065,9 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       for (const [id, permission] of pendingPermissionSnapshot) {
         if (resolvedByOmission(permission)) pendingPermissionSnapshot.delete(id);
       }
+      for (const [id, permission] of unconfirmedGroupPeers) {
+        if (resolvedByOmission(permission)) unconfirmedGroupPeers.delete(id);
+      }
       const skippedRetries: Permission[] = [];
       for (const [id, retry] of fullAccessReplyRetries) {
         if (pendingPermissionIds.has(id) || reconciliation.changedPermissionIds.has(id)) continue;
@@ -2094,6 +2118,16 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
         };
         for (const permission of appStore.state.permissions) retain(permission, false);
         for (const permission of restoredPermissions) retain(permission, true);
+        for (const permission of unconfirmedGroupPeers.values()) {
+          if (
+            !unavailable.has(permission.sessionID) ||
+            // This read began before the group was hidden, so leave the member to a newer one.
+            reconciliation.changedPermissionIds.has(permission.id)
+          )
+            continue;
+          releaseGroupPeer(permission.id);
+          retain(permission, true);
+        }
       }
 
       const respondFull = (permission: Permission) =>
@@ -2121,6 +2155,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       for (const permission of normalizedPendingPermissions) {
         if (!isCurrent()) break;
         if (reconciliation.changedPermissionIds.has(permission.id)) continue;
+        const releasedPeer = releaseGroupPeer(permission.id);
         if (!isPermissionSessionKnown(permission.sessionID)) {
           // Unknown ancestry stays actionable while its read-only classification
           // continues. Never infer an automatic mode to make startup faster.
@@ -2182,7 +2217,10 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
               isEditorCandidate(permission.type, appStore.state.editorMcpName)))
         ) {
           const attempt = permissionJudgeAttempts.get(permission.id);
-          if (attempt?.status === 'visible') visiblePermissions.push(attempt.permission);
+          if (attempt && releasedPeer)
+            postMessage({ type: 'permission/reveal', payload: { permissionId: permission.id } });
+          if (attempt && (attempt.status === 'visible' || attempt.replying))
+            visiblePermissions.push(attempt.permission);
           else pendingPermissionHandlers.push(judgeAndRespondPermission(permission));
           continue;
         }
@@ -2215,6 +2253,11 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
             permissionsStore.addPermission(permission);
             postMessage({ type: 'permission/reveal', payload: { permissionId: permission.id } });
           }
+        }
+        for (const id of unconfirmedGroupPeers.keys()) {
+          const permission = releaseGroupPeer(id)!;
+          permissionsStore.addPermission(permission);
+          postMessage({ type: 'permission/reveal', payload: { permissionId: id } });
         }
       }
       throw err;
@@ -2584,7 +2627,37 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     }, delay);
   }
 
+  /** Call before `always` removes a group, while its current members are still known. */
+  function holdGroupPeers(permissionId: string) {
+    for (const permission of appStore.state.permissions) {
+      const members = permissionsStore.getPermissionGroupMembers(permission);
+      if (!members.some((member) => member.id === permissionId)) continue;
+      for (const member of members) {
+        // Replies handled in the same batch may still appear in the group.
+        if (member.id === permissionId || resolvedFullAccessReplies.has(member.id)) continue;
+        unconfirmedGroupPeers.set(member.id, {
+          ...permission,
+          ...member,
+          groupMembers: undefined,
+          duplicateIDs: undefined,
+        });
+      }
+    }
+  }
+
+  /** Makes a held request actionable again and returns it. */
+  function releaseGroupPeer(permissionId: string): Permission | undefined {
+    const permission = unconfirmedGroupPeers.get(permissionId);
+    if (!permission) return undefined;
+    unconfirmedGroupPeers.delete(permissionId);
+    const attempt = permissionJudgeAttempts.get(permissionId);
+    if (attempt) attempt.status = 'visible';
+    return permission;
+  }
+
   function markPermissionJudgeResponded(permissionId: string) {
+    if (shouldRemovePermissionGroup(permissionId, false)) holdGroupPeers(permissionId);
+    unconfirmedGroupPeers.delete(permissionId);
     clearFullAccessReplyRetry(permissionId);
     resolvedFullAccessReplies.add(permissionId);
     if (resolvedFullAccessReplies.size > RESOLVED_FULL_ACCESS_REPLY_LIMIT) {
@@ -2595,6 +2668,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     const attempt = permissionJudgeAttempts.get(permissionId);
     if (!attempt) return;
     attempt.status = 'responded';
+    attempt.replying = false;
     finishPermissionJudgeAttempt(attempt);
     clearReviewingAutoApproveActivity(attempt.permission);
   }
@@ -2810,6 +2884,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     statusSnapshots.clear();
     messageSyncGenerations.clear();
     sessionMessageSyncCoordinator.clear();
+    clearTimeout(missedTranscript?.retryTimer);
     sessionMcpOperations.invalidate();
     pendingAbortRetryAttempts.clear();
     stuckSessionTimers.clear();
@@ -2825,6 +2900,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       clearReviewingAutoApproveActivity(attempt.permission);
     }
     permissionJudgeAttempts.clear();
+    unconfirmedGroupPeers.clear();
     pendingPermissionSnapshot.clear();
     for (const permissionId of fullAccessReplyRetries.keys()) {
       clearFullAccessReplyRetry(permissionId);
@@ -3306,10 +3382,12 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       queuedAttachments,
       selectedModel,
       selectedAgent,
-      messageId
+      messageId,
+      onUnconfirmed
     ) =>
       sessionSendOperations.prepareSendMessage(text, {
         messageId,
+        onUnconfirmed,
         targetSessionId: sessionId,
         queuedAttachments,
         selectedModel,
@@ -3404,7 +3482,10 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
           });
     },
     canAutomatePermissions: () => permissionAutomationOwner,
-    removePermission: permissionsStore.removePermission,
+    removePermission: (permissionId, options) => {
+      if (options?.removeGroup) holdGroupPeers(permissionId);
+      permissionsStore.removePermission(permissionId, options);
+    },
     setError: uiStore.setError,
     replyQuestion: (requestId, answers) => client.question.reply(requestId, answers),
     beginQuestionResponse: permissionsStore.beginQuestionResponse,
@@ -3679,11 +3760,73 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     return selected;
   }
 
-  function runSessionMessageSync(sessionId: string, reasons: readonly string[]): Promise<boolean> {
+  async function runSessionMessageSync(
+    sessionId: string,
+    reasons: readonly string[]
+  ): Promise<boolean> {
     activeMessageSyncReasons.set(sessionId, reasons);
-    return messageSyncGenerations.run(sessionId, (token) =>
-      sessionSyncOperations.syncSessionMessages(sessionId, token)
+    const missed = missedTranscript?.sessionId === sessionId ? missedTranscript : null;
+    let applied: boolean;
+    try {
+      applied = await messageSyncGenerations.run(sessionId, (token) =>
+        sessionSyncOperations.syncSessionMessages(sessionId, token)
+      );
+    } catch (err) {
+      if (missed) retryFailedMissedTranscript(missed);
+      throw err;
+    }
+    if (!missed || missed !== missedTranscript) return applied;
+    if (applied) {
+      clearTimeout(missed.retryTimer);
+      missedTranscript = null;
+      // Render the missed output while it still counts as missed.
+      flush();
+      setMissedTranscriptPending(sessionId, false);
+    } else {
+      // A new message discarded this reply. Each discard needs another event, so this cannot spin.
+      requestMissedTranscript(missed);
+    }
+    return applied;
+  }
+
+  /**
+   * Over a slow or replaced connection, output missed while away arrives well after the view is back
+   * on screen. Only a transcript requested from here on includes all of it, so a failed, discarded,
+   * or older request leaves the expectation in place and another request follows.
+   */
+  function expectMissedTranscript(sessionId: string) {
+    clearTimeout(missedTranscript?.retryTimer);
+    missedTranscript = { sessionId, failures: 0 };
+    setMissedTranscriptPending(sessionId, true);
+  }
+
+  function syncMissedTranscript(sessionId: string) {
+    expectMissedTranscript(sessionId);
+    void syncSessionMessages(sessionId, 'visibility').catch((err) =>
+      logError('visibilitySessionSync', err)
     );
+  }
+
+  function requestMissedTranscript(missed: MissedTranscript) {
+    if (
+      !initialized ||
+      missed !== missedTranscript ||
+      missed.sessionId !== appStore.state.activeSessionId
+    )
+      return;
+    void syncSessionMessages(missed.sessionId, 'missed transcript retry').catch((err) =>
+      logError('missedTranscriptSync', err)
+    );
+  }
+
+  /** After the last retry the expectation stays, so any later sync still lands without easing. */
+  function retryFailedMissedTranscript(missed: MissedTranscript) {
+    if (!initialized || missed !== missedTranscript) return;
+    const delay = MISSED_TRANSCRIPT_RETRY_DELAYS_MS[missed.failures];
+    if (delay === undefined) return;
+    missed.failures += 1;
+    clearTimeout(missed.retryTimer);
+    missed.retryTimer = setTimeout(() => requestMissedTranscript(missed), delay);
   }
 
   function takeMessageSyncReasons(sessionId: string): readonly string[] {
@@ -3865,7 +4008,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     await sessionManagementOperations.emptyRecycleBin(entries);
   }
 
-  async function reloadSessions(options?: { fresh?: boolean }) {
+  async function reloadSessions(options?: SessionLoadOptions) {
     await Promise.all([loadSessions(options), loadRecycleBin()]);
   }
 
@@ -4031,36 +4174,62 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
   ) {
     const permission = appStore.state.permissions.find((item) => item.id === permissionId);
     const groupMembers = permission ? permissionsStore.getPermissionGroupMembers(permission) : [];
+    // `once` answers one request. The rest of its group stays pending and must stay actionable.
+    const answeredMembers =
+      response === 'once'
+        ? groupMembers.filter((member) => member.id === permissionId)
+        : groupMembers;
     // Feedback comes only from the user's own response, never from the tool call.
     const decisionReference = permission
       ? toApprovedPermissionReference(permission, response, options?.message)
       : null;
     const decisionTurnMessageId = getPermissionDecisionTurnMessageId(sessionId);
     try {
-      for (const member of groupMembers) {
+      for (const member of answeredMembers) {
         const attempt = permissionJudgeAttempts.get(member.id);
         if (!attempt) continue;
         attempt.status = 'responded';
+        attempt.replying = true;
         finishPermissionJudgeAttempt(attempt);
       }
       await sessionApprovalOperations.respondPermission(sessionId, permissionId, response, {
         ...options,
         rethrow: true,
         groupMembers,
-        onResolved: (id) => pendingPermissionSnapshot.delete(id),
+        onResolved: (id) => {
+          pendingPermissionSnapshot.delete(id);
+          unconfirmedGroupPeers.delete(id);
+          const attempt = permissionJudgeAttempts.get(id);
+          if (attempt) {
+            attempt.status = 'responded';
+            attempt.replying = false;
+          }
+        },
       });
       if (response === 'always') {
-        for (const member of groupMembers) pendingPermissionSnapshot.delete(member.id);
+        for (const member of groupMembers) {
+          pendingPermissionSnapshot.delete(member.id);
+          const attempt = permissionJudgeAttempts.get(member.id);
+          if (attempt) attempt.replying = false;
+        }
       }
     } catch (err) {
-      for (const member of permission
-        ? permissionsStore.getPermissionGroupMembers(permission)
-        : []) {
+      for (const member of answeredMembers) {
         const attempt = permissionJudgeAttempts.get(member.id);
-        if (attempt?.status === 'responded') attempt.status = 'visible';
+        if (!attempt?.replying) continue;
+        attempt.replying = false;
+        attempt.status = 'visible';
       }
       if (options?.rethrow) throw err;
       return;
+    } finally {
+      // A member OpenCode left pending blocks its tool, so no later event is guaranteed to bring
+      // its prompt back. A failed read shows every held member again.
+      if (response === 'always' && unconfirmedGroupPeers.size > 0) {
+        void syncPendingPermissions({ fresh: true, waitForAutomation: false }).catch((err) =>
+          logError('permission.always', err)
+        );
+      }
     }
     if (permission && decisionReference) {
       recordPermissionDecisionReference(
@@ -4068,7 +4237,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
         decisionReference,
         decisionTurnMessageId
       );
-      for (const member of groupMembers.length > 0 ? groupMembers : [permission]) {
+      for (const member of answeredMembers.length > 0 ? answeredMembers : [permission]) {
         finishAutoApproveActivity(
           member,
           response === 'reject' ? 'manually-rejected' : 'manually-approved',

@@ -11,6 +11,7 @@ class OfflineMaintenancePreflightTest {
             fun run() = OfflineMaintenancePreflight.requireIdle { path, options ->
                 assertTrue(options.unscoped); assertTrue(options.cancellableBody)
                 calls.add(path)
+                assertEquals("Loaded locations keep OpenCode's spelling", "directory" in path, options.exactDirectory)
                 OpenCodeResponse(when {
                     path == "/api/session/active" -> Json.obj("data" to if (blocker == "active") Json.obj("session" to Json.obj("type" to "running")) else Json.obj())
                     path == "/api/debug/location" -> Json.array(listOf(Json.obj("directory" to "/fixture/loaded")))

@@ -13,12 +13,22 @@ import java.nio.file.Path
 internal class OpenCodePathAliases(
     private val isEnabled: () -> Boolean = { true },
     private val isWindows: Boolean = System.getProperty("os.name").startsWith("Windows", true),
+    private val isWorkspaceFolder: (String) -> Boolean = { false },
 ) {
     private data class Alias(val logical: String, val physical: String)
     private val physicalDirectories = linkedMapOf<String, String?>()
     private val aliases = mutableListOf<Alias>()
+    /** Real paths of the symlinked spellings sessions were saved under, such as by `/cd`. */
+    private var saved = linkedMapOf<String, String>()
+    /** Real paths of loaded locations. A database read that started earlier must not drop them. */
+    private var loaded = linkedMapOf<String, String>()
+    /** Marks when a database read starts; see [replaceSavedDirectories]. */
+    @get:Synchronized var loadedReads = 0
+        private set
+    /** Folders whose saved spellings are reported under the workspace path. */
+    private val savedRoots = mutableSetOf<String>()
 
-    private fun enabled(): Boolean = !isWindows && isEnabled()
+    fun enabled(): Boolean = !isWindows && isEnabled()
 
     @Synchronized fun toServerDirectory(directory: String?): String? {
         if (directory.isNullOrEmpty() || !enabled()) return directory
@@ -28,13 +38,49 @@ internal class OpenCodePathAliases(
             val physical = runCatching { Path.of(root).toRealPath().toString() }.getOrNull()
             if (physicalDirectories.size >= 256) physicalDirectories.clear()
             physicalDirectories[root] = physical
-            if (physical != null && physical != root && aliases.none { it.logical == root }) {
-                aliases.add(Alias(root, physical))
-            }
+        }
+        val physical = physicalDirectories[root]
+        // Checked on every call, because a folder can be opened after its path was resolved.
+        // A saved spelling must not replace the one that an open folder already uses.
+        if (physical != null && physical != root && aliases.none { it.logical == root } &&
+            (savedPhysical(root) != physical || !isBelowSavedRoot(physical) || isWorkspaceFolder(root))) {
+            aliases.add(Alias(root, physical))
         }
         // Missing descendants can still use an already resolved workspace root.
-        return physicalDirectories[root] ?: replaceRoot(directory, true)
+        return physical ?: replaceRoot(directory, true)
     }
+
+    /**
+     * The other spellings of a directory that sessions were saved under. OpenCode matches
+     * directories by exact text and keeps separate pending requests for each spelling.
+     */
+    @Synchronized fun savedDirectories(directory: String): List<String> {
+        if (!enabled()) return emptyList()
+        val physical = toServerDirectory(directory)!!
+        if (!isBelowSavedRoot(physical)) savedRoots.add(physical)
+        return (saved.keys + loaded.keys).filter { it != physical && savedPhysical(it) == physical }
+    }
+
+    /** Replaces the spellings found in the database, so a removed or retargeted link stops matching. */
+    @Synchronized fun replaceSavedDirectories(known: Map<String, String>, startedAt: Int = loadedReads) {
+        saved = LinkedHashMap(known)
+        // Loaded locations resolved during this read are newer than its result.
+        if (startedAt != loadedReads) return
+        saved.forEach { (spelling, physical) -> if (spelling in loaded) loaded[spelling] = physical }
+    }
+
+    /** Replaces the loaded locations. An unreadable path proves nothing, so it keeps its last match. */
+    @Synchronized fun replaceLoadedDirectories(directories: Map<String, String?>) {
+        loadedReads++
+        loaded = directories.entries.associateTo(linkedMapOf()) { (spelling, physical) ->
+            spelling to (physical ?: savedPhysical(spelling) ?: spelling)
+        }
+    }
+
+    private fun savedPhysical(directory: String): String? = loaded[directory] ?: saved[directory]
+
+    private fun isBelowSavedRoot(physical: String): Boolean =
+        savedRoots.any { physical == it || physical.startsWith("$it/") }
 
     @Synchronized fun toServerRequestPath(path: String): String {
         if (!enabled() || '?' !in path) return path
@@ -58,10 +104,18 @@ internal class OpenCodePathAliases(
         }
 
     @Synchronized fun fromServer(value: JsonElement?): JsonElement? =
-        if (!enabled() || aliases.isEmpty()) value else mapStrings(value) { text, _ -> replaceRoot(text, false) }
+        if (aliases.isEmpty() && saved.isEmpty() && loaded.isEmpty() || !enabled()) value else mapStrings(value) { text, key ->
+            // Only directories say where a session belongs. Other paths, such as the resources a
+            // permission covers, keep the saved spelling because OpenCode compares them as text.
+            if (key == "directory") fromServerDirectory(text) else replaceRoot(text, false)
+        }
 
-    @Synchronized fun fromServerDirectory(directory: String): String =
-        if (enabled()) replaceRoot(directory, false) else directory
+    /** The workspace spelling of a directory OpenCode stored, such as a database row. */
+    @Synchronized fun fromServerDirectory(directory: String): String {
+        if (!enabled()) return directory
+        // Other projects keep their own spelling in lists that cover the whole server.
+        return replaceRoot(savedPhysical(directory)?.takeIf(::isBelowSavedRoot) ?: directory, false)
+    }
 
     private fun replaceRoot(text: String, toServer: Boolean): String {
         // Rewrite whole single-line path values only, never multiline tool output.

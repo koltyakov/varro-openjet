@@ -205,6 +205,7 @@ read does not fall back to a local account.
 | `shared/protocol.ts` (event parsing) | `server/ServerEvents.kt` |
 | `shared/workspace-path.ts` | `server/WorkspacePaths.kt` |
 | `util/opencode-request.ts` | `server/OpenCodeRequestScope.kt` |
+| `util/opencode-path-aliases.ts`, `local-session-directories.ts` | `server/OpenCodePathAliases.kt`, `server/RealPaths.kt`, `host/LocalSessionDirectories.kt` |
 | `commit-message-service.ts` | `host/CommitMessageService.kt` |
 | `provider-limit-service.ts`, `provider-limits/` | `host/ProviderQuotaBackend.kt` and `host/quota/` |
 | Workspace Memento stores | `store/VarroStore.kt`, `store/JsonJournal.kt` |
@@ -225,6 +226,7 @@ read does not fall back to a local account.
 | Offline database maintenance and diagnostics | `server/OpenCodeServer.kt`, `server/OfflineMaintenancePreflight.kt`, `host/DatabaseMaintenance.kt`, `host/AboutDatabase.kt` |
 | `shared-marks-store.ts`, `pinned-session-manager.ts`, `todo-session-manager.ts` | `store/SharedMarksFile.kt`, `store/SharedSessionMarks.kt` |
 | `prompt-admissions.ts` | `server/PromptAdmissions.kt` |
+| `session-open-requests.ts`, opening another folder's window | `host/ProjectWindows.kt`, `VarroProjectService.revealReferencedSession` |
 | Worktree file search, changes and skill deletion | `host/WorktreeGit.kt`, `host/WorktreeFilePicker.kt`, `host/WorktreeChanges.kt`, `host/SkillDeletion.kt` |
 | `package.json` `contributes.configuration` | `settings/VarroSettings.kt`, `VarroConfigurable.kt` |
 
@@ -345,6 +347,10 @@ new chat. Revised V2 plans use the existing bounded side-question generation
 route for a consolidated Markdown attachment. Handoff markers are keyed by plan
 message in project browser storage, separately from skipped-plan session state.
 
+The view snapshot also holds a prompt that is being sent, with its message ID, until
+OpenCode confirms it. After a restart the page looks for that ID in the chat's history.
+If the prompt did not arrive, its text and files return to the composer.
+
 `OpenCodeApiCapabilities` reads optional archive and saved-permission PATCH fields from the connected server's OpenAPI schemas. `OpenCodeV2Adapter` uses native boolean archive writes when available and keeps local fallback annotations intact. Native archive state, including an absent timestamp after restore, overrides stale local archives. Reads never migrate sessions. `ServerEvents` forwards archive/restore events for the webview's guarded header refresh.
 
 `OpenCodeSavedPermissions` tracks observed allowances only after acknowledged Always replies. V2's native approvals persist in the database; they are not temporary server memory. Its project-checked list separates observed approvals from `untrackedRules`, whose origin is unknown. Unknown rows are never adopted or edited, but explicit user-confirmed removal is available. Mutations require a fresh validated list and the same URL, API version and connection generation. Removal succeeds only after another list proves that exact ID is absent. Cached observations carry a stale warning and cannot authorize mutations. `ServerMemoryPermissionStore` records native IDs immediately after approval in `VarroStore`, scoped by server URL, API version and project. Host reloads retain those links, including other clients' edits. Reconciliation discards removed IDs and never adopts a replacement just because its scope matches. Edits require advertised support and a matching acknowledgement. Legacy V1 restart-only observations stay in memory and clear on protocol reset. These links remain separate from session and config rules; storage failures do not turn successful approvals into failed replies.
@@ -420,7 +426,10 @@ root with a five-second deadline and bounded response. It returns only the ID, t
 directory and an external flag. Hidden helpers and recycled session trees cannot be
 resolved. Lookup does not load the destination's configuration or grant catalog,
 event or mutation access. POST repeats the lookup before opening the local folder
-in a new IDE frame. Attach-only connections cannot open remote paths as local projects.
+in a new IDE frame. With `reveal: true` in the body it also opens the chat: in this
+window if its folder is an open root, otherwise in the window of its folder. That
+window checks the session's current folder again before showing it. Attach-only
+connections cannot open remote paths as local projects.
 
 `PermissionService` applies session rules to OpenCode before acknowledging a save. `ProjectPermissionConfig` writes project rules to an existing `opencode.jsonc`, otherwise `opencode.json`. It edits only the effective permission property, preserving unrelated JSONC comments and formatting. Permission and provider-policy writers share per-path locks, prepare an atomic replacement, and reject a file changed externally before replacement.
 
@@ -605,6 +614,17 @@ exact paths, including when a managed connection becomes attach-only.
 Local database cleanup and transcript archival use `RequestOptions.nativePaths`
 to retain exact stored paths for inventory checks and requests. Those reads do
 not replace the transport's IDE-spelled session-directory observations.
+
+OpenCode can also save a chat under a symlinked spelling of the workspace, such as
+`/home/me/app` for `/var/home/me/app`. It matches directories by exact text, so
+`OpenCodeTransport` finds those spellings in the local database (cached for 30 seconds)
+and, on V2, in the server's loaded locations. Session lists read every spelling and merge
+the results. V1 resolves symlinks before filtering, so its lists come from a server-wide
+scan instead. V2 keeps pending requests and shells per spelling: snapshots read each
+loaded one and fail if any read fails, because the UI treats a missing request as
+answered. `RequestOptions.sessionLocation` reads configuration from the directory a
+session was saved under. `RealPaths` resolves symlinks off the calling thread with a
+two-second limit, so a disconnected mount cannot block requests.
 
 **Server ownership.** Varro products coordinate through the shared leases and launch claims described above. Lifecycle operations require independently verified current-host ownership; external and credential-only servers cannot be stopped. Managed startup retries subsequent ports after a port-in-use failure.
 

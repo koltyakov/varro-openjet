@@ -55,6 +55,7 @@ import {
   registerComposerCollapseHandler,
   registerMessageBlockRemovalHandler,
   registerInlineDiffLoadHandler,
+  registerMissedTranscriptHandler,
   registerPresentationFlushHandler,
 } from '../lib/message-list-layout';
 import {
@@ -163,6 +164,7 @@ import type {
 } from './message-list/history-loading';
 import { createHistoryLoading } from './message-list/history-loading';
 import { createLoadingRow } from './message-list/loading-row';
+import { SelectionHold } from './message-list/selection-hold';
 import { createVirtualWindow } from './message-list/virtual-range';
 import { createDialogSummaries } from './message-list/dialog-summaries';
 import { createItemEntrances } from './message-list/item-entrances';
@@ -171,7 +173,7 @@ import {
   getActiveTurnNavigationMessageId,
   createTurnPreviews,
 } from './message-list/turn-previews';
-import { createRowMetrics } from './message-list/row-metrics';
+import { createCodeRowEstimates, createRowMetrics } from './message-list/row-metrics';
 import { createActivityGroups } from './message-list/activity-groups';
 import { createPromptVisibility } from './message-list/prompt-visibility';
 import { createSessionActivity } from './message-list/session-activity';
@@ -667,6 +669,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     );
   });
   const messageIds = createMemo(() => messageSnapshots().map((msg) => msg.info.id));
+  const codeRowHeights = createCodeRowEstimates(messageSnapshots);
   const messages = createMemo(() => {
     const sessionId = state.activeSessionId;
     const snapshots = canonicalMessageSnapshots();
@@ -677,6 +680,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       state.messages.filter((_entry, index) => visibleSnapshots.has(snapshots[index]!))
     );
     const currentIds = messageIds();
+    const virtualizeShortChat = codeRowHeights() !== null;
     // Anchor capture reads layout state such as visibleRange(), which derives from these
     // messages. Tracking it here forms a dependency cycle that Solid re-ranks forever.
     untrack(() => {
@@ -694,6 +698,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         pureAppend &&
         previousVisibleStructureSessionId === sessionId &&
         previousIds.length > 0 &&
+        !virtualizeShortChat &&
         previousIds.length < VIRTUALIZE_THRESHOLD &&
         currentIds.length >= VIRTUALIZE_THRESHOLD &&
         followRequested &&
@@ -708,7 +713,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         pureAppend &&
         structureChanged &&
         previousVisibleStructureSessionId === sessionId &&
-        previousIds.length >= VIRTUALIZE_THRESHOLD &&
+        (previousIds.length >= VIRTUALIZE_THRESHOLD || virtualizeShortChat) &&
         followRequested &&
         visibleMessages[previousIds.length]?.info.role === 'user'
       ) {
@@ -1273,10 +1278,14 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     previousAutoScrollEnabled = enabled;
   });
 
+  const shouldMeasureRows = createMemo(
+    () => messages().length >= VIRTUALIZE_THRESHOLD || codeRowHeights() !== null
+  );
   const rowMetrics = createRowMetrics({
     segments,
     measurementVersion,
     messageIds,
+    codeRowHeights,
     measuredHeights,
     shouldVirtualize: () => shouldVirtualize(),
     knownZeroHeightMessageIds: () => knownZeroHeightMessageIds(),
@@ -1290,8 +1299,12 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     get nativeScrollbarActive() {
       return nativeScrollbarActive;
     },
+    get awaitingMissedTranscript() {
+      return untrack(awaitingMissedTranscript);
+    },
     mountedMessageRows,
     messageIds,
+    shouldMeasureRows,
     onMeasuredAppend: (messageId) => {
       pendingMeasuredAppendScroll ??= 'append';
       if (!appendScrollRafId) appendScrollMessageId = messageId;
@@ -1677,10 +1690,6 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     // Publish the replacement space before releasing the hold, not after a browser clamp.
     flush();
   }
-  // Unmounted rows remain provisional. Measure the mounted range exactly before paint rather
-  // than mounting the entire initial page just to establish its offscreen heights.
-  const shouldMeasureRows = createMemo(() => messages().length >= VIRTUALIZE_THRESHOLD);
-
   function hasUnmeasuredMountedRows() {
     const zeroHeightIds = knownZeroHeightMessageIds();
     for (const [id, row] of mountedMessageRows) {
@@ -2253,6 +2262,14 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   const virtualMetrics = createMemo(readVirtualMetrics, { lazy: true });
   let heldPrependHeadId: string | undefined;
 
+  const selectionHold = new SelectionHold({
+    container: () => containerRef,
+    track: () => trackRef,
+    mountedMessageRows,
+    messageIds,
+    shouldVirtualize,
+    mountHeldRows,
+  });
   const { visibleRange } = createVirtualWindow({
     segments,
     autoScroll,
@@ -2302,6 +2319,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     pendingInlineDiffLoads,
     shouldVirtualize,
     virtualMetrics,
+    selectedRows: selectionHold.rows,
     get heldPrependHeadId() {
       return heldPrependHeadId;
     },
@@ -4506,8 +4524,13 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     // Above the viewport the whole answer moved. Layout may already have clamped
     // part of the way, so compensate only the residual viewport displacement.
     if (!containerRef || anchor.top > containerRef.getBoundingClientRect().top) return;
+    moveFollowPrefix(anchor.scrollTop, delta);
+  }
+
+  function moveFollowPrefix(previousScrollTop: number, delta: number) {
+    if (!containerRef) return;
     if (Math.abs(delta) > 0.5) setPreservedScrollTop(containerRef.scrollTop + delta);
-    const offset = containerRef.scrollTop - anchor.scrollTop;
+    const offset = containerRef.scrollTop - previousScrollTop;
     lastAutoScrolledBottomScrollTop += offset;
     bottomFollowMotion.translate(offset);
   }
@@ -5565,7 +5588,8 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         ) {
           performScroll({ force: true, immediate: true });
         }
-        bottomFollowResumePending = false;
+        // Output missed while away is still on its way, however long the layout has been stable.
+        bottomFollowResumePending = awaitingMissedTranscript();
         stopRestoreLayoutObserver();
         pendingInitialHistoryFillSessionId = null;
         if (shouldFillInitialViewport) {
@@ -5764,6 +5788,20 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       reconcileMountedStickyPreview();
     }
     flushPendingMountedRowMeasurements(scrollDestination);
+  }
+
+  function mountHeldRows() {
+    // Measurement already compensates a detached reader. A followed bottom would take the
+    // rows mounted above it for new output, and ease toward the end of them.
+    const row = autoScroll()
+      ? mountedMessageRows.get(messageIds()[visibleRange().coreStart] ?? '')
+      : undefined;
+    const rowTop = row?.getBoundingClientRect().top ?? 0;
+    const previousScrollTop = containerRef?.scrollTop ?? 0;
+    flushScrollMounts();
+    alignRowsBeforeScrollDestination();
+    if (row?.isConnected)
+      moveFollowPrefix(previousScrollTop, row.getBoundingClientRect().top - rowTop);
   }
 
   function onScroll() {
@@ -5972,6 +6010,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     if (!autoScrollEnabled || now - lastWheelAt <= ACTIVE_WHEEL_WINDOW_MS || userScrolledUp) {
       lastUserScrollAt = now;
     }
+    const observedBeforeMounts = lastObservedScrollTop;
     if (!suppressSyncScrollTop) {
       // Mount the whole range before reading its geometry, but apply corrections
       // within this scroll event, before remembering the user's destination.
@@ -6002,6 +6041,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         if (lastCoreId && !mountedMessageRows.has(lastCoreId)) flushScrollMounts();
       }
     }
+    const mountsMovedScroll = lastObservedScrollTop !== observedBeforeMounts;
     scheduleStickyPreviewViewportState(top, currentViewportHeight);
     const pendingStickyHandoff = upwardStickyHandoff;
     const pendingStickySource = pendingStickyHandoff
@@ -6107,7 +6147,9 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       top >= containerRef.scrollHeight - containerRef.clientHeight - 1
         ? { from: lastObservedScrollTop, to: top, at: now, inputEpoch: directScrollInputEpoch }
         : null;
-    lastObservedScrollTop = decision.nextLastObservedScrollTop;
+    // Mount corrections already recorded their own destination. Restoring the older top would make
+    // the scroll event they cause look like more wheel movement and apply the correction twice.
+    if (!mountsMovedScroll) lastObservedScrollTop = decision.nextLastObservedScrollTop;
     lastObservedScrollInputEpoch = directScrollInputEpoch;
     expectedScrollTop = decision.nextExpectedScrollTop;
     ignoreScrollUntil = decision.nextIgnoreScrollUntil;
@@ -6843,9 +6885,13 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       }
     }
     const isDiffToggle = control.matches('.diff-view-toggle, .diff-view-item-expandable');
+    // The disclosure button moves to the end of the text. Keep the bubble's top in place.
+    const prompt = control.matches('.prompt-toggle')
+      ? control.closest<HTMLElement>('.user-message-image-text-bubble, .user-message-card')
+      : null;
     const anchor = isDiffToggle
       ? (control.closest<HTMLElement>('.diff-view-item') ?? control)
-      : (followup ?? control);
+      : (prompt ?? followup ?? control);
     const expandsCompactActivity =
       control.matches('.assistant-activity-summary') &&
       control.getAttribute('aria-expanded') === 'false';
@@ -6860,9 +6906,10 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     const expandsToolDetails =
       control.matches('.tool-invocation-header') &&
       control.getAttribute('aria-expanded') === 'false';
-    const expandsFollowup = !!followup && control.getAttribute('aria-expanded') === 'false';
+    const expandsPrompt =
+      !!(followup || prompt) && control.getAttribute('aria-expanded') === 'false';
     const resumeBottomFollow =
-      (expandsCompactActivity || expandsActiveActivity || expandsToolDetails || expandsFollowup) &&
+      (expandsCompactActivity || expandsActiveActivity || expandsToolDetails || expandsPrompt) &&
       (autoScroll() || pinnedToBottom || followModeLocked);
     // A running tool at the followed bottom grows its details below the fold. Keep following so
     // expanding it reveals that output, instead of anchoring the header above hidden content.
@@ -7388,6 +7435,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     document.addEventListener('keydown', handleKeyDownCapture, true);
     document.addEventListener('pointerup', releasePointerScrollOwnership);
     document.addEventListener('pointercancel', releasePointerScrollOwnership);
+    cleanups.push(selectionHold.bind());
     lastContainerClientHeight = containerRef.clientHeight;
     lastHostViewportWidth = window.innerWidth;
     lastHostViewportHeight = window.innerHeight;
@@ -8039,6 +8087,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       cancelPendingScroll();
       pendingScrollToBottomRequest = false;
       bottomFollowResumePending = false;
+      setAwaitingMissedTranscript(false);
       deferredScrollToBottomRequestKey = null;
       expectedScrollTop = -1;
       ignoreScrollUntil = 0;
@@ -8841,31 +8890,35 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     }
   );
   const [presentationHidden, setPresentationHidden] = createSignal(document.hidden);
+  const [awaitingMissedTranscript, setAwaitingMissedTranscript] = createSignal(false, {
+    ownedWrite: true,
+  });
   const motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   const [reducedMotion, setReducedMotion] = createSignal(motionQuery?.matches ?? false);
   let lastVisibilityHidden = document.hidden;
   let bottomBeforeHide:
     | { sessionId: string | null; scrollHeight: number; clientHeight: number }
     | undefined;
+  const canResumeFollow = () =>
+    autoScroll() &&
+    !editingMessage() &&
+    !diffFocusPauseActive &&
+    !pointerScrollOwnershipActive &&
+    !stickyNavigationOwnsScroll();
   const onVisibilityChange = () => {
     // Native events can arrive back-to-back before the presentation signal commits.
     const wasHidden = lastVisibilityHidden;
     const hidden = document.hidden;
     lastVisibilityHidden = hidden;
-    const canResumeFollow =
-      autoScroll() &&
-      !editingMessage() &&
-      !diffFocusPauseActive &&
-      !pointerScrollOwnershipActive &&
-      !stickyNavigationOwnsScroll();
-    if (hidden && !wasHidden && canResumeFollow && containerRef) {
+    const resumesFollow = canResumeFollow();
+    if (hidden && !wasHidden && resumesFollow && containerRef) {
       bottomBeforeHide = {
         sessionId: state.activeSessionId,
         scrollHeight: containerRef.scrollHeight,
         clientHeight: containerRef.clientHeight,
       };
     }
-    if (canResumeFollow && (hidden || wasHidden)) {
+    if (resumesFollow && (hidden || wasHidden)) {
       // Set this before flushing presentation so its layout corrections cannot ease.
       bottomFollowResumePending = true;
       bottomFollowMotion.reset();
@@ -8873,12 +8926,23 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     }
     setPresentationHidden(hidden);
     const sessionId = state.activeSessionId;
-    if (!hidden && wasHidden && canResumeFollow && sessionId) {
+    if (!hidden && wasHidden && resumesFollow && sessionId) {
       performScroll({ immediate: true, visibilityRestore: true });
       startFollowLoop(sessionId);
     }
     if (!hidden) bottomBeforeHide = undefined;
   };
+  const onMissedTranscript = (sessionId: string, pending: boolean) => {
+    if (sessionId !== state.activeSessionId) return;
+    setAwaitingMissedTranscript(pending);
+    if (pending) {
+      if (canResumeFollow()) bottomFollowResumePending = true;
+    } else if (bottomFollowResumePending && canResumeFollow()) {
+      // Late row measurements stay immediate until this follower settles.
+      startFollowLoop(sessionId);
+    }
+  };
+  onCleanup(registerMissedTranscriptHandler(onMissedTranscript));
   const onMotionChange = () => setReducedMotion(motionQuery?.matches ?? false);
   document.addEventListener('visibilitychange', onVisibilityChange);
   motionQuery?.addEventListener?.('change', onMotionChange);
@@ -8993,9 +9057,14 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       // Grouping is final, so a tool grouped while hidden would stay missing after the view returns.
       // Reduced motion drops pacing and rotation, not the running tool itself.
       keepRunningVisible:
-        presentationHidden() || reducedMotion() || hasActivePermission() || hasActiveQuestion(),
+        presentationHidden() ||
+        awaitingMissedTranscript() ||
+        reducedMotion() ||
+        hasActivePermission() ||
+        hasActiveQuestion(),
       immediate:
         presentationHidden() ||
+        awaitingMissedTranscript() ||
         reducedMotion() ||
         hasActivePermission() ||
         hasActiveQuestion() ||
@@ -9087,7 +9156,11 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
           activePermissionMessageId === messageId ||
           editingMessage()?.messageId === messageId
       );
-      return getLinkedToolCallKeys(rendered);
+      return getLinkedToolCallKeys(
+        rendered,
+        previousTrailingFileEventSignatureMap(),
+        streamingLayoutProjection()
+      );
     },
     { lazy: true }
   );

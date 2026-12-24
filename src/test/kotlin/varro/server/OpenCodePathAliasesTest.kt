@@ -102,4 +102,61 @@ class OpenCodePathAliasesTest {
         assertEquals(nestedLogical, aliases.fromServer(Json.obj("directory" to nested.toString())).asObjectOrNull().str("directory"))
         assertEquals(logical, aliases.fromServer(Json.obj("directory" to physical)).asObjectOrNull().str("directory"))
     }
+
+    @Test fun `saved spellings are reported under the open folder whichever path opened it`() {
+        val (logical, physical) = workspace()
+        for (opened in listOf(logical, physical)) {
+            val aliases = OpenCodePathAliases()
+            aliases.replaceSavedDirectories(mapOf(logical to physical, "/elsewhere/link" to "/elsewhere/real"))
+            assertEquals(listOf(logical), aliases.savedDirectories(opened))
+            assertEquals(opened, aliases.fromServerDirectory(logical))
+            assertEquals("$opened/sub", aliases.fromServer(Json.obj("directory" to "$physical/sub")).asObjectOrNull().str("directory"))
+            // Other projects keep the path they were saved under.
+            assertEquals("/elsewhere/link", aliases.fromServerDirectory("/elsewhere/link"))
+        }
+    }
+
+    @Test fun `a request naming a saved spelling keeps the real path of an open folder`() {
+        val (logical, physical) = workspace()
+        var open = false
+        val aliases = OpenCodePathAliases(isWorkspaceFolder = { open && it == logical })
+        aliases.replaceSavedDirectories(mapOf(logical to physical))
+        aliases.savedDirectories(physical)
+        assertEquals(physical, aliases.toServerDirectory(logical))
+        assertEquals(physical, aliases.fromServerDirectory(physical))
+        // The symlink can be opened as a folder after its path was resolved.
+        open = true
+        aliases.toServerDirectory(logical)
+        assertEquals(logical, aliases.fromServerDirectory(physical))
+    }
+
+    @Test fun `loaded locations correct an older database read and survive a failed lookup`() {
+        val (logical, physical) = workspace()
+        val aliases = OpenCodePathAliases()
+        val startedAt = aliases.loadedReads
+        aliases.replaceLoadedDirectories(mapOf(logical to physical))
+        aliases.replaceSavedDirectories(mapOf(logical to "/previous/target"), startedAt)
+        assertEquals(listOf(logical), aliases.savedDirectories(physical))
+        aliases.replaceLoadedDirectories(mapOf(logical to null))
+        assertEquals(listOf(logical), aliases.savedDirectories(physical))
+        // A later read sees the new target of a link that was moved since.
+        aliases.replaceSavedDirectories(mapOf(logical to "/next/target"))
+        assertEquals(emptyList<String>(), aliases.savedDirectories(physical))
+        aliases.replaceLoadedDirectories(emptyMap())
+        aliases.replaceSavedDirectories(emptyMap())
+        assertEquals(emptyList<String>(), aliases.savedDirectories(physical))
+    }
+
+    @Test fun `permission resources keep the spelling OpenCode compares and disabled aliases stay exact`() {
+        val (logical, physical) = workspace()
+        var enabled = true
+        val aliases = OpenCodePathAliases({ enabled })
+        aliases.replaceSavedDirectories(mapOf(logical to physical))
+        aliases.savedDirectories(physical)
+        val request = Json.obj("resources" to listOf("$logical/a.kt"), "save" to listOf("$logical/*"))
+        assertSame(request, aliases.fromServer(request))
+        enabled = false
+        assertEquals(emptyList<String>(), aliases.savedDirectories(physical))
+        assertEquals(logical, aliases.fromServerDirectory(logical))
+    }
 }

@@ -37,6 +37,7 @@ class RestProxyRoutingTest {
         var inspect: (String, RequestOptions) -> Unit = { _, _ -> }
         var inspector: ContextInspection? = null
         val folderCalls = mutableListOf<String>()
+        val opened = mutableListOf<Triple<String?, Boolean?, Boolean>>()
         var folderFailure: Exception? = null
         private val folders = object : SessionFolders {
             override fun openTerminal(directory: String) = record("terminal", directory)
@@ -88,9 +89,10 @@ class RestProxyRoutingTest {
             grants::lineage, owners).also { owners.register(it) }
 
         private val services = java.lang.reflect.Proxy.newProxyInstance(RestProxy.HostServices::class.java.classLoader,
-            arrayOf(RestProxy.HostServices::class.java)) { _, method, _ ->
+            arrayOf(RestProxy.HostServices::class.java)) { _, method, args ->
             when (method.name) {
                 "clearFollowups" -> null
+                "openReferencedSession" -> (args[0] as JsonObject).let { opened += Triple(it.str("id"), it.bool("external"), args[1] as Boolean); null }
                 "globalConfigDirectory" -> temporary.root.toPath().resolve("config/opencode")
                 else -> error("Unexpected host service ${method.name}")
             }
@@ -128,6 +130,24 @@ class RestProxyRoutingTest {
         }
 
         fun last(method: String, prefix: String) = calls.last { it.method == method && it.path.startsWith(prefix) }
+    }
+
+    @Test fun `a sending session opens its folder and shows the chat only when the view asks`() {
+        val f = Fixture()
+        f.records["ses_here"] = f.session("ses_here", "/origin")
+        f.records["ses_away"] = f.session("ses_away", "/elsewhere")
+        f.responder = { _, path, _ -> f.records[path.removePrefix("/session/")] }
+        assertEquals("/elsewhere", f.send("GET", "/varro/session/ses_away/reference").asObjectOrNull().str("directory"))
+        assertTrue(f.opened.isEmpty())
+        f.send("POST", "/varro/session/ses_away/reference")
+        f.send("POST", "/varro/session/ses_away/reference", Json.obj("reveal" to "yes"))
+        f.send("POST", "/varro/session/ses_away/reference", Json.obj("reveal" to true))
+        f.send("POST", "/varro/session/ses_here/reference", Json.obj("reveal" to true))
+        assertEquals(listOf(Triple("ses_away", true, false), Triple("ses_away", true, false),
+            Triple("ses_away", true, true), Triple("ses_here", false, true)), f.opened.toList())
+        f.store.hiddenSessionIds = setOf("ses_away")
+        assertThrows(IllegalStateException::class.java) { f.send("POST", "/varro/session/ses_away/reference", Json.obj("reveal" to true)) }
+        assertEquals(4, f.opened.size)
     }
 
     @Test fun `context popup is bounded and only the native inspector reads prompt order after reauthorization`() {

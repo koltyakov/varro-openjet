@@ -120,6 +120,12 @@ class RestProxy internal constructor(
         fun isRunning(): Boolean
         fun isAttachOnly(): Boolean
         fun localDirectories(root: String, projectID: String?, hidden: Set<String>, checkCancelled: () -> Unit): List<Pair<String, String?>>? = null
+        /** Other spellings of a directory that sessions were saved under; responses then report them as [directory]. */
+        fun savedDirectories(directory: String, options: RequestOptions = RequestOptions()): List<String> = emptyList()
+        /** Matches sessions in loaded V2 locations to their workspace before a pending snapshot. */
+        fun learnLoadedDirectories(options: RequestOptions) {}
+        /** The workspace spelling of a directory that was recorded before its other spellings were known. */
+        fun reportedDirectory(directory: String): String = directory
         fun observedSessionDirectories(): Map<String, String>
         fun pendingAttentionSessionId(requestId: String): String?
         /** Sessions this host knows have a pending permission or question. */
@@ -157,6 +163,16 @@ class RestProxy internal constructor(
             return LocalSessionDirectories.read(path, server.transport.storedDirectory(root), projectID, apiVersion, hidden, checkCancelled)
                 .map { (directory, id) -> server.transport.workspaceDirectory(directory) to id }
         }
+        // The API version and the server's ownership are only known once startup has finished.
+        override fun savedDirectories(directory: String, options: RequestOptions): List<String> {
+            server.awaitStartup(options::checkCancelled)
+            return server.transport.savedDirectories(directory, options)
+        }
+        override fun learnLoadedDirectories(options: RequestOptions) {
+            server.awaitStartup(options::checkCancelled)
+            server.transport.learnLoadedDirectories(options)
+        }
+        override fun reportedDirectory(directory: String) = server.transport.workspaceDirectory(directory)
         override fun observedSessionDirectories() = server.transport.observedSessionDirectories()
         override fun pendingAttentionSessionId(requestId: String) = server.transport.pendingAttentionSessionId(requestId)
         override fun pendingAttentionSessionIds(): Collection<String> = server.transport.pendingAttentionSessionIds()
@@ -303,7 +319,8 @@ class RestProxy internal constructor(
         fun allowGlobalPermission(body: JsonObject, directory: String?): JsonArray
         fun providerLimit(providerId: String, modelId: String?): JsonObject
         fun sessionDiffSummary(sessionId: String, directory: String?, revision: String?): JsonObject
-        fun openReferencedSession(session: JsonObject) { error("Session opening is unavailable") }
+        /** Opens the folder of a conversation from another project, and with [reveal] the conversation itself. */
+        fun openReferencedSession(session: JsonObject, reveal: Boolean) { error("Session opening is unavailable") }
     }
 
     fun submitRequest(payload: JsonObject, executor: java.util.concurrent.Executor) {
@@ -382,7 +399,8 @@ class RestProxy internal constructor(
                         it.str("id") == referenceId && WorkspacePaths.isSame(it.str("directory"), directory) &&
                             it.obj("transfer").bool("available") == true
                     } == true }, cancelled)
-                if (method == "POST") services.openReferencedSession(reference)
+                if (method == "POST") services.openReferencedSession(reference,
+                    reveal = payload.get("body").asObjectOrNull().bool("reveal") == true)
                 if (!cancelled()) respond(id, data = if (method == "GET") reference else Json.toElement(true))
                 return
             }
@@ -728,8 +746,13 @@ class RestProxy internal constructor(
         }
         val scoped = scopedCatalogRows(request, limit, archivedOnly, ::isVisible, isCancelled)
         val (listed, more) = scoped?.let { it.rows to it.more } ?: run {
-            val response = backend.request("GET", path, options = RequestOptions(captureNextCursor = true, isCancelled = isCancelled))
-            (response.data.asArrayOrNull() ?: JsonArray()) to (response.nextCursor != null)
+            val root = directory ?: backend.workspaceDirectory()
+            // A cursor belongs to one spelling of the folder. Merged lists read one row past the page instead.
+            val merged = root != null && backend.savedDirectories(root, RequestOptions(isCancelled = isCancelled)).isNotEmpty()
+            val response = backend.request("GET", if (merged) withLimit(path, limit + 1) else path,
+                options = RequestOptions(captureNextCursor = !merged, isCancelled = isCancelled))
+            val rows = response.data.asArrayOrNull() ?: JsonArray()
+            rows to if (merged) rows.size() > limit else response.nextCursor != null
         }
         val sessions = mergeTransfers(listed, request)
 
@@ -746,6 +769,11 @@ class RestProxy internal constructor(
         return Json.obj("items" to items, "hasMore" to (ordered.size > limit || more)).apply {
             if (scoped?.incomplete == true) addProperty("incomplete", true)
         }
+    }
+
+    private fun withLimit(path: String, limit: Int): String {
+        val others = path.substringAfter('?', "").split('&').filter { it.isNotEmpty() && it.substringBefore('=') != "limit" }
+        return path.substringBefore('?') + "?" + (others + "limit=$limit").joinToString("&")
     }
 
     /** A scoped catalog read: admitted rows, whether more exist, and whether the read stopped at its bound. */
@@ -797,6 +825,9 @@ class RestProxy internal constructor(
         catalog?.loadProjects()
         val scopes = catalog?.scopes()?.filter { directory == null || WorkspacePaths.isSame(it.root, directory) }.orEmpty()
         val selected = scopes.singleOrNull()
+        // These scopes list every directory at once. Learn each folder's saved spellings first, so its
+        // rows arrive under the workspace path. The transport does this for one folder.
+        scopes.forEach { backend.savedDirectories(it.root, RequestOptions(isCancelled = isCancelled)) }
         if (backend.apiVersion != 2) {
             val pages = scopes.ifEmpty { listOf(null) }.map { legacyRows(request, limit, isVisible, isCancelled, it) }
             val rows = pages.flatMap { it.rows.toList() }.distinctBy { it.asObjectOrNull().text("id") }
@@ -816,36 +847,45 @@ class RestProxy internal constructor(
             request.query["roots"]?.firstOrNull()?.takeIf { it == "true" }?.let { "roots=true" },
             if (archivedOnly) "archivedOnly=true" else null,
         ).joinToString("&")
-        val admitted = JsonArray()
         val seen = HashSet<String>()
-        var visible = 0
-        var query = first
-        for (page in 1..SCOPED_CATALOG_PAGES) {
-            if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
-            val response = backend.request("GET", "$endpoint?$query", options = RequestOptions(unscoped = catalog != null, directory = directory,
-                sessionProjectID = projectID, captureNextCursor = true, isCancelled = isCancelled))
-            val rows = response.data.asArrayOrNull() ?: error("Malformed session list")
-            rows.forEach { value ->
-                val session = value.asObjectOrNull() ?: return@forEach
-                if (archivedOnly && !isArchivedRoot(session)) return@forEach
-                val id = session.str("id") ?: return@forEach
-                // A session updated while paging can appear on two pages.
-                if (!seen.add(id)) return@forEach
-                if (catalog != null) {
-                    if (scopes.none { matchesScope(it, session) } || !catalog.admitsListed(session)) return@forEach
-                    catalog.observe(session)
-                    grants?.observe(session)
-                    setupGuides.observe(backend.url(), session)
+        fun read(directory: String?, exact: Boolean): ScopedRows {
+            val admitted = JsonArray()
+            var visible = 0
+            var query = first
+            for (page in 1..SCOPED_CATALOG_PAGES) {
+                if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
+                val response = backend.request("GET", "$endpoint?$query", options = RequestOptions(unscoped = catalog != null, directory = directory,
+                    exactDirectory = exact, sessionProjectID = projectID, captureNextCursor = true, isCancelled = isCancelled))
+                val rows = response.data.asArrayOrNull() ?: error("Malformed session list")
+                rows.forEach { value ->
+                    val session = value.asObjectOrNull() ?: return@forEach
+                    if (archivedOnly && !isArchivedRoot(session)) return@forEach
+                    val id = session.str("id") ?: return@forEach
+                    // A session updated while paging can appear on two pages.
+                    if (!seen.add(id)) return@forEach
+                    if (catalog != null) {
+                        if (scopes.none { matchesScope(it, session) } || !catalog.admitsListed(session)) return@forEach
+                        catalog.observe(session)
+                        grants?.observe(session)
+                        setupGuides.observe(backend.url(), session)
+                    }
+                    admitted.add(session)
+                    if (isVisible(session)) visible++
                 }
-                admitted.add(session)
-                if (isVisible(session)) visible++
+                if (visible > limit) return ScopedRows(admitted, more = true, incomplete = false)
+                // The cursor carries the first page's filters; an empty page or no cursor ends the list.
+                val next = response.nextCursor?.takeIf { rows.size() > 0 } ?: return ScopedRows(admitted, more = false, incomplete = false)
+                query = "limit=$scopedCatalogPage&cursor=${encode(next)}"
             }
-            if (visible > limit) return ScopedRows(admitted, more = true, incomplete = false)
-            // The cursor carries the first page's filters; an empty page or no cursor ends the list.
-            val next = response.nextCursor?.takeIf { rows.size() > 0 } ?: return ScopedRows(admitted, more = false, incomplete = false)
-            query = "limit=$scopedCatalogPage&cursor=${encode(next)}"
+            return ScopedRows(admitted, more = true, incomplete = true)
         }
-        return ScopedRows(admitted, more = true, incomplete = true)
+        val listed = read(directory, exact = false)
+        val folder = if (catalog == null) directory ?: backend.workspaceDirectory() else null
+        val saved = folder?.let { backend.savedDirectories(it, RequestOptions(isCancelled = isCancelled)) }.orEmpty()
+        if (saved.isEmpty()) return listed
+        // Each saved spelling has its own cursor.
+        val pages = listOf(listed) + saved.map { read(it, exact = true) }
+        return ScopedRows(Json.array(pages.flatMap { it.rows.toList() }), pages.any { it.more }, pages.any { it.incomplete })
     }
 
     private fun mergeTransfers(sessions: JsonArray, request: ApiRoutes.Request): JsonArray =
@@ -882,6 +922,9 @@ class RestProxy internal constructor(
         val kind = path.removePrefix("/")
         fun checkCurrent() = check(generation == backend.requestGeneration() && current == backend.workspaceDirectory() &&
             scope == store.sessionHistoryScope && roots == workspaceRoots()) { "Workspace changed while loading pending requests" }
+        // Wider scopes pick directories from known sessions, so loaded locations that are other
+        // spellings of a folder in this workspace must be recognized first.
+        if (catalog?.isScoped() == true) backend.learnLoadedDirectories(RequestOptions(isCancelled = isCancelled))
         val base = backend.request("GET", path, options = RequestOptions(isCancelled = isCancelled)).data.asArrayOrNull()
             ?: error("Malformed pending $kind response")
         val access = access ?: return PendingRequests.Snapshot(base)
@@ -941,7 +984,7 @@ class RestProxy internal constructor(
         var reads = 0
         return candidates.mapNotNull { id ->
             if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
-            val directory = observed[id] ?: catalog?.knownDirectory(id) ?: run {
+            val directory = (observed[id] ?: catalog?.knownDirectory(id))?.let(backend::reportedDirectory) ?: run {
                 check(reads++ < MAX_PROMPT_SESSION_READS) { "Could not resolve pending request session ancestry" }
                 val record = backend.request("GET", "/session/${encode(id)}", options = RequestOptions(unscoped = true,
                     timeoutMs = 5_000, maxResponseBytes = 2 * 1024 * 1024, isCancelled = isCancelled)).data.asObjectOrNull()

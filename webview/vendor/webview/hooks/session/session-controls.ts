@@ -1,5 +1,5 @@
 import type { Message, Part, Session, SessionStatus } from '../../types';
-import type { QueuedAttachmentSnapshot } from './session-send';
+import type { QueuedAttachmentSnapshot, UnconfirmedPromptHandler } from './session-send';
 import type { UsageLimitNotice } from '../../lib/usage-limit';
 import { resolveTaskSessionId } from '../../lib/task-session';
 import { flushMessagePresentation } from '../../lib/message-list-layout';
@@ -206,7 +206,8 @@ export async function editMessageWithDependencies(
       queuedAttachments?: QueuedAttachmentSnapshot,
       selectedModel?: ResolvedModel,
       selectedAgent?: string,
-      messageId?: string
+      messageId?: string,
+      onUnconfirmed?: UnconfirmedPromptHandler
     ): (beforeOptimisticPublish?: () => void) => Promise<boolean>;
     stopLoading(): void;
     setError(message: string): void;
@@ -218,6 +219,7 @@ export async function editMessageWithDependencies(
     queuedAttachments?: QueuedAttachmentSnapshot;
     selectedModel?: ResolvedModel;
     selectedAgent?: string;
+    onUnconfirmed?: UnconfirmedPromptHandler;
     onOptimisticPublish?: () => void;
   }
 ) {
@@ -230,6 +232,10 @@ export async function editMessageWithDependencies(
   );
   const target = messages[targetIndex];
   if (!target || target.info.role !== 'user' || target.info.sessionID !== sessionId) return false;
+  if (target.info.originSessionID) {
+    deps.setError('Messages from another session cannot be edited.');
+    return false;
+  }
   const loadedIds = new Set(messages.map((entry) => entry.info.id));
   const earlier = collectSteeringMessages(
     getSessionHistoryPromptEntries(sessionId).filter((entry) => !loadedIds.has(entry.info.id))
@@ -268,7 +274,8 @@ export async function editMessageWithDependencies(
           options?.queuedAttachments,
           selectedModel,
           selectedAgent,
-          replacementId
+          replacementId,
+          options?.onUnconfirmed
         )
       : (beforeOptimisticPublish?: () => void) => {
           beforeOptimisticPublish?.();
@@ -608,7 +615,8 @@ type SessionControlDependencies = {
     queuedAttachments?: QueuedAttachmentSnapshot,
     selectedModel?: ResolvedModel,
     selectedAgent?: string,
-    messageId?: string
+    messageId?: string,
+    onUnconfirmed?: UnconfirmedPromptHandler
   ): (beforeOptimisticPublish?: () => void) => Promise<boolean>;
   invalidateMessageSync(sessionId: string): void;
   deferMessageRemovals(sessionId: string, messageIds: string[]): () => void;
@@ -679,6 +687,7 @@ export class SessionControlOperations {
       queuedAttachments?: QueuedAttachmentSnapshot;
       selectedModel?: ResolvedModel;
       selectedAgent?: string;
+      onUnconfirmed?: UnconfirmedPromptHandler;
       onOptimisticPublish?: () => void;
     }
   ) => {

@@ -114,6 +114,9 @@ class WebviewHost(
             if (event.changeFlags and java.awt.event.HierarchyEvent.SHOWING_CHANGED.toLong() != 0L && !disposed.get()) {
                 onReadinessChanged()
                 postAttention()
+                // Hiding a tool window does not always reach the page, so tell a loaded view that it
+                // is back. It then shows output it missed at once. A loading view reads that itself.
+                if (component.isShowing && isReady) post("view/shown")
             }
         }
         ViewAttention.getInstance().listen(this, ::postAttention)

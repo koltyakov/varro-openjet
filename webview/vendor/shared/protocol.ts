@@ -832,6 +832,7 @@ export const SERVER_EVENT_NAMES = [
   'session.next.moved',
   'session.next.prompted',
   'session.next.prompt.admitted',
+  'session.next.inbox.updated',
   'session.next.context.updated',
   'session.next.synthetic',
   'session.next.shell.started',
@@ -1326,6 +1327,8 @@ export type ExtensionMessage =
   | { type: 'session-read-state/sync'; payload: { state: Record<string, number> } }
   /** `present`: the window is focused and shows this view. `active`: it was used recently. */
   | { type: 'view-attention/update'; payload: { present: boolean; active: boolean } }
+  /** VS Code shows this view again. Live text was not sent to it while it was hidden. */
+  | { type: 'view/shown' }
   | {
       type: 'session-plan-state/sync';
       payload: { state: Record<string, number | null>; agents: Record<string, string> };

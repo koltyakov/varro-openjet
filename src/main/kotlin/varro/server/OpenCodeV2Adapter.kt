@@ -107,6 +107,10 @@ internal class OpenCodeV2Adapter(
                 if (inputTypes.remove(it) == "user") { addProperty("parentID", it); addProperty("hasAssistant", false) }
             }
             if (type == "session.step.started") addProperty("hasAssistant", true)
+            if (type.startsWith("session.execution.")) {
+                remove("executionEndedAt")
+                if (type == "session.execution.succeeded") event.long("created")?.let { addProperty("executionEndedAt", it) }
+            }
             if (type == "session.execution.failed") event.str("id")?.let { failures[it.replaceFirst("evt_", "msg_")] = deepCopy().apply { add("error", data.get("error")) } }
         } } } ?: Json.obj()
         if (type == "permission.asked" && sessionID != null) data.str("id")?.let { permissions[it] = sessionID }
@@ -130,6 +134,9 @@ internal class OpenCodeV2Adapter(
             "workspaceDirectory" to projected.first().get("workspaceDirectory"),
             "properties" to Json.obj("part" to stepPart, "timestamp" to event.get("created")))) + projected
     }
+
+    /** Server time the session's latest turn succeeded, until another one starts. */
+    fun executionEndedAt(sessionID: String): Long? = contexts[sessionID].long("executionEndedAt")
 
     fun backgroundServiceCount(sessionID: String) = backgroundWork.serviceCount(sessionID)
 

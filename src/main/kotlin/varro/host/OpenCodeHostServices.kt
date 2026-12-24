@@ -59,14 +59,23 @@ class OpenCodeHostServices(
         invalidateFollowups()
     }
 
-    override fun openReferencedSession(session: JsonObject) {
+    override fun openReferencedSession(session: JsonObject, reveal: Boolean) {
+        val id = requireNotNull(session.str("id"))
+        if (reveal && session.bool("external") != true) {
+            VarroProjectService.getInstance(project).openSession(id, session.str("directory")).get(30, java.util.concurrent.TimeUnit.SECONDS)
+            return
+        }
         check(!server.isAttachOnly()) { "Opening a conversation's folder is unavailable in attach-only mode." }
         val path = Path.of(requireNotNull(session.str("directory")))
         check(java.nio.file.Files.isDirectory(path)) { "The conversation's folder is not available on this computer." }
         ApplicationManager.getApplication().invokeLater {
-            if (!project.isDisposed) com.intellij.ide.impl.ProjectUtil.openOrImport(
-                path, com.intellij.ide.impl.OpenProjectTask.build().withForceOpenInNewFrame(true),
-            )
+            if (project.isDisposed) return@invokeLater
+            val opened = ProjectWindows.open(path)
+            // A new project registers its tool windows after its frame opens; this waits for them.
+            // The opened project checks the conversation's current folder again before showing it.
+            if (reveal && opened != null) com.intellij.openapi.wm.ToolWindowManager.getInstance(opened).invokeLater {
+                if (!opened.isDisposed) VarroProjectService.getInstance(opened).revealReferencedSession(id, path.toString())
+            }
         }
     }
 
@@ -468,8 +477,10 @@ class OpenCodeHostServices(
             val session = server.transport.request("GET", "/session/${varro.server.OpenCodeV2Adapter.encode(id)}", options = options).data.asObjectOrNull()
             val directory = session.text("directory") ?: error("Cannot verify permission workspace")
             require(session.str("id") == id) { "Cannot verify permission session" }
+            // Configuration depends on the path OpenCode stored, which can be another spelling.
             fun read(path: String, limit: Int) = server.transport.request("GET", path,
-                options = options.copy(directory = directory, maxResponseBytes = limit.toLong())).data
+                options = options.copy(directory = directory, maxResponseBytes = limit.toLong(),
+                    sessionLocation = id.takeIf { path == "/config" || path == "/api/agent" })).data
             ::read
         },
     )

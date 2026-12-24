@@ -14,13 +14,15 @@ internal object OfflineMaintenancePreflight {
         require(locations.size() <= 10_000) { "Too many loaded locations for safe maintenance" }
         locations.map { value -> value.asObjectOrNull().text("directory")?.takeIf { Path.of(it).isAbsolute } ?: error("Malformed loaded location") }
             .distinct().forEach { directory ->
+                // Loaded locations use OpenCode's spelling, including saved symlink paths.
+                val exact = options.copy(exactDirectory = true)
                 val encoded = URLEncoder.encode(directory, Charsets.UTF_8).replace("+", "%20")
-                val statuses = request("/session/status?directory=$encoded", options).data.asObjectOrNull() ?: error("Malformed session status")
+                val statuses = request("/session/status?directory=$encoded", exact).data.asObjectOrNull() ?: error("Malformed session status")
                 require(statuses.entrySet().all { (_, value) -> value.asObjectOrNull().let {
                     it.str("type") == "idle" && (it.num("backgroundServices") ?: 0.0) == 0.0
                 } }) { "Running shells or background services prevent offline maintenance" }
                 for (route in listOf("/api/permission/request", "/api/form")) {
-                    val pending = request("$route?location%5Bdirectory%5D=$encoded", options).data.asObjectOrNull().arr("data")
+                    val pending = request("$route?location%5Bdirectory%5D=$encoded", exact).data.asObjectOrNull().arr("data")
                         ?: error("Malformed pending decisions")
                     require(pending.isEmpty) { "Pending decisions prevent offline maintenance" }
                 }

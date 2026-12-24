@@ -161,6 +161,8 @@ type EventHandlerDependencies = {
   syncSessionMessages(sessionId: string): Promise<void | boolean | object>;
   /** Diagnostics: why the next message-history sync for this session runs. */
   noteMessageSyncReason?(sessionId: string, reason: string): void;
+  /** Events were missed, so the next transcript for this session can hold output nobody saw. */
+  expectMissedTranscript?(sessionId: string): void;
   recheckSessionStatus?(sessionId: string): Promise<void | boolean | object>;
   applyUsageLimitNotice(
     sessionId: string,
@@ -223,7 +225,7 @@ type EventHandlerOperationDependencies = {
   >;
   sessionSyncOperations: Pick<
     EventHandlerDependencies,
-    'syncSession' | 'syncSessionMessages' | 'noteMessageSyncReason'
+    'syncSession' | 'syncSessionMessages' | 'noteMessageSyncReason' | 'expectMissedTranscript'
   >;
   repairSessionTitle?: EventHandlerDependencies['repairSessionTitle'];
   userMessageUpdated?: EventHandlerDependencies['userMessageUpdated'];
@@ -295,6 +297,7 @@ export class SessionEventHandlerOperations {
       },
       syncSessionMessages: this.deps.sessionSyncOperations.syncSessionMessages,
       noteMessageSyncReason: this.deps.sessionSyncOperations.noteMessageSyncReason,
+      expectMissedTranscript: this.deps.sessionSyncOperations.expectMissedTranscript,
       recheckSessionStatus: this.deps.sessionStatusOperations.recheckSessionStatus,
       applyUsageLimitNotice: this.deps.sessionStatusOperations.applyUsageLimitNotice,
       syncTodosFromMessages: this.deps.todoSyncOperations.syncTodosFromMessages,
@@ -1337,6 +1340,7 @@ export function registerSessionEventHandlers(deps: EventHandlerDependencies) {
         );
       }
       if (activeSessionId) {
+        deps.expectMissedTranscript?.(activeSessionId);
         recoveries.push(
           runGapSync(() => syncMessages(activeSessionId, 'event stream reconnect')).catch((err) => {
             deps.logError('syncSessionMessages', err);
@@ -1734,6 +1738,23 @@ export function registerSessionEventHandlers(deps: EventHandlerDependencies) {
       sessionStore.applyMessagePartDelta(messageID, partID, delta, sessionID, field);
     })
   );
+
+  // A prompt from a different session has no optimistic send in this view. Refresh
+  // the inbox without treating admission as progress on the running assistant turn.
+  for (const name of ['session.next.prompt.admitted', 'session.next.inbox.updated'] as const) {
+    cleanups.push(
+      serverEvents.on(name, (event) => {
+        const sessionID = getServerEventSessionId(event);
+        if (!sessionID || !isSessionInActiveTree(sessionID)) return;
+        if (
+          name === 'session.next.prompt.admitted' &&
+          !getEventString(event.properties, 'originSessionID')
+        )
+          return;
+        scheduleMessageSync(sessionID, true, name);
+      })
+    );
+  }
 
   for (const eventName of ACTIVE_SESSION_PROGRESS_EVENTS) {
     cleanups.push(

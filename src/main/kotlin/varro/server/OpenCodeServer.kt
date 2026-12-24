@@ -40,6 +40,9 @@ class OpenCodeServer(
     initialSavedPermissions: com.google.gson.JsonArray = com.google.gson.JsonArray(),
     persistSavedPermissions: (com.google.gson.JsonArray) -> Unit = {},
     cliEnvironment: Map<String, String> = System.getenv(),
+    isWorkspaceFolder: (String) -> Boolean = { false },
+    /** Session directories saved through a symlink, by their real path, for an API version. */
+    readSymlinkedDirectories: ((Int) -> Map<String, String>)? = null,
     private val workspaceCwd: () -> String?,
 ) : Disposable {
 
@@ -150,6 +153,8 @@ class OpenCodeServer(
         persistSavedPermissions = persistSavedPermissions,
         canAliasWorkspacePaths = { !isAttachOnly() },
         beforeReload = process::reconcileInjectedDefaults,
+        isWorkspaceFolder = isWorkspaceFolder,
+        readSymlinkedDirectories = readSymlinkedDirectories,
     )
 
     fun url(): String = "http://127.0.0.1:${process.port}"

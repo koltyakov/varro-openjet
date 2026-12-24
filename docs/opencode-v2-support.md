@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `e56917e4`, version 1.4.0. Tested baselines are V1 1.19.6 and V2 2.6.7. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `f81a0409`, version 1.5.0. Tested baselines are V1 1.19.6 and V2 2.6.7. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4813,6 +4813,35 @@ and checked both modes after a reload and a restart.
 That run also found that `WebviewHost.reload()` never reloaded the page:
 `JBCefBrowser.loadURL` ignores the address it already shows. **Reload sidebar** and
 recovery from an overfull message queue left the chat unresponsive. Both now reload.
+
+## Varro 1.5.0 sync
+
+Reviewed Varro `e56917e4..f81a0409`. The OpenCode baselines did not change.
+
+| Upstream change | OpenJet |
+| --- | --- |
+| Sessions saved under symlinked paths (upstream #92) | `OpenCodePathAliases`, `RealPaths` and `LocalSessionDirectories` find the other spellings. Session lists, history search, pending requests, shells, permission reviews and the restart and maintenance checks read each one |
+| Prompts from another chat name their sender | `originSessionID` on V2 messages and `session.next.prompt.admitted`, from OpenCode's own `sessionOrigin` metadata |
+| Click a sender to open its chat | `reveal` on `POST /varro/session/:id/reference` |
+| A waiting message that another client removes or reschedules updates the queue | `session.inbox.cancelled` and `session.inbox.delivery.changed` become `session.next.inbox.updated` |
+| Reading an earlier step no longer marks the finished reply as read | V2 idle events carry the time the turn ended. `AttentionNotifications` also alerts again for a turn that background work started |
+| Follow-up side questions put the side thread first | Same prompt text in `OpenCodeV2SideQuestions` |
+| Interrupted prompts return to the composer after a restart | Vendored UI. Its record is part of the saved view snapshot |
+| Text streamed to a hidden view is replayed when it is shown (`missed-stream-text.ts`) | Not needed, because the host never withholds text from a hidden view. `WebviewHost` sends `view/shown` so the page does not animate output that arrived while it was hidden |
+| The editor MCP bridge ignores requests from another spelling (`editor-mcp.ts`) | Not applicable. OpenJet has no editor MCP bridge |
+
+The published 2.6.7 adapter, managed-service and moved-session suites passed without
+skips. A sandbox run on IDE 2026.2.2 covered a chat saved under a symlink, a sender from
+another project and its window, `view/shown`, and a prompt restored after a page reload.
+
+That run also found that opening a chat's folder could replace the current project. For a
+folder without `.idea`, the IDE ignores the request for a new window and asks instead.
+`ProjectWindows` now opens every such folder in its own window, or focuses the window that
+already shows it.
+
+One limit is shared with upstream: `/instance/dispose` reloads only the workspace's own
+path. An MCP change reaches a location loaded under another spelling when OpenCode next
+loads that location.
 
 ## Verification
 

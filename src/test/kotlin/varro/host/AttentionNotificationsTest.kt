@@ -89,6 +89,38 @@ class AttentionNotificationsTest {
         assertNotNull(f.deliver())
     }
 
+    @Test fun `a turn started by background work alerts again after an earlier finish`() {
+        val f = Fixture()
+        f.session()
+        fun status(status: JsonObject, at: Long? = null) = f.event("session.status", Json.obj("sessionID" to "root", "status" to status).apply {
+            at?.let { addProperty("timestamp", it) }
+        })
+        val busy = Json.obj("type" to "busy"); val idle = Json.obj("type" to "idle")
+        status(busy); status(idle, 2000)
+        assertNotNull(f.deliver())
+        status(busy)
+        status(Json.obj("type" to "busy", "background" to true), 2050)
+        status(idle, 2050)
+        assertNotNull(f.deliver(10_000))
+        // Reporting the same finish again adds nothing.
+        status(busy); status(idle, 2050)
+        assertNull(f.deliver(10_000))
+    }
+
+    @Test fun `a finished run alerts once after its earlier step was read`() {
+        for (focused in listOf(false, true)) for (timed in listOf(true, false)) {
+            val f = Fixture()
+            f.session()
+            f.focused = focused
+            f.status("busy")
+            f.event("session.status", Json.obj("sessionID" to "root", "status" to Json.obj("type" to "idle")).apply { if (timed) addProperty("timestamp", 9000) })
+            f.reads["root"] = 1000
+            f.state.read()
+            assertEquals("focused $focused, timed $timed", !focused, f.deliver() != null)
+            assertNull(f.deliver(10_000))
+        }
+    }
+
     private class Fixture {
         var time = 1_000L
         var focused = false

@@ -31,9 +31,37 @@ class RestartPreflightTest {
             assertThrows(IllegalStateException::class.java) {
                 RestartPreflight(true, mapOf("session" to root.toString()), { emptySet() }) { path, options ->
                     if (options.directory != null && path == "/question") error("500 Internal Server Error")
-                    OpenCodeResponse(if (path == "/session/status") Json.obj() else Json.array(emptyList<Any>()))
+                    OpenCodeResponse(when (path) {
+                        "/session/status" -> Json.obj()
+                        "/api/debug/location" -> Json.array(listOf(Json.obj("directory" to root.toString())))
+                        else -> Json.array(emptyList<Any>())
+                    })
                 }.read()
             }
         } finally { root.toFile().deleteRecursively() }
+    }
+
+    @Test fun `v2 reads only loaded locations by their exact spelling`() {
+        val read = mutableListOf<Pair<String?, Boolean>>()
+        val result = RestartPreflight(true, mapOf("observed" to "/observed"), { emptySet() }) { path, options ->
+            if (path == "/session/status") read.add(options.directory to options.exactDirectory)
+            OpenCodeResponse(when {
+                path == "/api/debug/location" -> Json.array(listOf(Json.obj("directory" to "/home/app"), Json.obj("directory" to "/var/home/app")))
+                path.startsWith("/experimental/session") -> Json.array(listOf(Json.obj("id" to "ses_old", "directory" to "/history")))
+                path == "/session/status" -> if (options.directory == "/home/app") Json.obj("ses_shell" to Json.obj("type" to "busy")) else Json.obj()
+                else -> Json.array(emptyList<Any>())
+            })
+        }.read()
+        assertEquals(listOf(null to false, "/home/app" to true, "/var/home/app" to true), read)
+        assertEquals(1, result.get("totalSessionCount").asInt)
+        for (malformed in listOf(Json.obj(), Json.array(listOf(Json.obj())))) assertThrows(RuntimeException::class.java) {
+            RestartPreflight(true, emptyMap(), { emptySet() }) { path, _ ->
+                OpenCodeResponse(when (path) {
+                    "/session/status" -> Json.obj()
+                    "/api/debug/location" -> malformed
+                    else -> Json.array(emptyList<Any>())
+                })
+            }.read()
+        }
     }
 }

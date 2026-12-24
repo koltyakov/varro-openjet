@@ -374,7 +374,7 @@ function SessionHistoryScopePicker(props: {
       setScope(result.scope);
       projectID = result.projectID;
       props.onScopeChange(result.scope, projectID);
-      void reloadSessions().then(() => {
+      void reloadSessions({ scopeChanged: true }).then(() => {
         if (key === saveKey && directory === props.directory) setScopedRowsLoaded(true);
       });
     } catch (error: unknown) {
@@ -639,6 +639,24 @@ export type SessionStatusIndicatorKind =
   | 'plan-ready'
   | 'completed';
 
+type SessionGroupIndicator = SessionStatusIndicatorKind | 'stuck' | 'todo';
+
+/**
+ * Mirrors the badges of the chat title header, which sit at the opposite edge. Marks without a
+ * badge follow the status they refine.
+ */
+const SESSION_GROUP_INDICATOR_ORDER: readonly SessionGroupIndicator[] = [
+  'pending',
+  'stuck',
+  'running',
+  'compacting',
+  'completed',
+  'plan-ready',
+  'attention',
+  'failed',
+  'todo',
+];
+
 const RECENT_SESSION_AGE_MS = 7 * 24 * 60 * 60 * 1000;
 const SESSION_HISTORY_PRELOAD_TARGET = 50;
 const SESSION_PAGE_SIZE = 100;
@@ -697,7 +715,15 @@ type WorktreeSessionGroup = {
 
 type SessionListRowData =
   | { kind: 'session'; key: string; session: Session }
-  | { kind: 'worktree'; key: string; group: WorktreeSessionGroup };
+  | { kind: 'worktree'; key: string; group: WorktreeSessionGroup }
+  | {
+      kind: 'worktree-more';
+      key: string;
+      group: WorktreeSessionGroup;
+      hiddenCount: number;
+    };
+
+const WORKTREE_GROUP_LIMIT = 5;
 
 const actionResults = {
   archive: 'archived',
@@ -894,6 +920,33 @@ function getSessionStatusIndicatorClass(kind: SessionStatusIndicatorKind) {
       return 'is-plan-completed';
     case 'completed':
       return 'is-completed';
+  }
+}
+
+function getSessionGroupIndicatorClass(indicator: SessionGroupIndicator) {
+  if (indicator === 'todo') return 'is-todo';
+  if (indicator === 'stuck') return 'is-pending is-stuck';
+  return getSessionStatusIndicatorClass(indicator);
+}
+
+function getSessionGroupIndicatorTitle(indicator: SessionGroupIndicator) {
+  if (indicator === 'todo') return 'ToDo';
+  if (indicator === 'stuck') return 'Background process may be stuck';
+  return getSessionStatusIndicatorTitle(indicator);
+}
+
+function getSessionGroupIndicatorIcon(indicator: SessionGroupIndicator) {
+  switch (indicator) {
+    case 'stuck':
+      return warningCircleIcon;
+    case 'compacting':
+      return compressIcon;
+    case 'pending':
+      return hourglassIcon;
+    case 'todo':
+      return squareIcon;
+    default:
+      return null;
   }
 }
 
@@ -1312,6 +1365,8 @@ function SessionListContinuation(props: {
   hasMore: boolean;
   loading: boolean;
   error: string | null;
+  /** Capped groups keep the list short, so scrolling cannot tell when to load more. */
+  manual?: boolean;
   onLoadMore: () => Promise<void>;
 }) {
   let sentinelRef: HTMLDivElement | undefined;
@@ -1337,7 +1392,7 @@ function SessionListContinuation(props: {
         const entry = entries.at(-1);
         if (!entry || entry.target !== sentinelRef) return;
         setNearEnd(entry.isIntersecting);
-        if (entry.isIntersecting && !props.error) loadNextPage();
+        if (entry.isIntersecting && !props.error && !props.manual) loadNextPage();
       },
       {
         root: sentinelRef.closest('.session-list-scroll'),
@@ -1350,7 +1405,7 @@ function SessionListContinuation(props: {
   // A page of subagents can leave the sentinel in place. Recheck after each
   // request (including a preload) without clearing the current intersection.
   createEffect(
-    () => props.hasMore && !props.loading && !props.error,
+    () => props.hasMore && !props.loading && !props.error && !props.manual,
     (ready) => {
       if (!ready || !observer || !sentinelRef) return;
       observer.unobserve(sentinelRef);
@@ -1371,8 +1426,13 @@ function SessionListContinuation(props: {
   return (
     <Show when={props.hasMore || props.error}>
       <div ref={observeSentinel} class="session-list-continuation">
-        <Show when={!props.error && (nearEnd() || props.loading)}>
+        <Show when={!props.error && (props.loading || (nearEnd() && !props.manual))}>
           <SessionListSkeleton empty={props.empty} label="Loading more sessions" />
+        </Show>
+        <Show when={props.manual && !props.error && !props.loading}>
+          <button type="button" class="session-search-continue" onClick={loadNextPage}>
+            Load more sessions
+          </button>
         </Show>
         <Show when={props.error}>
           {(message) => <SessionListPageError message={message()} onRetry={loadNextPage} />}
@@ -1474,6 +1534,8 @@ export function SessionListView(props: {
   const ageNow = useMinuteClock(visible);
 
   const [focusedIndex, setFocusedIndex] = createSignal(-1);
+  // Only a selection made by the pointer ends when the pointer leaves its row.
+  let pointerSelected = false;
   const [selectedIds, setSelectedIds] = createSignal<ReadonlyMap<string, 'manual' | 'auto'> | null>(
     null
   );
@@ -1599,6 +1661,9 @@ export function SessionListView(props: {
   const [expandedWorktreeGroups, setExpandedWorktreeGroups] = createSignal<ReadonlySet<string>>(
     () => new Set(worktreeGrouped() ? readStoredStringArray(worktreeExpansionKey()) : [])
   );
+  const [worktreeGroupsShowingAll, setWorktreeGroupsShowingAll] = createSignal<ReadonlySet<string>>(
+    new Set()
+  );
   const isWorktreeGroupExpanded = (group: WorktreeSessionGroup) =>
     expandedWorktreeGroups().has(group.key);
   const arrangeWorktreeRows = (
@@ -1652,17 +1717,34 @@ export function SessionListView(props: {
       session,
     }));
     const visibleSessions = [...pinnedSessions];
+    const showingAll = worktreeGroupsShowingAll();
     for (const group of orderedGroups) {
       rows.push({ kind: 'worktree', key: `worktree:${group.key}`, group });
       if (!isWorktreeGroupExpanded(group)) continue;
-      for (const session of group.sessions) {
+      // Bulk actions must only target rows the user can see, so selection mode shows them all.
+      const shown =
+        selecting() || showingAll.has(group.key)
+          ? group.sessions
+          : group.sessions.slice(0, WORKTREE_GROUP_LIMIT);
+      for (const session of shown) {
         rows.push({ kind: 'session', key: session.id, session });
         visibleSessions.push(session);
+      }
+      if (shown.length < group.sessions.length) {
+        rows.push({
+          kind: 'worktree-more',
+          key: `worktree-more:${group.key}`,
+          group,
+          hiddenCount: group.sessions.length - shown.length,
+        });
       }
     }
     return { rows, visibleSessions };
   };
-  const toggleWorktreeGroup = (group: WorktreeSessionGroup) =>
+  const toggleWorktreeGroup = (group: WorktreeSessionGroup) => {
+    setWorktreeGroupsShowingAll(
+      (current) => new Set([...current].filter((key) => key !== group.key))
+    );
     setExpandedWorktreeGroups((current) => {
       const next = new Set(current);
       if (next.has(group.key)) next.delete(group.key);
@@ -1670,6 +1752,7 @@ export function SessionListView(props: {
       writeStored(worktreeExpansionKey(), next.size ? [...next] : null);
       return next;
     });
+  };
   const arrangeSection = (sessions: Session[]) =>
     worktreeGrouped() ? arrangeWorktreeRows(sessions).visibleSessions : sessions;
   const getSessionFolderLabel = (session: Session): string | null => {
@@ -1857,6 +1940,47 @@ export function SessionListView(props: {
       deriveSessionIndicators(indicatorSessions(), pendingBackgroundIds(), indicatorReadState())
   );
   const sessionIndicators = createStableSessionIndicators(rawSessionIndicators);
+  const isAwaitingUser = (sessionId: string) => {
+    const { attentionIds, permissionIds, questionIds } = sessionIndicators();
+    return (
+      attentionIds.has(sessionId) || permissionIds.has(sessionId) || questionIds.has(sessionId)
+    );
+  };
+  const hasUnreadFailure = (sessionId: string) =>
+    sessionIndicators().failedIds.has(sessionId) && isSessionFailureUnread(sessionId);
+  /** The distinct marks that the rows of a group show. */
+  const getGroupIndicators = (sessions: readonly Session[]): SessionGroupIndicator[] => {
+    const indicators = sessionIndicators();
+    const todoIds = new Set(state.todoSessionIds);
+    const shown = new Set<SessionGroupIndicator>();
+    for (const session of sessions) {
+      const { id } = session;
+      const isPlan = indicators.planReadyIds.has(id);
+      const isUnreadCompletion =
+        indicators.newlyCompletedIds.has(id) ||
+        (isPlan && isSessionUnread(id, getSessionPlanUpdatedAt(id, session.time.updated)));
+      const hasPendingInput = isAwaitingUser(id);
+      const kind = getSessionStatusIndicatorKind({
+        isFailed: hasUnreadFailure(id),
+        hasPendingInput,
+        isRunning: indicators.runningIds.has(id),
+        isCompacting: indicators.compactingIds.has(id),
+        isPending: indicators.pendingIds.has(id),
+        isPlanReady: isPlan && isUnreadCompletion,
+        isCompleted: isUnreadCompletion,
+      });
+      // A failed row hides its own pending request, but the group must still report the decision.
+      if (hasPendingInput) shown.add('attention');
+      if (
+        kind === 'pending' &&
+        findStuckBackgroundReason(getSessionTreeIds(id), state.sessionStatus)
+      )
+        shown.add('stuck');
+      else if (kind) shown.add(kind);
+      else if (todoIds.has(id)) shown.add('todo');
+    }
+    return SESSION_GROUP_INDICATOR_ORDER.filter((indicator) => shown.has(indicator));
+  };
   const queuedMessageCounts = createMemo(() => {
     const counts = new Map<string, number>();
     for (const item of state.queuedMessages) {
@@ -2543,15 +2667,26 @@ export function SessionListView(props: {
     }
   );
 
+  let focusableIds: string[] = [];
   createEffect(
-    () => visibleSessions().length,
-    (length) => {
+    () => visibleSessions().map((session) => session.id),
+    (ids) => {
+      const previousIds = focusableIds;
+      focusableIds = ids;
       setFocusedIndex((current) => {
-        if (length === 0) return -1;
         if (current < 0) return current;
-        return Math.min(current, length - 1);
+        // Follow the session when rows move. If it left the list, stay at the same position.
+        const moved = ids.indexOf(previousIds[current] ?? '');
+        return moved >= 0 ? moved : Math.min(current, ids.length - 1);
       });
     }
+  );
+  createEffect(
+    () => [expandedGroupedSection(), folderFilter()],
+    () => {
+      setWorktreeGroupsShowingAll(new Set<string>());
+    },
+    { defer: true }
   );
 
   const toggleGroupedSection = (section: SessionListGroupedSection) => {
@@ -2622,6 +2757,12 @@ export function SessionListView(props: {
                     ? !isWorktreeGroupExpanded(current.group)
                     : false;
                 }}
+                indicators={() => {
+                  const current = rowsByKey().get(rowKey);
+                  return current?.kind === 'worktree'
+                    ? getGroupIndicators(current.group.sessions)
+                    : [];
+                }}
                 onToggle={() => {
                   const current = rowsByKey().get(rowKey);
                   if (current?.kind === 'worktree') toggleWorktreeGroup(current.group);
@@ -2638,6 +2779,38 @@ export function SessionListView(props: {
                   setWorktreeMenu({ x: event.clientX, y: event.clientY, group });
                 }}
               />
+            );
+          }
+          if (initial?.kind === 'worktree-more') {
+            const hiddenCount = () => {
+              const current = rowsByKey().get(rowKey);
+              return current?.kind === 'worktree-more' ? current.hiddenCount : initial.hiddenCount;
+            };
+            const hiddenSummary = () => {
+              const current = rowsByKey().get(rowKey);
+              if (current?.kind !== 'worktree-more') return '';
+              const hidden = current.group.sessions.slice(-current.hiddenCount);
+              const waiting = hidden.filter(({ id }) => isAwaitingUser(id)).length;
+              const failed = hidden.filter(({ id }) => hasUnreadFailure(id)).length;
+              return [
+                waiting ? ` · ${waiting} need${waiting === 1 ? 's' : ''} input` : '',
+                failed ? ` · ${failed} failed` : '',
+              ].join('');
+            };
+            return (
+              <button
+                type="button"
+                ref={(element) => observe(element)}
+                class="session-worktree-group-more"
+                data-session-list-row={rowKey}
+                onClick={() => {
+                  focusList();
+                  setWorktreeGroupsShowingAll((current) => new Set(current).add(initial.group.key));
+                }}
+              >
+                Show {hiddenCount()} more
+                {hiddenSummary()}
+              </button>
             );
           }
           const sessionId = rowKey;
@@ -2687,7 +2860,18 @@ export function SessionListView(props: {
               }
               itemIndex={() => indexOffset + index()}
               focusedIndex={focusedIndex}
-              setFocusedIndex={setFocusedIndex}
+              onButtonFocus={(fromKeyboard) => {
+                if (fromKeyboard) pointerSelected = false;
+                setFocusedIndex(indexOffset + index());
+              }}
+              onPointerSelect={() => {
+                pointerSelected = true;
+                setFocusedIndex(indexOffset + index());
+              }}
+              onPointerLeave={() => {
+                if (pointerSelected && focusedIndex() === indexOffset + index())
+                  setFocusedIndex(-1);
+              }}
               selection={rowSelection(sessionId)}
               onToggleSelection={toggleSelection}
               onToggleArchive={
@@ -2847,6 +3031,7 @@ export function SessionListView(props: {
                 <Show when={!recent}>
                   <SessionListContinuation
                     empty={items().length === 0}
+                    manual={worktreeGrouped()}
                     hasMore={hasMore()}
                     loading={archive ? archiveLoading() : state.sessionsLoadingMore}
                     error={archive ? archiveError() : state.sessionsPaginationError}
@@ -2956,7 +3141,7 @@ export function SessionListView(props: {
     if (
       e.target instanceof Element &&
       e.target.closest(
-        '.session-list-search button, .session-search-continue, .session-list-selection, .session-list-section-header, .session-worktree-group-header, .session-selection-notice'
+        '.session-list-search button, .session-search-continue, .session-list-selection, .session-list-section-header, .session-worktree-group-header, .session-worktree-group-more, .session-selection-notice'
       )
     )
       return;
@@ -2974,6 +3159,7 @@ export function SessionListView(props: {
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       e.stopPropagation();
+      pointerSelected = false;
       setFocusedIndex((i) => {
         const next = i + 1;
         return next >= sessions.length ? 0 : next;
@@ -2985,6 +3171,7 @@ export function SessionListView(props: {
     if (e.key === 'ArrowUp') {
       e.preventDefault();
       e.stopPropagation();
+      pointerSelected = false;
       setFocusedIndex((i) => {
         const next = i - 1;
         return next < 0 ? sessions.length - 1 : next;
@@ -3448,6 +3635,7 @@ function SessionWorktreeGroupHeader(props: {
   observe: (element: HTMLElement) => void;
   group: () => WorktreeSessionGroup;
   collapsed: () => boolean;
+  indicators: () => SessionGroupIndicator[];
   onToggle: () => void;
   onNewSession: () => void;
   onContextMenu: (event: MouseEvent, group: WorktreeSessionGroup) => void;
@@ -3486,6 +3674,21 @@ function SessionWorktreeGroupHeader(props: {
           <Show when={props.group().sessions.length > 0 || !state.sessionsHasMore}>
             <span class="session-worktree-group-count">({props.group().sessions.length})</span>
           </Show>
+        </span>
+        <span class="session-worktree-group-status">
+          <For each={props.indicators()}>
+            {(indicator) => (
+              <span
+                class={`session-worktree-group-indicator session-status-indicator ${getSessionGroupIndicatorClass(indicator)}`}
+                title={getSessionGroupIndicatorTitle(indicator)}
+                aria-label={getSessionGroupIndicatorTitle(indicator)}
+              >
+                <Show when={getSessionGroupIndicatorIcon(indicator)}>
+                  {(icon) => <UiIcon source={icon()} width={12} height={12} />}
+                </Show>
+              </span>
+            )}
+          </For>
         </span>
       </button>
       <Tooltip content={newSessionLabel()} delay={500}>
@@ -3777,7 +3980,9 @@ function SessionListItem(props: {
   activeStartedAt: number | null;
   itemIndex: () => number;
   focusedIndex: () => number;
-  setFocusedIndex: (index: number) => void;
+  onButtonFocus: (fromKeyboard: boolean) => void;
+  onPointerSelect: () => void;
+  onPointerLeave: () => void;
   selection?: SessionRowSelection;
   onToggleSelection: (id: string) => void;
   onToggleArchive?: () => void;
@@ -4106,10 +4311,11 @@ function SessionListItem(props: {
       data-tree-depth={props.treeGuides.length > 0 ? props.treeGuides.length : undefined}
       inert={props.actions.sessionId() ? true : undefined}
       onMouseMove={() => {
-        if (!props.actions.sessionId()) props.setFocusedIndex(props.itemIndex());
+        if (!props.actions.sessionId()) props.onPointerSelect();
       }}
       onMouseLeave={() => {
-        if (!props.actions.sessionId()) props.setFocusedIndex(-1);
+        // Rows moving under a resting pointer also fire this, after the keyboard chose a row.
+        if (!props.actions.sessionId()) props.onPointerLeave();
       }}
       onPointerDown={handleRowPointerDown}
       onPointerUp={handleRowPointerUp}
@@ -4209,8 +4415,10 @@ function SessionListItem(props: {
         aria-pressed={ariaBoolean(props.selection && props.selection === 'selected')}
         aria-disabled={props.selection === 'excluded' ? 'true' : undefined}
         aria-describedby={props.queuedMessageCount > 0 ? queuedMessageDescriptionId : undefined}
-        onFocus={() => {
-          if (!props.actions.sessionId()) props.setFocusedIndex(props.itemIndex());
+        onFocus={(event) => {
+          // Mouse clicks focus the button too, but only keyboard focus is `:focus-visible`.
+          if (!props.actions.sessionId())
+            props.onButtonFocus(event.currentTarget.matches(':focus-visible'));
         }}
       >
         <Show when={props.treeGuides.length > 0}>

@@ -46,12 +46,10 @@ import {
   getSessionReferenceLookupScope,
   lookupSessionReferences,
 } from '../../lib/session-reference-lookups';
-import { client } from '../../lib/client';
-import { showSessionActionFeedback } from '../chat/SessionActionFeedback';
-import { rememberDirectSessionReturn } from '../../lib/session-navigation';
+import { openSessionReference } from './open-session-reference';
 import { state } from '../../lib/state';
 import { observeSettledResize } from '../../lib/settled-resize-observer';
-import { selectSession } from '../../hooks/useOpenCode';
+import { isPromptExpanded } from '../../lib/tool-call-expansion-state';
 import type { AgentPart, FilePart, MessageEntry, Part, UserMessage } from '../../types';
 import {
   formatContextLineRanges,
@@ -80,6 +78,7 @@ import {
 import { getLinkContext } from '../../lib/link-context';
 import { formatAgentLabel } from '../../lib/format';
 import { AgentChip } from './AgentChip';
+import { PromptActions } from './PromptActions';
 import { InlineMessageImage } from '../InlineMessageImage';
 import { MaterialChipIcon } from '../MaterialChipIcon';
 import { isFunction } from '../../lib/runtime-values';
@@ -145,13 +144,17 @@ type InlineTextSegment =
   | { type: 'session'; reference: SessionReference }
   | Extract<ExternalLinkTextSegment, { type: 'external-link' }>;
 const USER_CODE_FENCE_RE = /```([^\n`]*)\n([\s\S]*?)```/g;
-function bindUserMessageOverflowFade(trackText: () => string[]) {
+function bindUserMessageOverflowFade(
+  trackText: () => readonly [string[], boolean],
+  onOverflow: (overflow: boolean, element: HTMLElement) => void
+) {
   let element: HTMLElement | undefined;
   let stopObservingResize: (() => void) | undefined;
   const update = () => {
     if (!element) return;
     const hasMoreBelow = element.scrollTop + element.clientHeight < element.scrollHeight - 1;
     element.classList.toggle('has-more-below', hasMoreBelow);
+    onOverflow(hasMoreBelow, element);
     for (const codeBlock of element.querySelectorAll<HTMLElement>(
       '.user-message-code-block:not(.user-message-terminal-code-block) pre.code-block'
     )) {
@@ -162,17 +165,20 @@ function bindUserMessageOverflowFade(trackText: () => string[]) {
     }
   };
 
-  createEffect(trackText, () => {
-    queueMicrotask(update);
-  });
+  // The transcript measures new rows right after the flush that mounts them. A later
+  // check would add the disclosure to a measured row and move everything below it.
+  createEffect(trackText, () => untrack(update));
   onCleanup(() => {
     element?.removeEventListener('scroll', update);
     stopObservingResize?.();
+    element = undefined;
   });
   return (target: HTMLElement) => {
     element = target;
     element.addEventListener('scroll', update, { passive: true });
-    stopObservingResize = observeSettledResize(element, update);
+    // Adding the disclosure changes row height. Do it while width reflow still
+    // owns the scroll anchor, before the transcript's resize observer runs.
+    stopObservingResize = observeSettledResize(element, update, 'frame');
   };
 }
 
@@ -318,7 +324,7 @@ export function isWrapperlessUserMessageContent(parsed: ParsedUserMessageContent
   const attachmentCount =
     parsed.attachments.length + parsed.fileParts.length + parsed.agentParts.length;
   if (attachmentCount === 0) return false;
-  if (parsed.messageTexts.length === 0) return true;
+  if (!parsed.messageTexts.some((text) => text.trim())) return true;
 
   const indexedAttachments = parsed.attachments.map((attachment, index) => ({
     id: `attachment-${index}`,
@@ -532,12 +538,46 @@ export function getUserMessagePreviewTextFromContent(parsed: ParsedUserMessageCo
 
 export function UserMessageContent(props: {
   parts: Part[];
+  attachmentOnly?: boolean;
+  promptId?: string;
+  onTextOverflow?: (overflow: boolean) => void;
   leadingAgent?: string;
   promptNumber?: number | string;
   onMessageHoverChange?: (hovering: boolean) => void;
 }) {
   const parsed = createMemo(() => parseUserMessageContent(props.parts));
   const messageTexts = createMemo(() => getDisplayMessageTexts(parsed()));
+  const hasMessageText = createMemo(() => messageTexts().some((text) => /\S/.test(text)));
+  const expanded = createMemo(() => !!props.promptId && isPromptExpanded(props.promptId));
+  const [overflow, setOverflow] = createSignal(false);
+  const expandable = createMemo(() => !!props.promptId && (overflow() || expanded()));
+  const [clippedMarkers, setClippedMarkers] = createSignal<ReadonlySet<string>>(new Set(), {
+    equals: (a, b) => a.size === b.size && [...a].every((marker) => b.has(marker)),
+  });
+  function measurePreview(hasMore: boolean, element: HTMLElement) {
+    props.onTextOverflow?.(hasMore);
+    if (!props.promptId || expanded()) return;
+    setOverflow(hasMore);
+    const controls =
+      hasMore && element.querySelectorAll<HTMLElement>('.inline-chip, button, a, [tabindex]');
+    if (!controls || !controls.length) {
+      if (clippedMarkers().size) setClippedMarkers(new Set<string>());
+      return;
+    }
+    // A reference may occur on both sides of the cutoff. Only surface it
+    // in the leading strip if none of its inline controls are visible.
+    const bottom = element.getBoundingClientRect().bottom;
+    const visible = new Set<string>();
+    const clipped = new Set<string>();
+    for (const control of controls) {
+      const hidden = control.getBoundingClientRect().bottom > bottom + 1;
+      control.classList.toggle('prompt-clipped', hidden);
+      const marker = control.dataset.copyMarker;
+      if (marker) (hidden ? clipped : visible).add(marker);
+    }
+    for (const marker of visible) clipped.delete(marker);
+    setClippedMarkers(clipped);
+  }
   const agentParts = createMemo(() => getDisplayAgentParts(parsed()));
   const leadingAgentPart = createMemo<AgentPart | null>(() => {
     if (!props.leadingAgent) return null;
@@ -560,10 +600,7 @@ export function UserMessageContent(props: {
     getInlineAttachmentIds(messageTexts(), indexedAttachments())
   );
   const expandedTerminalAttachment = createMemo(() => {
-    if (
-      messageTexts().length !== 0 ||
-      parsed().fileParts.some((part) => part.mime.startsWith('image/'))
-    ) {
+    if (hasMessageText() || parsed().fileParts.some((part) => part.mime.startsWith('image/'))) {
       return null;
     }
     const terminals = parsed().attachments.filter(
@@ -598,16 +635,13 @@ export function UserMessageContent(props: {
     parsed().fileParts.filter((part) => part.mime.startsWith('image/'))
   );
   const otherFileParts = createMemo(() =>
-    parsed().fileParts.filter(
-      (part) =>
-        !part.mime.startsWith('image/') &&
-        !parsed().messageTexts.some((text) => {
-          const marker = getInlineFileMarker(part);
-          return marker && text.includes(marker);
-        })
-    )
+    parsed().fileParts.filter((part) => {
+      if (part.mime.startsWith('image/')) return false;
+      const marker = getInlineFileMarker(part);
+      return !marker || !parsed().messageTexts.some((text) => text.includes(marker));
+    })
   );
-  const displayAttachments = createMemo<DisplayMessageAttachment[]>(() => [
+  const leadingAttachments = createMemo<DisplayMessageAttachment[]>(() => [
     ...(leadingAgentPart() ? [{ type: 'agent' as const, part: leadingAgentPart()! }] : []),
     ...visibleAttachments().map(({ attachment }) => ({
       type: 'message' as const,
@@ -615,8 +649,34 @@ export function UserMessageContent(props: {
     })),
     ...otherFileParts().map((part) => ({ type: 'file-part' as const, part })),
   ]);
+  const previewAttachments = createMemo<DisplayMessageAttachment[]>(() => {
+    const markers = clippedMarkers();
+    if (!markers.size) return [];
+    const items: DisplayMessageAttachment[] = [];
+    for (const { id, marker, attachment } of indexedAttachments()) {
+      if (marker && markers.has(marker) && inlineAttachmentIds().has(id))
+        items.push({ type: 'message', attachment });
+    }
+    // Images already have their own tiles.
+    for (const part of parsed().fileParts) {
+      const marker = getInlineFileMarker(part);
+      if (marker && markers.has(marker)) items.push({ type: 'file-part', part });
+    }
+    for (const part of inlineAgentParts()) {
+      if (markers.has(part.source?.value || `@${part.name}`)) items.push({ type: 'agent', part });
+    }
+    return items;
+  });
+  const displayAttachments = createMemo(() =>
+    previewAttachments().length && !expanded()
+      ? [...leadingAttachments(), ...previewAttachments()]
+      : leadingAttachments()
+  );
   const attachmentCount = createMemo(() => displayAttachments().length);
-  const hasMessageText = createMemo(() => messageTexts().length > 0);
+  // When the last chip returns inline, keep the space it occupied above
+  // the bubble. At scrollTop=0 the transcript cannot compensate by scrolling.
+  const reservePreviewStrip = () =>
+    expanded() && !leadingAttachments().length && previewAttachments().length > 0;
   const hasImageTiles = createMemo(() => hasMessageText() && imageParts().length > 0);
   const [activeImageIndex, setActiveImageIndex] = createSignal(0);
   const [previewIndex, setPreviewIndex] = createSignal<number | null>(null);
@@ -689,7 +749,7 @@ export function UserMessageContent(props: {
     parsed().attachments.length > 0 ||
     parsed().agentParts.length > 0;
   const hasTrailingAttachmentContent = () =>
-    messageTexts().length > 0 ||
+    hasMessageText() ||
     imageParts().length > 0 ||
     visibleAgentParts().length > 0 ||
     !!expandedTerminalAttachment();
@@ -708,18 +768,52 @@ export function UserMessageContent(props: {
     const commonAncestor = range.commonAncestorContainer;
     if (commonAncestor !== currentTarget && !currentTarget.contains(commonAncestor)) return;
 
-    const copiedText = normalizeCopiedSelectionText(
-      extractCopiedSelectionText(currentTarget, range)
-    );
+    // Mentions in the text already carry their canonical copy markers.
+    const text =
+      !expanded() &&
+      previewAttachments().length > 0 &&
+      currentTarget.querySelector('.user-message-text-scroll');
+    const source = text && rangeIntersectsNode(range, text) ? text : currentTarget;
+    const copiedText = normalizeCopiedSelectionText(extractCopiedSelectionText(source, range));
     if (!copiedText) return;
 
     event.clipboardData.setData('text/plain', copiedText);
     event.preventDefault();
   };
 
+  const promptContent = () => (
+    <>
+      <UserMessageTextList
+        promptId={props.promptId}
+        expanded={expanded()}
+        onTextOverflow={measurePreview}
+        sessionID={props.parts[0]?.sessionID}
+        messageTexts={messageTexts()}
+        attachments={indexedAttachments()}
+        imageParts={imageParts()}
+        fileParts={parsed().fileParts}
+        agentParts={inlineAgentParts()}
+        onOpenImagePreview={openImagePreview}
+      />
+      <Show when={expandable()}>
+        <PromptActions
+          messageId={props.promptId!}
+          expanded={expanded()}
+          text={parsed().messageTexts.join('\n')}
+        />
+      </Show>
+    </>
+  );
+
   return (
     <div
-      class={`rendered-markdown${imageParts().length > 0 ? ' user-message-content-has-image' : ''}`}
+      class={[
+        'rendered-markdown',
+        {
+          'user-message-content-has-image': imageParts().length > 0,
+          'reserve-preview-strip': reservePreviewStrip(),
+        },
+      ]}
       onCopy={handleCopy}
     >
       <Show when={hasImageTiles()}>
@@ -758,20 +852,7 @@ export function UserMessageContent(props: {
         {(attachment) => <TerminalMessageCodeBlock attachment={attachment()} />}
       </Show>
       <Show when={hasMessageText()}>
-        <Show
-          when={hasImageTiles()}
-          fallback={
-            <UserMessageTextList
-              sessionID={props.parts[0]?.sessionID}
-              messageTexts={messageTexts()}
-              attachments={indexedAttachments()}
-              imageParts={imageParts()}
-              fileParts={parsed().fileParts}
-              agentParts={inlineAgentParts()}
-              onOpenImagePreview={openImagePreview}
-            />
-          }
-        >
+        <Show when={hasImageTiles() && !props.attachmentOnly} fallback={promptContent()}>
           <div
             class="user-message-image-text-bubble"
             onMouseEnter={() => props.onMessageHoverChange?.(true)}
@@ -783,15 +864,7 @@ export function UserMessageContent(props: {
                 </span>
               )}
             </Show>
-            <UserMessageTextList
-              sessionID={props.parts[0]?.sessionID}
-              messageTexts={messageTexts()}
-              attachments={indexedAttachments()}
-              imageParts={imageParts()}
-              fileParts={parsed().fileParts}
-              agentParts={inlineAgentParts()}
-              onOpenImagePreview={openImagePreview}
-            />
+            {promptContent()}
           </div>
         </Show>
       </Show>
@@ -828,6 +901,9 @@ export function UserMessageContent(props: {
 
 function UserMessageTextList(props: {
   sessionID?: string;
+  promptId?: string;
+  expanded: boolean;
+  onTextOverflow: (overflow: boolean, element: HTMLElement) => void;
   messageTexts: string[];
   attachments: IndexedMessageAttachment[];
   fileParts: FilePart[];
@@ -837,8 +913,17 @@ function UserMessageTextList(props: {
 }) {
   return (
     <div
-      class="user-message-text-scroll"
-      ref={bindUserMessageOverflowFade(() => props.messageTexts)}
+      class={[
+        'user-message-text-scroll',
+        {
+          'prompt-preview': !!props.promptId && !props.expanded,
+          'prompt-expanded': props.expanded,
+        },
+      ]}
+      ref={bindUserMessageOverflowFade(
+        () => [props.messageTexts, props.expanded],
+        props.onTextOverflow
+      )}
     >
       <For each={props.messageTexts}>
         {(text) => (
@@ -1450,16 +1535,7 @@ function SessionReferenceLink(props: { reference: SessionReference }) {
   const openSession = (event: MouseEvent) => {
     event.preventDefault();
     event.stopPropagation();
-    if (props.reference.external) {
-      void client.varro.session
-        .openReference(props.reference.id)
-        .catch(() => showSessionActionFeedback('Could not open the project window', 'warning'));
-      return;
-    }
-    if (state.activeSessionId) {
-      rememberDirectSessionReturn(props.reference.id, state.activeSessionId);
-    }
-    void selectSession(props.reference.id, { directory: props.reference.directory });
+    void openSessionReference(props.reference);
   };
 
   return (
@@ -2516,6 +2592,7 @@ function extractCopiedSelectionText(node: Node, range: Range): string {
 
   // SAFETY: The surrounding shape or discriminator check establishes the HTMLElement contract used below.
   const element = node as HTMLElement;
+  if (element.matches('.prompt-actions, .message-attachment-measure')) return '';
   if (element.tagName === 'BR') return '\n';
 
   const copyMarker = element.dataset.copyMarker;

@@ -4,10 +4,6 @@ import com.google.gson.JsonObject
 import varro.protocol.Json
 import varro.protocol.asObjectOrNull
 import varro.protocol.str
-import java.nio.file.Files
-import java.nio.file.Path
-import java.nio.file.NoSuchFileException
-import java.nio.file.attribute.BasicFileAttributes
 
 internal class RestartPreflight(
     private val globalStatus: Boolean,
@@ -19,7 +15,8 @@ internal class RestartPreflight(
         val directories = observedDirectories.toMutableMap()
         val blocking = mutableSetOf<String>()
         fun snapshot(directory: String?) {
-            val options = RequestOptions(directory = directory, unscoped = directory == null)
+            // Loaded V2 locations use OpenCode's spelling, including saved symlink paths.
+            val options = RequestOptions(directory = directory, unscoped = directory == null, exactDirectory = globalStatus && directory != null)
             val statuses = request("/session/status", options).data.asObjectOrNull()
                 ?: error("Invalid OpenCode session status")
             statuses.entrySet().forEach { (id, value) ->
@@ -47,13 +44,16 @@ internal class RestartPreflight(
             val id = session.str("id")?.takeIf(String::isNotBlank) ?: error("Invalid session ID")
             directories[id] = session.str("directory")?.takeIf(String::isNotBlank) ?: error("Invalid session directory")
         }
-        directories.values.toSet().forEach { directory ->
-            if (globalStatus) {
-                try { Files.readAttributes(Path.of(directory), BasicFileAttributes::class.java) }
-                catch (_: NoSuchFileException) { return@forEach }
-            }
-            snapshot(directory)
+        // V2 attention and shells belong to loaded locations, not session history. Reading a historical
+        // folder would start its plugins and MCP servers, or block on a disconnected mount.
+        val locations = if (!globalStatus) directories.values.toSet() else {
+            val loaded = request("/api/debug/location", RequestOptions(unscoped = true)).data
+            require(loaded?.isJsonArray == true) { "Invalid OpenCode loaded location list" }
+            loaded.asJsonArray.map {
+                it.asObjectOrNull().str("directory")?.takeIf(String::isNotBlank) ?: error("Invalid OpenCode loaded location list")
+            }.toSet()
         }
+        locations.forEach(::snapshot)
         blocking.addAll(pending())
         return Json.obj("totalSessionCount" to blocking.size, "directories" to Json.array(
             blocking.groupingBy { directories[it] ?: "Unknown directory" }.eachCount().map { (directory, count) ->

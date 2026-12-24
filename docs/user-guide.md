@@ -76,6 +76,9 @@ Use the commit toolbar to generate a commit message. This leaves staging and com
 - Reading a reply in one project window clears its unread marker in the other windows. Replies that arrive while you are away stay unread.
 - Expand **Archive** to browse archived chats. It appears when the selected scope has archived chats.
 - Restore deleted sessions from the recycle bin for up to seven days. Chats deleted in VS Code also appear there, but VS Code decides when they expire.
+- Folder and worktree headers show the statuses of their chats, even when the group is collapsed. In **Worktree** scope, each group shows up to five chats until you choose **Show more**.
+- Chats saved under a symlinked path to the project folder appear with the project's other chats.
+- On OpenCode V2, a message sent by an agent in another chat names that chat. Click the name to open it, in its own project window if needed.
 
 Choose **Nested** to include subfolders or **Worktree** to group chats by Git checkout. Search for `*` on its own to show only subfolders or only other worktrees. The picker appears when another scope has chats or there is older history to check.
 

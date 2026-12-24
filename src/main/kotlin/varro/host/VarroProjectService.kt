@@ -136,6 +136,10 @@ class VarroProjectService(private val project: Project) : Disposable {
         settings = settings,
         initialSavedPermissions = store.serverMemoryPermissions,
         persistSavedPermissions = { store.serverMemoryPermissions = it },
+        isWorkspaceFolder = { it in transferRoots() },
+        readSymlinkedDirectories = { version ->
+            LocalSessionDirectories.symlinked(LocalUsageDatabase.defaultPath(com.intellij.util.EnvironmentUtil.getEnvironmentMap()), version)
+        },
         workspaceCwd = { project.guessProjectDir()?.path ?: project.basePath },
     )
 
@@ -1364,9 +1368,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 val directory = transfers.openDirectory(sessionId) ?: return@executeOnPooledThread
                 check(java.nio.file.Files.isDirectory(java.nio.file.Path.of(directory))) { "The conversation's folder is not available on this computer." }
                 ApplicationManager.getApplication().invokeLater {
-                    if (!project.isDisposed) com.intellij.ide.impl.ProjectUtil.openOrImport(
-                        java.nio.file.Path.of(directory), com.intellij.ide.impl.OpenProjectTask.build().withForceOpenInNewFrame(true),
-                    )
+                    if (!project.isDisposed) ProjectWindows.open(java.nio.file.Path.of(directory))
                 }
             } catch (failure: Exception) {
                 notify(failure.message ?: "Could not open transferred conversation", NotificationType.ERROR)
@@ -1387,9 +1389,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 val path = java.nio.file.Path.of(location.str("directory")!!)
                 check(java.nio.file.Files.isDirectory(path)) { "The conversation's folder is not available on this computer." }
                 ApplicationManager.getApplication().invokeLater {
-                    if (!project.isDisposed) com.intellij.ide.impl.ProjectUtil.openOrImport(
-                        path, com.intellij.ide.impl.OpenProjectTask.build().withForceOpenInNewFrame(true),
-                    )
+                    if (!project.isDisposed) ProjectWindows.open(path)
                 }
             } catch (failure: Exception) {
                 notify(failure.message ?: "Could not open conversation folder", NotificationType.ERROR)
@@ -1830,6 +1830,14 @@ class VarroProjectService(private val project: Project) : Disposable {
     @JvmOverloads
     fun openSession(sessionId: String, directory: String? = null): CompletableFuture<Void> =
         revealSession(sessionId, directory) { false }
+
+    /** Shows a conversation that a link in another project's window points to. */
+    internal fun revealReferencedSession(sessionId: String, directory: String) {
+        openSession(sessionId, directory).exceptionally {
+            notify(it.cause?.message ?: "Could not open the sending session", NotificationType.WARNING)
+            null
+        }
+    }
 
     private fun revealSession(sessionId: String, directory: String?, authorized: (String) -> Boolean): CompletableFuture<Void> {
         val app = ApplicationManager.getApplication()

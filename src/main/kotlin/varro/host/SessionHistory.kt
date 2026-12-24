@@ -231,6 +231,8 @@ internal class SessionHistory(
 
         if (previous?.stream == null && !backend.isAttachOnly()) {
             val local = try {
+                // Rows below resolve to workspace paths only after their saved spellings are known.
+                backend.savedDirectories(match.root, batch.options(match.root))
                 backend.localDirectories(match.root, match.git, hidden, batch.options(match.root)::checkCancelled)
             } catch (_: Exception) {
                 batch.checkCaller()
@@ -283,6 +285,8 @@ internal class SessionHistory(
             val projectID = project.text("id")!!
             require(previous?.project == null || previous.project == projectID) { "The session search project has changed" }
             val match = matcher(root, project, batch)
+            // Wildcard pages list every directory, so learn this folder's other spellings first.
+            backend.savedDirectories(root, batch.options(root))
             val scope = if (key.scope == "project" && match.git != null) "project" else "descendants"
             val matches = { dir: String, id: String? -> match.classify(dir, id) == scope }
             batch.checkCaller()
@@ -295,7 +299,11 @@ internal class SessionHistory(
             val streams = previous?.streams?.map { it.copy(buffered = ArrayDeque(it.buffered.filter(::admitted))) } ?: run {
                 val local = if (backend.apiVersion == 2 && !backend.isAttachOnly())
                     inventory(state, match, batch, older = false).directories?.get(scope) else null
-                if (local != null && local.size <= 8) local.map { HistoryStream(directory = it, size = minOf(limit + 1, 250)) }
+                val size = minOf(limit + 1, 250)
+                if (local != null && local.size <= 8) local.flatMap { directory ->
+                    listOf(HistoryStream(directory = directory, size = size)) + backend.savedDirectories(directory, batch.options(directory))
+                        .map { HistoryStream(directory = it, exactDirectory = true, size = size) }
+                }
                 else listOf(HistoryStream(projectID = match.git.takeIf { scope == "project" && backend.apiVersion == 2 }))
             }
             val page = linkedMapOf<String, JsonObject>()

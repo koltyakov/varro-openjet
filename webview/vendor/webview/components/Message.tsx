@@ -80,6 +80,7 @@ import { playIcon, xmarkCircleSolidIcon } from '../lib/ui-icons';
 import { getStopProcessActionLabel } from '../lib/background-process-action';
 import { getFollowupActionTitle, readFollowupText } from '../../shared/followups';
 import { FollowupAction } from './message/FollowupAction';
+import { CrossSessionMessage } from './message/CrossSessionMessage';
 import { UiIcon } from './UiIcon';
 import { isPlanImplementationMessage } from './message-list/plan-actions';
 import { getPresentationPartKey } from './message-list/streaming-presentation';
@@ -228,7 +229,8 @@ export function Message(props: {
     (isUserMessageHoverActive() && hoverTimestampMessageId() === props.info.id);
   const notifyUserMessageHoverChange = (hovering: boolean) => {
     if (isUser()) {
-      if (!isSteeringMessage()) props.onTurnHoverChange?.(props.info.id, hovering);
+      if (!originSessionID() && !isSteeringMessage())
+        props.onTurnHoverChange?.(props.info.id, hovering);
     } else props.onResponseHoverChange?.(props.info.id, hovering);
     if (hoverIntentTimer) {
       clearTimeout(hoverIntentTimer);
@@ -277,7 +279,8 @@ export function Message(props: {
     if (timestampTransitionTimer) clearTimeout(timestampTransitionTimer);
     if (hoveredUserMessageId) onUserMessageHoverChange?.(hoveredUserMessageId, false);
     if (isUser()) {
-      if (!isSteeringMessage()) props.onTurnHoverChange?.(props.info.id, false);
+      if (!originSessionID() && !isSteeringMessage())
+        props.onTurnHoverChange?.(props.info.id, false);
     } else props.onResponseHoverChange?.(props.info.id, false);
   });
   const sentTimestamp = createMemo(() => formatMessageSentTime(props.info.time.created));
@@ -563,14 +566,16 @@ export function Message(props: {
   const parsedUserContent = createMemo(() =>
     isUser() ? parseUserMessageContent(normalizedParts()) : null
   );
-  const isPlanImplementation = createMemo(() =>
-    isPlanImplementationMessage(props.info, normalizedParts())
+  const originSessionID = () =>
+    props.info.role === 'user' ? props.info.originSessionID : undefined;
+  const isPlanImplementation = createMemo(
+    () => !originSessionID() && isPlanImplementationMessage(props.info, normalizedParts())
   );
   const stopProcessActionLabel = createMemo(() =>
-    getStopProcessActionLabel(props.info, normalizedParts())
+    originSessionID() ? null : getStopProcessActionLabel(props.info, normalizedParts())
   );
   const followupActionTitle = createMemo(() =>
-    getFollowupActionTitle(props.info, normalizedParts())
+    originSessionID() ? null : getFollowupActionTitle(props.info, normalizedParts())
   );
   const isCompactUserAction = () =>
     isPlanImplementation() || stopProcessActionLabel() !== null || followupActionTitle() !== null;
@@ -580,10 +585,16 @@ export function Message(props: {
       const group = compactActivityPartKeys().get(getAssistantActivityPartKey(part));
       return !group || group.ownerMessageId === props.info.id || isCompactActivityExpanded(group);
     });
+  const isWrapperlessUserMessage = createMemo(() => {
+    if (originSessionID()) return false;
+    const parsed = parsedUserContent();
+    return isCompactUserAction() || (parsed ? isWrapperlessUserMessageContent(parsed) : false);
+  });
   const hasImageTextBubble = createMemo(() => {
     const parsed = parsedUserContent();
     return (
       !!parsed &&
+      !isWrapperlessUserMessage() &&
       parsed.messageTexts.length > 0 &&
       parsed.fileParts.some((part) => part.mime.startsWith('image/'))
     );
@@ -598,10 +609,6 @@ export function Message(props: {
   });
   const hasOmittedDiffs = () =>
     props.info.role === 'user' && props.info.summary?.diffsOmitted === true;
-  const isWrapperlessUserMessage = createMemo(() => {
-    const parsed = parsedUserContent();
-    return isCompactUserAction() || (parsed ? isWrapperlessUserMessageContent(parsed) : false);
-  });
   const isEditingUserMessage = () => isUser() && editingMessageId() === props.info.id;
   const isSteeringMessage = () =>
     isUser() &&
@@ -610,6 +617,7 @@ export function Message(props: {
         (props.info.delivery === 'steer' || props.info.pendingDelivery === 'steer')));
   const canEditUserMessage = () =>
     isUser() &&
+    !originSessionID() &&
     !isSteeringMessage() &&
     !isCompactUserAction() &&
     hasUserContent() &&
@@ -741,7 +749,7 @@ export function Message(props: {
             <div
               class={`value chat-turn-content ${
                 isUser()
-                  ? `chat-turn-card user-message-card${isSteeringMessage() ? ' user-message-steering' : ''}${props.promptContinuation ? ' user-message-continuation' : ''}${isWrapperlessUserMessage() ? ' user-message-card-wrapperless' : ''}${isPlanImplementation() ? ' plan-implementation-action' : ''}${stopProcessActionLabel() ? ' stop-process-action' : ''}${followupActionTitle() ? ' followup-action' : ''}`
+                  ? `chat-turn-card user-message-card${isSteeringMessage() ? ' user-message-steering' : ''}${props.promptContinuation ? ' user-message-continuation' : ''}${originSessionID() ? ' cross-session-message' : ''}${isWrapperlessUserMessage() ? ' user-message-card-wrapperless' : ''}${isPlanImplementation() ? ' plan-implementation-action' : ''}${stopProcessActionLabel() ? ' stop-process-action' : ''}${followupActionTitle() ? ' followup-action' : ''}`
                   : assistantContainerClass()
               } ${isSubagent() ? 'chat-turn-subagent' : ''} ${canEditUserMessage() && !isEditingUserMessage() ? 'user-message-card-editable' : ''}`}
               onClick={handleUserCardClick}
@@ -789,14 +797,36 @@ export function Message(props: {
                     </Show>
                   }
                 >
-                  <UserMessageContent
-                    parts={normalizedParts()}
-                    leadingAgent={
-                      props.info.role === 'user' && props.info.agent === 'plan' ? 'plan' : undefined
+                  <Show
+                    when={originSessionID()}
+                    fallback={
+                      <UserMessageContent
+                        parts={normalizedParts()}
+                        attachmentOnly={isWrapperlessUserMessage()}
+                        promptId={
+                          isWrapperlessUserMessage() || isSteeringMessage()
+                            ? undefined
+                            : props.info.id
+                        }
+                        leadingAgent={
+                          props.info.role === 'user' && props.info.agent === 'plan'
+                            ? 'plan'
+                            : undefined
+                        }
+                        promptNumber={hasImageTextBubble() ? visiblePromptNumber() : undefined}
+                        onMessageHoverChange={notifyUserMessageHoverChange}
+                      />
                     }
-                    promptNumber={hasImageTextBubble() ? visiblePromptNumber() : undefined}
-                    onMessageHoverChange={notifyUserMessageHoverChange}
-                  />
+                  >
+                    {(id) => (
+                      <CrossSessionMessage
+                        messageId={props.info.id}
+                        originSessionID={id()}
+                        text={parsedUserContent()?.messageTexts.join('\n') ?? ''}
+                        parts={normalizedParts()}
+                      />
+                    )}
+                  </Show>
                 </Show>
               </Show>
               <Show when={!isUser() && assistant()}>
