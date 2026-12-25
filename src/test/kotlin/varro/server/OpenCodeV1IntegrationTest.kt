@@ -1,16 +1,64 @@
 package varro.server
 
+import com.google.gson.JsonElement
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
+import varro.host.PermissionRule
+import varro.host.SessionPermissionRules
+import varro.host.SessionRules
 import varro.protocol.*
 import java.net.ServerSocket
 import java.nio.file.Files
 import java.nio.file.Path
+import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.TimeUnit
 
-/** Released V1 regressions for sharing retirement and configured reasoning variants. */
+/** Released V1 regressions for sharing retirement, configured reasoning variants and session rules. */
 class OpenCodeV1IntegrationTest {
+    /** Rules can only be removed from a V1 session through an empty message, which must leave no other trace. */
+    private fun verifySessionRules(transport: OpenCodeTransport, events: List<JsonElement>, workspace: Path) {
+        val directory = workspace.toString()
+        val notices = mutableListOf<String>()
+        fun request(method: String, path: String, body: JsonElement? = null, scope: String? = directory) =
+            transport.request(method, path, body, RequestOptions(directory = scope)).data
+        val rules = SessionRules({ 1 }, notify = { text, _ -> notices += text }, request = ::request)
+        val denial = PermissionRule("bash", "rm *", "deny")
+        val removed = PermissionRule("bash", "git push *", "deny")
+        val agent = listOf(PermissionRule("*", "*", "allow"), PermissionRule("edit", "*", "deny"))
+        val id = request("POST", "/session", Json.obj("title" to "Rules")).asObjectOrNull().str("id")!!
+        fun session() = request("GET", "/session/$id").asObjectOrNull()!!
+        fun stored() = SessionPermissionRules.read(session().get("permission"))
+        fun messages() = request("GET", "/session/$id/message").asArrayOrNull()!!.map { it.asObjectOrNull().obj("info").str("id") }
+        try {
+            request("POST", "/session/$id/message", Json.obj("noReply" to true, "agent" to "plan", "variant" to "high",
+                "model" to Json.obj("providerID" to "fixture", "modelID" to "model"), "parts" to listOf(Json.obj("type" to "text", "text" to "Fixture"))))
+            val sent = messages()
+            assertEquals(1, sent.size)
+            for (mode in listOf(null, "auto", "full", "default")) {
+                mode?.let { rules.installMode(id, it, agent, directory) }
+                assertEquals(listOf(denial, removed), rules.update(id, listOf(denial, removed), agent, directory))
+                assertEquals(listOf(denial), rules.update(id, listOf(denial), agent, directory))
+                assertEquals("$mode", listOf(denial), stored().filter { it.action == "deny" })
+                assertEquals(listOf(denial), rules.own(id, directory))
+                val session = session()
+                if (mode != null) assertEquals(mode, session.obj("metadata").obj("varro").str("permissionMode"))
+                assertFalse(session.obj("metadata").obj("varro")!!.has("permissionRulesReplacement"))
+                assertEquals("plan", session.str("agent"))
+                assertEquals(listOf("fixture", "model", "high"), session.obj("model").let { listOf(it.str("providerID"), it.str("id"), it.str("variant")) })
+                assertEquals(sent, messages())
+            }
+            rules.prepareTurn(id, directory)
+            assertTrue(rules.limitV1Approval(id, "bash", listOf("rm *", "rmdir *"), directory))
+            assertTrue(notices.single().startsWith("Allowed in this session."))
+            assertFalse(rules.limitV1Approval(id, "bash", listOf("git status *"), directory))
+            fun updates() = events.mapNotNull(ServerEvents::parse).filter { it.type == "message.updated" }.map { it.properties.obj("info").str("id") }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+            while (sent.single() !in updates() && System.nanoTime() < deadline) Thread.sleep(50)
+            assertEquals(sent.toSet(), updates().toSet())
+        } finally { request("DELETE", "/session/$id") }
+    }
+
     @Test fun `released V1 retains cleanup and server-generated reasoning variants`() {
         val binary = System.getenv("VARRO_OPENCODE_V1_TEST_BINARY")?.takeIf { it.isNotBlank() }
         assumeTrue("Set VARRO_OPENCODE_V1_TEST_BINARY to an isolated released V1 executable", binary != null)
@@ -45,8 +93,9 @@ class OpenCodeV1IntegrationTest {
                 environment().clear(); environment().putAll(environment + runtimeEnvironment)
             }.start()
         var process = launch()
+        val events = CopyOnWriteArrayList<JsonElement>()
         val transport = OpenCodeTransport({ "http://127.0.0.1:$port" }, { workspace.toString() },
-            { ServerStatus.Running("http://127.0.0.1:$port", EventStreamState.HEALTHY) }, { false }, {}, {},
+            { ServerStatus.Running("http://127.0.0.1:$port", EventStreamState.HEALTHY) }, { false }, {}, events::add,
             { OpenCodeConnection.authorization("fixture-password") }, root.resolve("annotations"))
         try {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45)
@@ -57,7 +106,8 @@ class OpenCodeV1IntegrationTest {
                 .obj("experimental").bool("continue_loop_on_deny"))
             val model = transport.request("GET", "/provider").data.asObjectOrNull().arr("all")!!.mapNotNull { it.asObjectOrNull() }
                 .single { it.str("id") == "fixture" }.obj("models").obj("model")
-            assertEquals(setOf("low", "high"), model.obj("variants")!!.keySet())
+            // The 1.17.0 floor ignores the configured efforts and offers its own.
+            if (OpenCodeCli.compareVersions(installed, "1.19.3") >= 0) assertEquals(setOf("low", "high"), model.obj("variants")!!.keySet())
             val defaults = varro.host.McpDefaults(workspace, global, false, refresh = { globalScope ->
                 if (globalScope) {
                     // Match OpenJet's safe managed restart instead of V1's stale global cache.
@@ -84,18 +134,23 @@ class OpenCodeV1IntegrationTest {
             assertEquals(true, transport.request("GET", "/config").data.asObjectOrNull().obj("mcp").obj("fixture-docs").bool("enabled"))
             defaults.update(Json.obj("name" to "fixture-docs", "scope" to "global", "enabled" to false))
             assertEquals(false, transport.request("GET", "/config").data.asObjectOrNull().obj("mcp").obj("fixture-docs").bool("enabled"))
+            transport.startEventStream()
+            verifySessionRules(transport, events, workspace)
             val metadata = Json.obj("varro" to Json.obj("setup" to Json.obj("kind" to "mcp", "scope" to "project")))
             val session = transport.request("POST", "/session", Json.obj("title" to "Isolated V1 compatibility", "metadata" to metadata)).data.asObjectOrNull()!!
             val id = session.str("id")!!
             try {
                 assertEquals(metadata, transport.request("GET", "/session/$id").data.asObjectOrNull().obj("metadata"))
-                try { transport.request("POST", "/session/$id/share", Json.obj()); fail("New shares must be rejected") }
-                catch (expected: OpenCodeRequestException) { assertTrue(expected.message!!.startsWith("500 ")) }
-                val cleaned = transport.request("DELETE", "/session/$id/share").data.asObjectOrNull()
-                assertFalse(cleaned.hasNonNull("share"))
-                assertEquals(session.obj("time").long("created"), cleaned.obj("time").long("created"))
-                // Native V1 bumps updated on cleanup; the webview preserves its displayed activity time.
-                assertTrue(cleaned.obj("time").long("updated")!! >= session.obj("time").long("updated")!!)
+                // Older releases still offer sharing. Never ask them, because that would publish the session.
+                if (OpenCodeCli.compareVersions(installed, "1.19.3") >= 0) {
+                    try { transport.request("POST", "/session/$id/share", Json.obj()); fail("New shares must be rejected") }
+                    catch (expected: OpenCodeRequestException) { assertTrue(expected.message!!.startsWith("500 ")) }
+                    val cleaned = transport.request("DELETE", "/session/$id/share").data.asObjectOrNull()
+                    assertFalse(cleaned.hasNonNull("share"))
+                    assertEquals(session.obj("time").long("created"), cleaned.obj("time").long("created"))
+                    // Native V1 bumps updated on cleanup; the webview preserves its displayed activity time.
+                    assertTrue(cleaned.obj("time").long("updated")!! >= session.obj("time").long("updated")!!)
+                }
                 val archivedAt = System.currentTimeMillis()
                 transport.request("PATCH", "/session/$id", Json.obj("time" to Json.obj("archived" to archivedAt)))
                 val roots = transport.request("GET", "/session?limit=2&roots=true").data!!.asJsonArray

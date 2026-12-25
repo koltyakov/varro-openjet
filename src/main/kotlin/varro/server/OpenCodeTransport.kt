@@ -248,9 +248,9 @@ class OpenCodeTransport(
         activeRequestCount.incrementAndGet()
         if (method.uppercase() !in setOf("GET", "HEAD")) lastMutationAt.set(System.currentTimeMillis())
         try {
-            val allowances = savedPermissions.prepare(method.uppercase(), path, body, bounded)
+            val approval = savedPermissions.prepare(method.uppercase(), path, body, bounded)
             val response = requestSpellings(method.uppercase(), path, body, bounded, order)
-            if (allowances.isNotEmpty()) savedPermissions.approved(allowances, bounded)
+            approval?.let { savedPermissions.approved(it.rules, bounded) }
             runCatching { onRequestSucceeded(method, path) }
                 .onFailure { log.warn("Request observer failed", it) }
             return response
@@ -886,12 +886,18 @@ class OpenCodeTransport(
 
         val events = if (apiVersion == 2) parsed.asObjectOrNull()?.let(v2::events).orEmpty() else listOf(parsed)
         for (event in events) {
+        if (apiVersion == 1 && isRulePlaceholder(event)) continue
         runCatching { ServerEvents.observe(event, pendingAttentionRequests, observedSessionDirectories) }
             .onFailure { log.warn("Event observation threw: ${it.message}") }
         runCatching { emitEvent(event) }
             .onFailure { log.warn("Event listener threw: ${it.message}") }
         }
     }
+
+    /** The message that replaces a V1 session's rules is deleted again and must never reach a view. */
+    private fun isRulePlaceholder(event: JsonElement): Boolean = ServerEvents.parse(event)?.let {
+        it.type == "message.updated" && varro.host.V1SessionRules.isPlaceholderMessage(it.properties.obj("info"))
+    } == true
 
     fun stopEventStream() {
         resetEventStream()

@@ -39,7 +39,7 @@ class OpenCodeStatusPresentationTest {
         assertEquals("OpenCode 1.19.6", render(info(cli = "1.19.6", server = "1.19.6")).text)
         assertEquals("OpenCode 1.18.34*", render(info(cli = "1.18.34", server = "1.18.34")).text)
         assertTrue(render(info(cli = "1.18.35", server = "1.18.35")).tooltip.contains("New CLI version: OpenCode 1.19.6"))
-        assertTrue(render(info(cli = "1.16.0", server = "1.16.0")).tooltip.endsWith("Verified w/ OpenCode 1.19.6"))
+        assertTrue(render(info(cli = "1.17.0", server = "1.17.0")).tooltip.endsWith("Verified w/ OpenCode 1.19.6"))
         assertTrue(render(info(cli = "2.7.0", server = "2.7.0")).tooltip.endsWith("Verified w/ OpenCode 2.6.7"))
     }
 
@@ -109,7 +109,7 @@ class OpenCodeStatusPresentationTest {
 
     @Test fun `status baselines stay aligned with the recorded upstream SDK and client`() {
         val dependencies = Json.parse(Files.readString(Path.of("webview/vendor/UPSTREAM.json"))).asObjectOrNull().obj("opencodeDependencies")
-        for ((key, older) in listOf("sdk" to "1.16.0", "client" to "2.0.6")) {
+        for ((key, older) in listOf("sdk" to "1.17.0", "client" to "2.0.6")) {
             val version = Regex("\\d+\\.\\d+\\.\\d+").find(dependencies.str(key) ?: error("Missing upstream $key version"))!!.value
             assertTrue(render(info(cli = older, server = older)).tooltip.contains("New CLI version: OpenCode $version is not installed yet."))
         }

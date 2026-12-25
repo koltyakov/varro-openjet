@@ -224,7 +224,16 @@ class VarroProjectService(private val project: Project) : Disposable {
         }
     }
 
-    private val selections = SessionSelections(store,
+    private val sessionRules = SessionRules(
+        apiVersion = { server.transport.apiVersion },
+        isBusy = { it in busySessions },
+        isHidden = ::isHiddenOrRecycled,
+        serverApprovals = { server.transport.savedPermissions.approvals(it) },
+        notify = { message, warning -> notify(message, if (warning) NotificationType.WARNING else NotificationType.INFORMATION) },
+        request = ::requestSessionUpdate,
+    )
+
+    private val selections = SessionSelections(store, rules = sessionRules,
         publishAgent = { id, agent, selectionId ->
             broadcast("session-plan-state/update", Json.obj("sessionId" to id).apply {
                 agent?.let { addProperty("agent", it) }
@@ -237,16 +246,18 @@ class VarroProjectService(private val project: Project) : Disposable {
                 "acknowledgement" to Json.obj("sessionId" to id, "selectionId" to selectionId),
             ))
         },
-        request = { method, path, body, directory ->
-            if (method != "GET") path.substringAfter("/session/", "").substringBefore('/').takeIf { it.isNotEmpty() }?.let(transfers::checkWritable)
-            server.transport.request(method, path, body, varro.server.RequestOptions(directory = directory)).data
-        },
+        request = ::requestSessionUpdate,
     )
+
+    private fun requestSessionUpdate(method: String, path: String, body: JsonElement?, directory: String?): JsonElement? {
+        if (method != "GET") path.substringAfter("/session/", "").substringBefore('/').takeIf { it.isNotEmpty() }?.let(transfers::checkWritable)
+        return server.transport.request(method, path, body, varro.server.RequestOptions(directory = directory)).data
+    }
 
     private fun selectionDirectory(sessionId: String): String? =
         server.transport.observedSessionDirectories()[sessionId] ?: project.basePath
 
-    private val hostServices: OpenCodeHostServices = OpenCodeHostServices(project, server, editor, settings,
+    private val hostServices: OpenCodeHostServices = OpenCodeHostServices(project, server, editor, settings, sessionRules,
         workspaceRoots = ::transferRoots, authorizeSessionDirectory = ::authorizedTransferDirectory) { update ->
         acceptPinnedProviderUpdate(update)
         broadcast("provider-limit/updated", update)
@@ -283,6 +294,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         onChildCreated = { child, mode ->
             selections.updateMode(child, Json.obj("mode" to mode, "preconfigured" to true), selectionDirectory(child))
         },
+        prepareTurn = sessionRules::prepareTurn,
     )
 
     private val promptCacheObserver = PromptCacheObserver(sharedPromptCacheLearner, readOpenCodeWarming = {
@@ -826,7 +838,10 @@ class VarroProjectService(private val project: Project) : Disposable {
             }
         }
         if (sessionId != null) when (parsed.type) {
-            "session.status" -> if (parsed.properties.obj("status").str("type") == "idle") busySessions.remove(sessionId) else busySessions.add(sessionId)
+            "session.status" -> if (parsed.properties.obj("status").str("type") == "idle") busySessions.remove(sessionId) else {
+                busySessions.add(sessionId)
+                sessionRules.turnReported(sessionId)
+            }
             "session.idle", "session.error" -> busySessions.remove(sessionId)
             "session.deleted" -> {
                 busySessions.remove(sessionId)

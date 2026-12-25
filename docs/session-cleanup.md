@@ -22,7 +22,7 @@ Other clients can still change history. OpenCode has no conditional recursive-de
 
 The statistics archive is `opencode-stats.db` beside `opencode.db`. The optional plaintext transcript archive is `opencode-transcripts.db`. A custom database such as `/data/chat.sqlite` uses `/data/chat-stats.db` and `/data/chat-transcripts.db`. Keep these sidecars with backups.
 
-Usage reports and CSV exports merge complete live and archived snapshots by original session identity. Newer snapshots win; ties prefer V2, then live history. Imported copies do not double-count usage. Matching original completion timing and Varro pause boundaries preserve durations. Ordinary reads do not migrate old archives.
+Usage reports and CSV exports merge complete live and archived snapshots by original session identity. Newer snapshots win; ties prefer V2, then live history. Imported copies do not double-count usage. Matching original completion timing, Varro pause boundaries and recorded question waits preserve durations. Ordinary reads do not migrate old archives.
 
 Statistics retain scalar identity, model/reasoning routes, timestamps, token counts and costs. They do not retain prompts, responses, tools, reasoning or image bytes. The independent timing table survives replacement of a usage snapshot.
 

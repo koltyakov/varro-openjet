@@ -2270,7 +2270,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     shouldVirtualize,
     mountHeldRows,
   });
-  const { visibleRange } = createVirtualWindow({
+  const { visibleRange, beginPrepend, advancePrepend, finishPrepend } = createVirtualWindow({
     segments,
     autoScroll,
     initialPositioningSessionId,
@@ -2849,6 +2849,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     captureThinkingResponseAnchor,
     replaceClippedRequestWidthResizeAnchor,
     captureVisibleScrollAnchor,
+    captureHistoryScrollAnchor,
     captureMountedVisibleScrollAnchor,
     captureLastRetainedVisibleScrollAnchor,
     captureDetachedVisibleScrollAnchor,
@@ -3019,7 +3020,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         : undefined);
     const anchor = preferredMessageId
       ? captureMessageScrollAnchor(preferredMessageId)
-      : captureVisibleScrollAnchor();
+      : captureHistoryScrollAnchor();
     if (!anchor && preferredMessageId) return false;
     pendingAnchor.anchor = anchor;
     pendingAnchor.firstMessageId = messageIds()[0];
@@ -5825,10 +5826,12 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       now - lastWheelAt <= ACTIVE_WHEEL_WINDOW_MS ||
       now - lastScrollInputAt <= SCROLL_INPUT_WINDOW_MS ||
       now - lastUserOwnedScrollMovementAt <= USER_SCROLL_IDLE_MS;
-    // Layout can acquire an anchor between a wheel/key event and its native movement.
+    // Layout can acquire an anchor between a wheel/key event and its native movement,
+    // or while touch momentum goes on without any further input events.
     // Let the actual destination replace that pre-movement anchor.
     if (
       (nativeKeyScrollEpoch === directScrollInputEpoch ||
+        touchScrollEpoch === directScrollInputEpoch ||
         now - lastWheelAt <= ACTIVE_WHEEL_WINDOW_MS) &&
       changedLayoutAnchorInputEpoch === directScrollInputEpoch &&
       untrack(changedLayoutAnchor) &&
@@ -9846,6 +9849,14 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     releasePlaceholders: () => {
       virtualPlaceholderReleaseBlockedUntil = Number.NEGATIVE_INFINITY;
     },
+    beginPrepend,
+    advancePrepend: (step) => {
+      const next = advancePrepend(step);
+      // Measure the new rows together, against the position before they shorten the range.
+      if (next) flushScrollMounts(containerRef?.scrollTop);
+      return next;
+    },
+    finishPrepend,
   });
 
   const hydratingSession = () =>

@@ -25,6 +25,7 @@ import varro.server.OpenCodeResponse
 import varro.server.OpenCodeServer
 import varro.server.PromptAdmissions
 import varro.server.RequestOptions
+import varro.server.StandingApproval
 import varro.server.StoppedBeforeAdmissionException
 import varro.server.WorkspacePaths
 import varro.store.VarroStore
@@ -57,9 +58,7 @@ class RestProxy internal constructor(
     private val postResponse: (JsonObject) -> Unit,
     private val admitQueuedDispatch: (JsonObject) -> Boolean = { true },
     private val completeQueuedDispatch: (JsonObject, Boolean, Boolean) -> Unit = { _, _, _ -> },
-    private val selections: SessionSelections = SessionSelections(store, request = { method, path, body, directory ->
-        backend.request(method, path, body, RequestOptions(directory = directory)).data
-    }),
+    private val selections: SessionSelections = sessionSelections(backend, store),
     private val isPermissionAutomationLeaseCurrent: (Long) -> Boolean = { false },
     private val transfers: SessionTransfers? = null,
     private val grants: SessionGrants? = null,
@@ -91,9 +90,7 @@ class RestProxy internal constructor(
         postResponse: (JsonObject) -> Unit,
         admitQueuedDispatch: (JsonObject) -> Boolean = { true },
         completeQueuedDispatch: (JsonObject, Boolean, Boolean) -> Unit = { _, _, _ -> },
-        selections: SessionSelections = SessionSelections(store, request = { method, path, body, directory ->
-            server.transport.request(method, path, body, RequestOptions(directory = directory)).data
-        }),
+        selections: SessionSelections,
         isPermissionAutomationLeaseCurrent: (Long) -> Boolean = { false },
         transfers: SessionTransfers? = null,
         grants: SessionGrants? = null,
@@ -131,6 +128,8 @@ class RestProxy internal constructor(
         /** Sessions this host knows have a pending permission or question. */
         fun pendingAttentionSessionIds(): Collection<String>
         fun savedPermissions(method: String, sessionID: String?, body: JsonElement?, options: RequestOptions): JsonObject
+        /** The request a permission reply would approve for the whole project, or null for any other reply. */
+        fun standingApproval(path: String, body: JsonElement?, options: RequestOptions): StandingApproval? = null
         fun activateDirectory(directory: String?)
     }
 
@@ -178,6 +177,8 @@ class RestProxy internal constructor(
         override fun pendingAttentionSessionIds(): Collection<String> = server.transport.pendingAttentionSessionIds()
         override fun savedPermissions(method: String, sessionID: String?, body: JsonElement?, options: RequestOptions) =
             server.transport.savedPermissions.handle(method, sessionID, body, options)
+        override fun standingApproval(path: String, body: JsonElement?, options: RequestOptions) =
+            server.transport.savedPermissions.prepare("POST", path, body, options)
         override fun activateDirectory(directory: String?) = server.activateDirectory(directory)
     }
 
@@ -314,7 +315,6 @@ class RestProxy internal constructor(
         fun judgePermission(body: JsonElement?): JsonObject
         fun judgeModel(providerId: String?, modelId: String?, variant: String?): JsonObject
         fun decisionProviders(method: String, body: JsonElement?): JsonObject
-        fun permissionRules(sessionId: String, rules: JsonElement?, directory: String?): JsonArray
         fun allowPermission(body: JsonObject, project: Boolean, directory: String?): JsonArray
         fun allowGlobalPermission(body: JsonObject, directory: String?): JsonArray
         fun providerLimit(providerId: String, modelId: String?): JsonObject
@@ -548,7 +548,8 @@ class RestProxy internal constructor(
             // A prompt from a retained conversation or its subagent is answered in its own location,
             // where the adapter can find it again after a reconnect.
             backend.pendingAttentionSessionId(reply[1])?.let(::attentionScope)?.let { directory ->
-                return backend.request(method, path, body, RequestOptions(directory = directory, isCancelled = isCancelled)).data
+                val options = RequestOptions(directory = directory, isCancelled = isCancelled)
+                return backend.request(method, path, limitApproval(path, body, options), options).data
             }
         }
 
@@ -592,7 +593,10 @@ class RestProxy internal constructor(
         val outgoing = if (method == "POST" && sessionId != null && request.segments.size == 3 && request.segments[2] in PROMPT_ACTIONS) {
             onPromptRequested(sessionId)
             val directory = transferDirectory ?: request.query["directory"]?.firstOrNull() ?: sessionDirectory ?: backend.workspaceDirectory()
+            selections.rules.prepareTurn(sessionId, directory)
             withPromptGuidance(body, sessionId, directory)
+        } else if (method == "POST" && reply?.first() == "permission") {
+            limitApproval(path, body, options.copy(directory = request.query["directory"]?.firstOrNull() ?: backend.workspaceDirectory()))
         } else body
         if (method == "PATCH" && sessionId != null && request.segments.size == 2 && body.asObjectOrNull().str("title") != null) {
             titleFallback.onExplicitRename(sessionId)
@@ -632,6 +636,14 @@ class RestProxy internal constructor(
             }
         }
         return result
+    }
+
+    /** Keeps a V1 approval from overriding the user's deny rules in this and other sessions of the project. */
+    private fun limitApproval(path: String, body: JsonElement?, options: RequestOptions): JsonElement? {
+        if (backend.apiVersion != 1) return body
+        val approval = backend.standingApproval(path, body, options) ?: return body
+        return if (selections.rules.limitV1Approval(approval.sessionID, approval.permission, approval.patterns, options.directory))
+            Json.obj("reply" to "once") else body
     }
 
     private fun withPromptGuidance(body: JsonElement?, id: String, directory: String?): JsonElement? {
@@ -702,6 +714,8 @@ class RestProxy internal constructor(
             requestDirectories.require(id, directory)
             if (id !in store.hiddenSessionIds && !trash.isHidden(id)) {
                 transfers?.checkWritable(id)
+                selections.rules.prepareTurn(id, directory)
+                options.checkCancelled()
                 val outgoing = withPromptGuidance(body, id, directory)
                 backend.request("POST", "$path/prompt_async", outgoing, options.copy(timeoutMs = 35_000,
                     deadlineNanos = null))
@@ -1156,11 +1170,14 @@ class RestProxy internal constructor(
                 RequestOptions(directory = q("directory"), isCancelled = isCancelled),
             )
 
-            pathname == ApiRoutes.Endpoints.PERMISSION_SESSION_RULES -> services.permissionRules(
-                q("sessionId") ?: body.asObjectOrNull().text("sessionId") ?: error("Missing session id"),
-                if (method == "POST") body.asObjectOrNull()?.get("rules") ?: error("Missing rules") else null,
-                q("directory"),
-            )
+            pathname == ApiRoutes.Endpoints.PERMISSION_SESSION_RULES -> {
+                val sessionId = q("sessionId") ?: body.asObjectOrNull().text("sessionId") ?: error("Missing session id")
+                val directory = q("directory")
+                fun rules(name: String) = body.asObjectOrNull()?.get(name)
+                    ?.let { SessionPermissionRules.read(PermissionService.validateRules(it)) }
+                (if (method == "GET") selections.rules.own(sessionId, directory)
+                else selections.rules.update(sessionId, rules("rules") ?: error("Missing rules"), rules("defaultPermission"), directory)).toJson()
+            }
             pathname == ApiRoutes.Endpoints.PERMISSION_SESSION_ALLOW ||
                 pathname == ApiRoutes.Endpoints.PERMISSION_PROJECT_ALLOW -> services.allowPermission(
                     body.asObjectOrNull() ?: error("Missing permission request"),
@@ -1317,6 +1334,12 @@ class RestProxy internal constructor(
         java.net.URLEncoder.encode(value, Charsets.UTF_8).replace("+", "%20")
 
     companion object {
+        private fun sessionSelections(backend: Backend, store: VarroStore): SessionSelections {
+            fun request(method: String, path: String, body: JsonElement?, directory: String?) =
+                backend.request(method, path, body, RequestOptions(directory = directory)).data
+            return SessionSelections(store, rules = SessionRules({ backend.apiVersion }, request = ::request), request = ::request)
+        }
+
         internal fun skipNativeRecovery(method: String, path: String, recovery: Boolean, apiVersion: Int): Boolean =
             recovery && apiVersion == 2 && method == "POST" &&
                 Regex("^/session/[^/]+/(?:prompt_async|message|command)$").matches(path.substringBefore('?'))

@@ -9,13 +9,15 @@ import java.nio.file.Path
 import java.sql.DriverManager
 import java.util.concurrent.TimeUnit
 
-/** Projects message metadata only. Message parts never cross the database boundary. */
+/** Projects message metadata only. Of the message parts, only tool names and times cross the database boundary. */
 internal class LocalUsageDatabase(
     private val path: Path,
     private val readAnnotations: (String) -> JsonObject = OpenCodeV2SessionState()::read,
     private val identities: Set<String>? = null,
     private val includeArchive: Boolean = true,
     private val boundedBodies: Boolean = true,
+    /** Adds `time.questionWait`, which costs an extra read for each message. */
+    private val includeQuestionWaits: Boolean = true,
 ) {
     fun read(start: Long?, checkCancelled: () -> Unit, consume: (String, JsonObject) -> Unit): Long? {
         val archivePath = HistoryDatabase.sidecar(path, "stats")
@@ -50,10 +52,10 @@ internal class LocalUsageDatabase(
             } }
             val sources = mutableListOf<String>()
             val messages = mutableListOf<String>()
-            val bodyLimit = if (identities == null && boundedBodies) " AND length(m.data)<=1048576" else ""
+            val bodyLimit = if (identities == null && boundedBodies) " AND length(m.data)<=$MAX_BODY_BYTES" else ""
             if (tables.containsAll(listOf("session", "message"))) {
                 sources.add("SELECT id,id AS identity,time_updated,1 AS version,0 AS archived FROM session")
-                messages.add("SELECT m.id,1 AS version,m.session_id,m.data,NULL AS source,NULL AS originalCompleted,json_extract(m.data,'$.parentID') AS parentID FROM selected s CROSS JOIN message m ON s.id=m.session_id " +
+                messages.add("SELECT m.id,1 AS version,m.session_id,m.data,NULL AS source,NULL AS originalCompleted,0 AS inlineQuestion,json_extract(m.data,'$.parentID') AS parentID FROM selected s CROSS JOIN message m ON s.id=m.session_id " +
                     "WHERE s.version=1 AND s.archived=0$bodyLimit AND json_extract(m.data,'$.role')='assistant'")
             }
             if (tables.containsAll(listOf("session_v2", "session_message"))) {
@@ -68,21 +70,21 @@ internal class LocalUsageDatabase(
                     "json_extract(original.data,'$.time.completed')>=json_extract(original.data,'$.time.created') " +
                     "THEN json_extract(original.data,'$.time.completed') END END FROM message original WHERE original.id=m.id AND original.session_id=s.identity)"
                     else "NULL"
-                messages.add("SELECT m.id,2 AS version,m.session_id,m.data,NULL AS source,$originalCompleted AS originalCompleted,coalesce(json_extract(m.data,'$.parentID'),(SELECT u.id FROM session_message u WHERE u.session_id=m.session_id " +
+                messages.add("SELECT m.id,2 AS version,m.session_id,m.data,NULL AS source,$originalCompleted AS originalCompleted,instr(m.data,'\"question\"')>0 AS inlineQuestion,coalesce(json_extract(m.data,'$.parentID'),(SELECT u.id FROM session_message u WHERE u.session_id=m.session_id " +
                     "AND u.type='user' AND u.seq<m.seq ORDER BY u.seq DESC LIMIT 1)) AS parentID FROM selected s CROSS JOIN session_message m ON s.id=m.session_id " +
                     "WHERE s.version=2 AND s.archived=0 AND m.type='assistant'$bodyLimit")
             }
             if (hasArchive) {
                 sources.add("SELECT id,identity,time_updated,version,1 AS archived FROM stats.usage_session")
-                messages.add("SELECT m.id,0 AS version,m.session_id,m.data,NULL AS source,NULL AS originalCompleted,json_extract(m.data,'$.parentID') AS parentID FROM selected s CROSS JOIN stats.usage_message m ON s.id=m.session_id WHERE s.archived=1")
+                messages.add("SELECT m.id,0 AS version,m.session_id,m.data,NULL AS source,NULL AS originalCompleted,0 AS inlineQuestion,json_extract(m.data,'$.parentID') AS parentID FROM selected s CROSS JOIN stats.usage_message m ON s.id=m.session_id WHERE s.archived=1")
             }
             val archivedAuxiliary = hasArchive && database.createStatement().use { statement ->
                 statement.executeQuery("SELECT 1 FROM stats.sqlite_master WHERE type='table' AND name='usage_auxiliary'").use { it.next() }
             }
             if ("event" in tables) messages.add("SELECT m.id,2 AS version,m.aggregate_id AS session_id,json_set(m.data,'$.time',json_object('created',m.created)) AS data," +
-                "CASE WHEN json_extract(m.data,'$.sessionID')=s.id THEN coalesce(json_extract(m.data,'$.source'),'invalid') ELSE 'invalid' END AS source,NULL AS originalCompleted,NULL AS parentID " +
+                "CASE WHEN json_extract(m.data,'$.sessionID')=s.id THEN coalesce(json_extract(m.data,'$.source'),'invalid') ELSE 'invalid' END AS source,NULL AS originalCompleted,0 AS inlineQuestion,NULL AS parentID " +
                 "FROM selected s CROSS JOIN event m ON s.id=m.aggregate_id WHERE s.version=2 AND s.archived=0 AND m.type='session.usage.recorded.1'$bodyLimit")
-            if (archivedAuxiliary) messages.add("SELECT m.id,0 AS version,m.session_id,m.data,coalesce(json_extract(m.data,'$.source'),'invalid') AS source,NULL AS originalCompleted,NULL AS parentID " +
+            if (archivedAuxiliary) messages.add("SELECT m.id,0 AS version,m.session_id,m.data,coalesce(json_extract(m.data,'$.source'),'invalid') AS source,NULL AS originalCompleted,0 AS inlineQuestion,NULL AS parentID " +
                 "FROM selected s CROSS JOIN stats.usage_auxiliary m ON s.id=m.session_id WHERE s.archived=1$bodyLimit")
             if (sources.isEmpty()) throw java.sql.SQLException("No supported OpenCode usage tables found")
             if (identities != null) {
@@ -119,8 +121,8 @@ internal class LocalUsageDatabase(
                     } }
                 }
             }
-            val query = selected + "SELECT m.session_id, json_object($fields, 'id',m.id, 'source',m.source, 'time',$time, 'parentID',m.parentID), m.version, s.identity, m.originalCompleted FROM (" + messages.joinToString(" UNION ALL ") + ") m JOIN selected s ON s.id=m.session_id LIMIT 1000001"
-            database.prepareStatement(query).use { statement ->
+            val query = selected + "SELECT m.session_id, json_object($fields, 'id',m.id, 'source',m.source, 'time',$time, 'parentID',m.parentID), m.version, s.identity, m.originalCompleted, m.inlineQuestion, json_extract(m.data,'$.time.streamed') AS streamed, json_extract(m.data,'$.time.questionWait') AS questionWait FROM (" + messages.joinToString(" UNION ALL ") + ") m JOIN selected s ON s.id=m.session_id LIMIT 1000001"
+            QuestionWait.Reader(database, tables, if (bodyLimit.isEmpty()) Long.MAX_VALUE else MAX_BODY_BYTES).use { tools -> database.prepareStatement(query).use { statement ->
                 if (start != null) statement.setLong(1, start)
                 statement.executeQuery().use { rows ->
                     var scanned = 0
@@ -141,10 +143,18 @@ internal class LocalUsageDatabase(
                         val boundaries = if (rows.getInt(3) == 2 && !auxiliary) pauses.getOrPut(sessionId) {
                             SessionPauses.read(readAnnotations(sessionId).obj("metadata"))
                         } else emptyMap()
-                        consume(sessionId, SessionPauses.capUsage(info, boundaries))
+                        info = SessionPauses.capUsage(info, boundaries)
+                        fun time(column: String) = (rows.getObject(column) as? Number)?.toLong()
+                        if (includeQuestionWaits && !auxiliary) info =
+                            // Archives keep the wait itself because cleanup deletes the tool calls with the session.
+                            if (rows.getInt(3) == 0) QuestionWait.record(info, time("questionWait") ?: 0)
+                            else QuestionWait.apply(info, time("streamed")) {
+                                tools.tools(info.str("id")!!, rows.getInt(3), rows.getBoolean("inlineQuestion"))
+                            }
+                        consume(sessionId, info)
                     }
                 }
-            }
+            } }
             native.forEach { (id, remaining) -> checkProgress(); remaining.info()?.let { consume(id, it) } }
             database.rollback()
             return sessionCount
@@ -152,6 +162,7 @@ internal class LocalUsageDatabase(
     }
 
     companion object {
+        private const val MAX_BODY_BYTES = 1_048_576L
         fun defaultPath(environment: Map<String, String> = System.getenv(), home: String = System.getProperty("user.home")): Path =
             environment["OPENCODE_DB"]?.takeIf { it.isNotBlank() }?.let { Path.of(it) } ?: Path.of(environment["XDG_DATA_HOME"]?.trim()?.takeIf { it.isNotEmpty() } ?: Path.of(home, ".local", "share").toString())
                 .resolve("opencode/opencode.db")

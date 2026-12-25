@@ -4,33 +4,17 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import varro.protocol.*
-import varro.store.VarroStore
 import varro.server.WorkspacePaths
 
-/** Saves standing rules; the webview owns the subsequent pending-request reply. */
+/** Saves standing approvals; the webview owns the subsequent pending-request reply. */
 class PermissionService(
-    private val store: VarroStore,
+    private val sessionRules: SessionRules,
     private val projectRules: ((String?) -> JsonArray)? = null,
     private val saveProjectRules: ((JsonArray, String?) -> Unit)? = null,
     private val apiVersion: () -> Int = { 1 },
     private val allowConfigPermission: ((String, List<String>, String, String?) -> JsonArray)? = null,
     private val request: (String, String, JsonElement?, String?) -> JsonElement?,
 ) {
-    @Synchronized
-    fun sessionRules(sessionId: String, rules: JsonElement?, directory: String?): JsonArray {
-        require(sessionId.matches(Regex("[A-Za-z0-9_-]+"))) { "Invalid session id" }
-        if (rules != null) {
-            val validated = validateRules(rules)
-            request("PATCH", "/session/$sessionId", Json.obj("permission" to validated), directory)
-            val saved = store.permissionRules
-            saved.add(sessionId, validated)
-            store.permissionRules = saved
-            return validated
-        }
-        return request("GET", "/session/$sessionId", null, directory).asObjectOrNull().arr("permission")
-            ?: store.permissionRules.arr(sessionId) ?: JsonArray()
-    }
-
     @Synchronized
     fun allow(body: JsonObject, project: Boolean, directory: String?): JsonArray =
         allowScope(body, if (project) "project" else "session", directory)
@@ -64,22 +48,18 @@ class PermissionService(
         }?.distinct().orEmpty()
         require(suggested.isNotEmpty()) { "Standing approval scope is unavailable for this request" }
         val patterns = reviewed ?: suggested
-        val additions = validateRules(Json.array(patterns.map { pattern ->
-            Json.obj("permission" to name, "pattern" to pattern, "action" to "allow")
-        }))
         if (scope != "session") {
             allowConfigPermission?.let { return it(name, patterns, scope, directory) }
             check(scope == "project") { "Global rule storage is unavailable" }
             val rules = projectRules?.invoke(directory) ?: error("Project rule storage is unavailable")
             val effective = request("GET", "/config", null, directory).asObjectOrNull()
                 ?: error("Could not read effective OpenCode permissions")
+            val additions = patterns.map { PermissionRule(name, it, "allow") }.toJson()
             val merged = mergeProjectAllow(rules, additions, effective.get("permission"))
             (saveProjectRules ?: error("Project rule storage is unavailable"))(merged, directory)
             return merged
         }
-        val rules = sessionRules(sessionId, null, directory)
-        additions.forEach(rules::add)
-        return sessionRules(sessionId, rules, directory)
+        return sessionRules.allow(sessionId, name, patterns, directory).toJson()
     }
 
     companion object {

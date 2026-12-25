@@ -6,6 +6,9 @@ import varro.protocol.*
 import java.net.URLDecoder
 import java.net.URLEncoder
 
+/** A pending request that an `always` reply would approve for the whole project. */
+class StandingApproval(val sessionID: String, val permission: String, val patterns: List<String>, val rules: List<JsonObject>)
+
 /** Observed approvals are editable; other native rows have unknown origin and can only be revoked. */
 internal class OpenCodeSavedPermissions(
     private val apiVersion: () -> Int,
@@ -25,30 +28,37 @@ internal class OpenCodeSavedPermissions(
     private fun scope(rule: JsonObject) = "${rule.str("permission")}\u0000${rule.str("pattern")}"
     fun remember(rules: List<JsonObject>) = observed.remember(server(), rules)
 
+    /** Approvals given through Varro that apply to a whole project on the current server. */
+    fun approvals(projectID: String): List<JsonObject> = observed.get(server(), projectID)
+
+
     @Synchronized fun approved(rules: List<JsonObject>, options: RequestOptions) {
         remember(rules)
         // Capture native IDs before returning the approval, even if settings never opens.
         if (apiVersion() == 2) rules.mapNotNull { it.str("projectID") }.distinct().forEach { list(it, options) }
     }
 
-    fun prepare(method: String, path: String, body: JsonElement?, options: RequestOptions): List<JsonObject> {
-        if (method != "POST" || body.asObjectOrNull().str("reply") != "always") return emptyList()
-        val match = Regex("^/permission/([^/]+)/reply$").matchEntire(path.substringBefore('?')) ?: return emptyList()
+    fun prepare(method: String, path: String, body: JsonElement?, options: RequestOptions): StandingApproval? {
+        if (method != "POST" || body.asObjectOrNull().str("reply") != "always") return null
+        val match = Regex("^/permission/([^/]+)/reply$").matchEntire(path.substringBefore('?')) ?: return null
         return try {
             val id = URLDecoder.decode(match.groupValues[1], Charsets.UTF_8)
             val pending = request("GET", "/permission", null, options).data.asArrayOrNull().orEmpty()
                 .mapNotNull { it.asObjectOrNull()?.let { record -> record.obj("info") ?: record } }
-                .firstOrNull { (it.str("id") ?: it.str("permissionID") ?: it.str("requestID")) == id } ?: return emptyList()
-            val sessionID = pending.text("sessionID") ?: return emptyList()
-            val permission = (pending.str("permission") ?: pending.str("type"))?.trim()?.takeIf { it.isNotEmpty() } ?: return emptyList()
-            val projectID = request("GET", "/session/${encode(sessionID)}", null, options).data.asObjectOrNull().text("projectID") ?: return emptyList()
-            pending.arr("always").orEmpty().mapNotNull {
+                .firstOrNull { (it.str("id") ?: it.str("permissionID") ?: it.str("requestID")) == id } ?: return null
+            val sessionID = pending.text("sessionID") ?: return null
+            val permission = (pending.str("permission") ?: pending.str("type"))?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val projectID = request("GET", "/session/${encode(sessionID)}", null, options).data.asObjectOrNull().text("projectID") ?: return null
+            val patterns = pending.arr("always").orEmpty().mapNotNull {
                 it.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString?.trim()?.takeIf(String::isNotEmpty)
-            }.distinct().mapIndexed { index, pattern -> Json.obj("id" to "legacy:$id:$index", "projectID" to projectID,
-                "permission" to permission, "pattern" to pattern, "retractable" to false) }
+            }.distinct().ifEmpty { return null }
+            StandingApproval(sessionID, permission, patterns, patterns.mapIndexed { index, pattern ->
+                Json.obj("id" to "legacy:$id:$index", "projectID" to projectID,
+                    "permission" to permission, "pattern" to pattern, "retractable" to false)
+            })
         } catch (failure: Exception) {
             com.intellij.openapi.diagnostic.logger<OpenCodeSavedPermissions>().warn("Could not mirror server-memory permission", failure)
-            emptyList()
+            null
         }
     }
 

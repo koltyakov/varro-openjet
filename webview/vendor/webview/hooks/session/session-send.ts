@@ -41,6 +41,7 @@ import {
 } from '../../../shared/context-files';
 import { normalizeModelVariant } from '../../../shared/model-variant';
 import { createOpenCodeMessageID } from '../../../shared/opencode-id';
+import { splitSessionPermissionRules } from '../../../shared/permission-rules';
 import { STOPPED_BEFORE_ADMISSION } from '../../../shared/opencode-endpoints';
 import {
   beginPrompt,
@@ -1872,7 +1873,7 @@ function createOptimisticUserMessage(
 
 export async function ensureSessionPermissionWithDependencies(
   deps: {
-    getSession(sessionId: string): Pick<Session, 'permission'> | null | undefined;
+    loadSession(sessionId: string): Promise<Pick<Session, 'id' | 'metadata' | 'permission'>>;
     buildPermissionRules(mode: PermissionMode): PermissionRule[];
     getPermissionMode(sessionId: string): PermissionMode;
     updateSessionPermission(
@@ -1884,36 +1885,26 @@ export async function ensureSessionPermissionWithDependencies(
   },
   sessionId: string
 ): Promise<boolean> {
-  const session = deps.getSession(sessionId);
-  const mode = deps.getPermissionMode(sessionId);
-  const permission = deps.buildPermissionRules(mode);
-  // Default-mode resets belong to explicit mode changes. V2 replaces the rules,
-  // so sending an empty set here would erase session-scoped Always approvals.
-  if (mode === 'default' && permission.length === 0) return true;
-  if (hasPermissionRules(session?.permission, permission)) return true;
+  // Default mode has no rules of its own. Its resets belong to explicit mode changes.
+  if (deps.getPermissionMode(sessionId) === 'default') return true;
 
   try {
-    const updated = await deps.updateSessionPermission(sessionId, { permission });
+    // V2 replaces the rules, so a needless update erases session-scoped Always approvals.
+    // Listed sessions can omit their rules, and V2 does not report rule changes to this view.
+    const installed = splitSessionPermissionRules(await deps.loadSession(sessionId));
+    // The mode can change during the read. Never restore the rules of the previous one.
+    const mode = deps.getPermissionMode(sessionId);
+    if (mode === 'default' || (installed.mode === mode && installed.exact)) return true;
+    const updated = await deps.updateSessionPermission(sessionId, {
+      // Both APIs would otherwise drop or override the user's own rules.
+      permission: [...deps.buildPermissionRules(mode), ...(installed.exact ? installed.own : [])],
+    });
     deps.upsertSession(updated);
     return true;
   } catch (err) {
     deps.setError(err instanceof Error ? err.message : 'Failed to update permissions');
     return false;
   }
-}
-
-function hasPermissionRules(current: PermissionRule[] | undefined, required: PermissionRule[]) {
-  if (required.length === 0) return !current || current.length === 0;
-  if (!Array.isArray(current) || current.length < required.length) return false;
-  const offset = current.length - required.length;
-  return required.every((requiredRule, index) => {
-    const rule = current[offset + index];
-    return (
-      rule?.permission === requiredRule.permission &&
-      rule.pattern === requiredRule.pattern &&
-      rule.action === requiredRule.action
-    );
-  });
 }
 
 async function retryPostSendMessageSync(

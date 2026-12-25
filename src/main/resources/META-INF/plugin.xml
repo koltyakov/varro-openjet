@@ -34,7 +34,7 @@
         <ul>
             <li>A JetBrains IDE 2025.2 or newer with a JCEF-enabled runtime.
                 Detached chat window commands require IDE 2026.1 or newer.</li>
-            <li>OpenCode CLI V2 2.0.6 or newer, or V1 1.16.0 or newer, on <code>PATH</code> or
+            <li>OpenCode CLI V2 2.0.6 or newer, or V1 1.17.0 or newer, on <code>PATH</code> or
                 configured in <em>Settings | Tools | Varro</em>. Install V2 with
                 <code>npm install -g --allow-scripts=@opencode/cli @opencode/cli</code>.</li>
             <li>Choose an available free model or connect a provider with <code>/connect</code> in chat.</li>
@@ -56,6 +56,17 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.19.x</h3>
+        <ul>
+            <li>Keep the deny rules you add to a chat when its permission mode changes or a broader approval is added.</li>
+            <li>Keep chat approvals when you send a message.</li>
+            <li>OpenCode V1 now needs 1.17.0 or newer, because older versions ignore a chat's deny rules in subagents.</li>
+            <li>Leave out time spent waiting for your answers from usage durations.</li>
+            <li>Count only active schedules in the composer.</li>
+            <li>Smoother scrolling when older messages load.</li>
+            <li>List chats saved under a symlinked folder path.</li>
+            <li>Show which chat sent a prompt, and click the sender to open it.</li>
+        </ul>
         <h3>0.18.x</h3>
         <ul>
             <li>Share pinned chats and ToDo marks with Varro in VS Code and between projects. Chats deleted in VS Code also appear in the recycle bin here.</li>

@@ -17,6 +17,8 @@ class RalphRunner(
     private val request: (String, String, JsonElement?, String) -> JsonElement?,
     private val readPlan: (String, String) -> String?,
     private val onChildCreated: (String, String) -> Unit = { _, _ -> },
+    /** Runs before a prompt is recorded as sent, and throws when the session must not get one. */
+    private val prepareTurn: (sessionId: String, directory: String) -> Unit = { _, _ -> },
     private val pollMs: Long = 1000,
     private val timeoutMs: Long = 30 * 60 * 1000,
 ) : AutoCloseable {
@@ -209,13 +211,8 @@ class RalphRunner(
     private fun createChild(id: String, title: String, cancelled: AtomicBoolean): String {
         check(cancelled)
         val mode = config(id).str("permissionMode")
-        val rules = when (mode) {
-            "full" -> Json.array(listOf(Json.obj("permission" to "*", "pattern" to "*", "action" to "allow")))
-            "auto" -> Json.array(listOf(Json.obj("permission" to "*", "pattern" to "*", "action" to "ask")) +
-                listOf("read", "glob", "grep", "list", "codesearch", "lsp", "task", "todowrite", "question").map {
-                    Json.obj("permission" to it, "pattern" to "*", "action" to "allow") })
-            else -> JsonArray()
-        }
+        // The exact rules of the mode, so a later change can tell them from the user's own.
+        val rules = SessionPermissionRules.forMode(mode).toJson()
         val child = call(id, "POST", "/session", Json.obj("title" to title, "parentID" to id, "permission" to rules))
             .asObjectOrNull().text("id") ?: error("Could not create Ralph child session")
         onChildCreated(child, mode ?: "default")
@@ -226,6 +223,7 @@ class RalphRunner(
     private fun turn(id: String, child: String, iteration: JsonObject, prompt: String, cancelled: AtomicBoolean): JsonArray {
         check(cancelled)
         val existing = iteration.text("promptId")
+        if (existing == null) prepareTurn(child, directory(id))
         val promptId = existing ?: "msg_${java.util.UUID.randomUUID().toString().replace("-", "")}".also {
             iteration.addProperty("promptId", it)
             iteration.addProperty("promptStartedAt", System.currentTimeMillis())

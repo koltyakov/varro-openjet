@@ -104,6 +104,8 @@ Open **Tools > Varro > Show OpenCode Schedules** or click the schedule count in 
 
 Set rules for a session or project in **Permissions**. Varro starts in `auto` mode. Choose `default` to follow OpenCode's rules or `full` to allow actions without confirmation.
 
+Deny rules that you add to a session stay in force when you change its mode, including in `full`. A mode change resets the session's approvals.
+
 Under **Permissions > Decision model**, select a direct TypeSafe Jev route such as `typesafe/jev-latest` or an OpenCode-hosted decision model for automatic reviews. The reviewer receives permission details and prior rejection feedback. If the reviewer fails, the chat model reviews the request.
 
 - Enable **Show review dots next to Auto approve** to see which requests the reviewer checked this turn. Hover over a dot for details.
@@ -145,7 +147,7 @@ Keep the project open and connected. Varro checks for overdue requests after rec
 
 ### Usage reports
 
-Open usage reports from the tool-window menu to see prompt counts, tokens, cache usage and assistant duration by provider and model. For a single conversation, open the report from the chat context popup. It covers the root session and all nested sessions, grouped by model and session.
+Open usage reports from the tool-window menu to see prompt counts, tokens, cache usage and assistant duration by provider and model. Duration leaves out paused time and time spent only waiting for you to answer a question. For a single conversation, open the report from the chat context popup. It covers the root session and all nested sessions, grouped by model and session.
 
 - **Yesterday** covers the previous local calendar day, including daylight-saving transitions.
 - **Input** includes cache writes. Enable **Usage and Limits > Show cache write tokens in usage reports** for a separate column.

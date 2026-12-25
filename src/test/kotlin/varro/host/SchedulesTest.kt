@@ -50,7 +50,7 @@ class SchedulesTest {
             calls += "$method $path"
             if (method == "POST") current = row(status = "paused")
             OpenCodeResponse(Json.obj("data" to if (path == Schedules.PATH) listOf(current, row("nested", directory = "/project/nested"),
-                row("foreign", directory = "/project-other"), row("done", status = "done")) else current))
+                row("foreign", directory = "/project-other"), row("done", status = "done"), row("paused", status = "paused")) else current))
         }, { true }, { 2 }, { "connection" }, { false }, executor, {})
         try {
             service.refresh()

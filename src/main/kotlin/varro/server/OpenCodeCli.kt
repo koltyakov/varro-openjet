@@ -333,8 +333,8 @@ class OpenCodeCli(
 
         private val VERSION_PATTERN = Regex("""\d+\.\d+\.\d+(?:-[0-9A-Za-z.\-]+)?""")
 
-        /** Lowest OpenCode release whose APIs Varro relies on. */
-        const val MINIMUM_SUPPORTED_VERSION: String = "1.16.0"
+        /** Lowest V1 release. Subagents get a session's deny rules only since 1.17.0. */
+        const val MINIMUM_SUPPORTED_VERSION: String = "1.17.0"
 
         /** Lowest V2 release. 2.0.6 adds `/api/info` and the `/api/location/reload` route used to apply config changes. */
         const val MINIMUM_SUPPORTED_V2_VERSION: String = "2.0.6"

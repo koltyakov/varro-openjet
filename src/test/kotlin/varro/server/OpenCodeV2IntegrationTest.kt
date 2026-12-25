@@ -57,6 +57,34 @@ class OpenCodeV2IntegrationTest {
         }
     }
 
+    /** V2 replaces the whole list, which is empty while Default leaves every decision to the agent. */
+    private fun verifySessionRules(transport: OpenCodeTransport, workspace: java.nio.file.Path) {
+        val directory = workspace.toString()
+        val rules = varro.host.SessionRules({ 2 }) { method, path, body, scope ->
+            transport.request(method, path, body, RequestOptions(directory = scope)).data
+        }
+        val denial = varro.host.PermissionRule("bash", "npm run db *", "deny")
+        val removed = varro.host.PermissionRule("bash", "git push *", "deny")
+        val approval = varro.host.PermissionRule("bash", "npm run *", "allow")
+        val id = transport.request("POST", "/session", Json.obj("title" to "Rules"), RequestOptions(directory = directory)).data.asObjectOrNull().str("id")!!
+        fun layers() = varro.host.SessionPermissionRules.split(transport.request("GET", "/session/$id", options = RequestOptions(directory = directory)).data.asObjectOrNull()!!)
+        try {
+            for (mode in listOf("auto", "full", "default")) {
+                rules.installMode(id, mode, emptyList(), directory)
+                assertEquals(mode.takeIf { it != "default" }, layers().mode)
+                assertEquals(listOf(denial, removed), rules.update(id, listOf(denial, removed), emptyList(), directory))
+                assertEquals(listOf(denial), rules.update(id, listOf(denial), emptyList(), directory))
+                // A broader approval keeps the denial in force behind it.
+                assertEquals(listOf(approval, denial), rules.allow(id, "bash", listOf("npm run *"), directory))
+                assertEquals(listOf(approval, denial), rules.own(id, directory))
+                assertEquals(mode.takeIf { it != "default" }, layers().mode)
+                assertTrue(layers().exact)
+            }
+            assertEquals(emptyList<varro.host.PermissionRule>(), rules.update(id, emptyList(), emptyList(), directory))
+            assertEquals(emptyList<varro.host.PermissionRule>(), layers().own)
+        } finally { transport.request("DELETE", "/session/$id", options = RequestOptions(directory = directory)) }
+    }
+
     private fun verifyMcpDefaults(root: java.nio.file.Path, transport: OpenCodeTransport) {
         val workspace = Files.createDirectories(root.resolve("mcp-workspace"))
         val globalDirectory = root.resolve("config/opencode")
@@ -313,6 +341,7 @@ class OpenCodeV2IntegrationTest {
                 assertTrue(capabilities.savedPermissionEditing)
             }
             assertNotNull(password.get())
+            verifySessionRules(transport, workspace)
             if (OpenCodeCli.compareVersions(version, "2.4.5") >= 0) verifySchedules(transport, workspace)
             if (OpenCodeCli.compareVersions(version, "2.0.27") >= 0) verifyMcpDefaults(root, transport)
             verifySymlinkedWorkspace(root, workspace, port, password, version)
@@ -888,14 +917,16 @@ class OpenCodeV2IntegrationTest {
             transport.request("POST", "/api/session/$id/permission/${request.str("id")}/reply", Json.obj("decision" to if (standing) "always" else "once"), RequestOptions(directory = directories[id]))
         }
         fun saved() = transport.request("GET", "/api/permission/saved").data
-        val service = varro.host.PermissionService(varro.store.VarroStore(), apiVersion = { 2 },
+        fun request(method: String, path: String, body: com.google.gson.JsonElement?, directory: String?) =
+            transport.request(method, path, body, RequestOptions(directory = directory)).data
+        val service = varro.host.PermissionService(varro.host.SessionRules({ 2 }, request = ::request), apiVersion = { 2 },
             allowConfigPermission = { permission, patterns, scope, directory ->
                 if (scope == "global") global.allow(permission, patterns)
                 else {
                     assertEquals(workspace.toString(), directory)
                     config.allow(permission, patterns)
                 }
-            }) { method, path, body, directory -> transport.request(method, path, body, RequestOptions(directory = directory)).data }
+            }, request = ::request)
         try {
             val readAsk = rule("read", "*", "ask"); val readFixture = rule("read", "fixture-read/*", "allow")
             val webfetchAsk = rule("webfetch", "*", "ask"); val trusted = rule("webfetch", "https://trusted.example/*", "allow")

@@ -23,7 +23,7 @@ internal object UsageCsv {
     fun read(path: Path, readAnnotations: (String) -> com.google.gson.JsonObject = varro.server.OpenCodeV2SessionState()::read,
         check: () -> Unit = {}): Export {
         val groups = linkedMapOf<Key, Group>()
-        val count = LocalUsageDatabase(path, readAnnotations, boundedBodies = false).read(null, check) { session, info ->
+        val count = LocalUsageDatabase(path, readAnnotations, boundedBodies = false, includeQuestionWaits = false).read(null, check) { session, info ->
             val source = info.str("source") ?: "assistant"
             val undated = source == "unrecorded"
             val timestamp = info.obj("time").long("completed") ?: info.obj("time").long("created")

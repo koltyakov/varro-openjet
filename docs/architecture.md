@@ -57,7 +57,7 @@ from the chat bridge. If preview is unavailable, OpenJet uses the registered edi
 limit. `SchedulesDialog.kt` uses native JetBrains controls instead of upstream's
 VS Code editor webview. Each row shows the folder and last run separately from
 the schedule status, so an active schedule can show a failed run. The composer
-receives only folder-scoped counts.
+receives only folder-scoped counts of active schedules.
 Polling is 30 seconds for visible chats, 5 seconds for the open dialog and
 1.5 seconds while a listed job is running. Hidden chats skip reads. Controls
 re-read the exact job before one mutation; active or running jobs cannot be
@@ -218,10 +218,11 @@ read does not fall back to a local account.
 | `session-transfer-catalog.ts` and move handling | `host/SessionTransfers.kt` |
 | Native session goals and kickoff projection | `protocol/SessionGoal.kt`, `server/OpenCodeV2Adapter.kt`, `server/OpenCodeV2Projection.kt`, `server/OpenCodeV2Events.kt` |
 | Permission rules and review | `host/PermissionService.kt`, `host/ProjectPermissionConfig.kt`, `host/PermissionJudge.kt` |
+| `permission-rules.ts`, `v1-session-rules.ts` and the session rule methods of `sidebar-provider.ts` | `host/SessionPermissionRules.kt`, `host/V1SessionRules.kt`, `host/SessionRules.kt`, `host/NativePermissionRules.kt` |
 | Queued sends and Ralph orchestration | `host/QueuedDispatches.kt`, `host/RalphRunner.kt` |
 | `attention-notifications.ts`, `native-notifications.ts` | `host/AttentionNotifications.kt`, `host/ProjectNotifications.kt` |
 | Recycle bin and transcript export | `host/SessionTrash.kt`, `host/SessionTranscript.kt` |
-| Session summaries and usage reports | `host/SessionSummaryService.kt`, `host/LocalSessionSummary.kt`, `host/UsageReport.kt`, `host/LocalUsageDatabase.kt` |
+| Session summaries and usage reports | `host/SessionSummaryService.kt`, `host/LocalSessionSummary.kt`, `host/UsageReport.kt`, `host/LocalUsageDatabase.kt`, `host/QuestionWait.kt` |
 | Session cleanup, usage/timing archives and CSV export | `host/HistoryMaintenance.kt`, `host/SessionCleanup.kt`, `host/LegacySessionCleanup.kt`, `host/UsageArchive.kt`, `host/OriginalUsageTiming.kt`, `host/TranscriptArchive.kt`, `host/ArtifactCleanup.kt`, `host/UsageCsv.kt` |
 | Offline database maintenance and diagnostics | `server/OpenCodeServer.kt`, `server/OfflineMaintenancePreflight.kt`, `host/DatabaseMaintenance.kt`, `host/AboutDatabase.kt` |
 | `shared-marks-store.ts`, `pinned-session-manager.ts`, `todo-session-manager.ts` | `store/SharedMarksFile.kt`, `store/SharedSessionMarks.kt` |
@@ -431,7 +432,14 @@ window if its folder is an open root, otherwise in the window of its folder. Tha
 window checks the session's current folder again before showing it. Attach-only
 connections cannot open remote paths as local projects.
 
-`PermissionService` applies session rules to OpenCode before acknowledging a save. `ProjectPermissionConfig` writes project rules to an existing `opencode.jsonc`, otherwise `opencode.json`. It edits only the effective permission property, preserving unrelated JSONC comments and formatting. Permission and provider-policy writers share per-path locks, prepare an atomic replacement, and reject a file changed externally before replacement.
+`SessionRules` owns every write to a session's rule list: mode changes, approvals and edits from the Permissions screen. It shares its per-session locks with `SessionSelections`, so neither can overwrite the other's metadata.
+
+- **Layers.** The list holds the mode's rules, then the user's own. `SessionPermissionRules.split` is the only place that separates them, by content or by the start recorded in `metadata.varro.permissionRulesStart`. A mode change keeps the user's denials and resets their approvals.
+- **V1 appends.** V2 replaces the list, but V1 adds each update to it and copies old denials into new subagents. When a save removes a denial or an `external_directory` rule, `V1SessionRules` replaces the list through an empty `noReply` message and then deletes that message. The new rules are first stored in `metadata.varro.permissionRulesReplacement`, so a failure or restart can finish the change. `OpenCodeTransport` drops the event for that message.
+- **Sends wait.** `RestProxy` and `RalphRunner` call `prepareTurn` before a V1 prompt or command. It finishes any open replacement and fails the send when the rules are not confirmed. V2 sends make no extra request.
+- **V1 server approvals.** V1 checks its server-wide approvals after all session rules. When an `always` reply would override a session denial, `RestProxy` adds the approval to the asking session and replies `once`.
+
+`ProjectPermissionConfig` writes project rules to an existing `opencode.jsonc`, otherwise `opencode.json`. It edits only the effective permission property, preserving unrelated JSONC comments and formatting. Permission and provider-policy writers share per-path locks, prepare an atomic replacement, and reject a file changed externally before replacement.
 
 Scoped Always Allow approvals resolve the owning session before reading pending permissions. An explicit directory must match the session's directory, and the pending permission must belong to that session. V2 reviews may replace only the resource patterns, with 1-50 nonempty strings of at most 2000 characters. The action and request ownership remain server-authoritative. Session rules and project configuration writes use that owning directory, including sessions in other content roots or repository subdirectories. Project and V2-only global config approvals reply once, so the config is the standing grant and deleting it does not leave database approvals behind. V1 retains its existing project `always` reply and temporary server-memory scope. Attach-only connections support session approvals but cannot write project or global files.
 

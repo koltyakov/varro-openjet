@@ -22,7 +22,6 @@ import {
 import { DEFAULT_PROVIDER_LIMIT_POLL_INTERVAL_SECONDS } from '../../../shared/provider-limit-config';
 import { normalizeModelVariant } from '../../../shared/model-variant';
 import { getFollowupActionTitle } from '../../../shared/followups';
-import { getResolvedAgentPermissionRules } from '../../../shared/permission-rules';
 import { isEditorCandidate } from '../../../shared/editor-mcp';
 import { isSessionTitleFallbackCandidate } from '../../../shared/session-title';
 import { isSameWorkspacePath } from '../../../shared/workspace-path';
@@ -61,6 +60,7 @@ import { isWorkspaceDirectoryText } from '../../lib/part-utils';
 import { parseSkillAttachment } from '../../lib/skill-reference';
 import { resolveTaskSessionId } from '../../lib/task-session';
 import { normalizePermissionEvent } from '../../lib/session-event-reducer';
+import { closeSettingsPanels, leaveSettingsPanel } from '../../lib/settings-panels';
 import { flushPendingStreamingDeltasFor } from '../../lib/streaming-deltas';
 import { resetToolCallExpansionState } from '../../lib/tool-call-expansion-state';
 import { applyWebviewTheme } from '../../lib/theme';
@@ -128,7 +128,10 @@ import {
   postFocusStateWithDependencies,
   registerFocusStateTracking,
 } from '../mount-bridge';
-import { getSessionPermissionRulesForMode } from '../permission-rules';
+import {
+  getSelectedAgentPermissionRules,
+  getSessionPermissionRulesForMode,
+} from '../permission-rules';
 import {
   deriveSelectedAgentFromMessages,
   deriveSelectedModelFromMessages,
@@ -1651,24 +1654,34 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
         resetWorkspaceForChange,
         reloadWorkspaceAfterChange,
         isInitialized: () => initialized,
-        createSession: (prefill) => {
-          startNewChatDraft();
-          if (prefill !== undefined) {
-            composerStore.setInputText(prefill);
-          }
-        },
+        createSession: (prefill) =>
+          leaveSettingsPanel(() => {
+            closeSettingsPanels();
+            startNewChatDraft();
+            if (prefill !== undefined) {
+              composerStore.setInputText(prefill);
+            }
+          }),
         openSession: (sessionId, directory, preserveTranscript) => {
-          uiStore.setShowSessionPicker(false);
-          if (!preserveTranscript && isLoadedActiveSession(sessionId, directory)) {
-            // Notifications reopen the chat already on screen. Like reselecting its list row, keep
-            // the live transcript instead of reloading it, and land on the latest content at once.
-            sessionStore.markSessionSeen(sessionId);
-            uiStore.requestMessageListScrollToBottom(undefined, { immediate: true });
+          if (preserveTranscript) {
+            uiStore.setShowSessionPicker(false);
+            void selectSession(sessionId, { directory, preserveTranscript });
             return;
           }
-          // The host opens a chat for a notification or an explicit move, so show its latest reply.
-          if (!preserveTranscript) forgetReadingPosition(sessionId);
-          void selectSession(sessionId, { directory, preserveTranscript });
+          // A notification or an explicit move asks for this chat, so nothing may stay over it.
+          leaveSettingsPanel(() => {
+            closeSettingsPanels();
+            uiStore.setShowSessionPicker(false);
+            if (isLoadedActiveSession(sessionId, directory)) {
+              // Notifications reopen the chat already on screen. Like reselecting its list row, keep
+              // the live transcript instead of reloading it, and land on the latest content at once.
+              sessionStore.markSessionSeen(sessionId);
+              uiStore.requestMessageListScrollToBottom(undefined, { immediate: true });
+              return;
+            }
+            forgetReadingPosition(sessionId);
+            void selectSession(sessionId, { directory });
+          });
         },
         abortSession: () => {
           void abortSession().catch(() => {});
@@ -3125,7 +3138,8 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     ensureSessionPermission: (sessionId, options) =>
       ensureSessionPermissionWithDependencies(
         {
-          getSession: (id) => appStore.state.sessions.find((session) => session.id === id),
+          loadSession: (id) =>
+            client.session.get(id, { directory: options?.directory ?? getSessionDirectory(id) }),
           buildPermissionRules: (mode) => getSessionPermissionRulesForMode(mode, 'update'),
           getPermissionMode: permissionsStore.getPermissionModeForSession,
           updateSessionPermission: (id, input) =>
@@ -4320,17 +4334,16 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     mode: PermissionMode,
     sessionId = appStore.state.activeSessionId
   ) {
-    const agentName = sessionId
-      ? routingStore.getSelectedAgentForSession(sessionId) || getDefaultPrimaryAgentNameFromState()
-      : null;
-    const agent = agentName
-      ? appStore.state.allAgents.find((candidate) => candidate.name === agentName)
-      : undefined;
+    const agentRules =
+      mode === 'default' && sessionId
+        ? getSelectedAgentPermissionRules(
+            appStore.state,
+            routingStore.getSelectedAgentForSession(sessionId)
+          )
+        : undefined;
     await sessionApprovalOperations.updatePermissionModeForSession(
       mode,
-      mode === 'default' && agent
-        ? getResolvedAgentPermissionRules(agent.permission)
-        : getSessionPermissionRulesForMode(mode, 'update'),
+      agentRules ?? getSessionPermissionRulesForMode(mode, 'update'),
       sessionId
     );
   }

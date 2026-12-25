@@ -147,7 +147,7 @@ internal class Schedules(
         val snapshot = state
         if (snapshot.availability != "available") return null
         val rows = snapshot.schedules.filter { row ->
-            row.str("status") != "done" && folders.any { WorkspacePaths.relativeWithin(row.str("directory"), it) != null }
+            row.str("status") == "active" && folders.any { WorkspacePaths.relativeWithin(row.str("directory"), it) != null }
         }
         return if (rows.isEmpty()) null else Json.obj("count" to rows.size, "running" to rows.count { it.bool("running") == true })
     }

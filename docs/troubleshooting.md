@@ -26,7 +26,7 @@ After correcting the path, use **Restart OpenCode Server** from Find Action. If 
 
 ## OpenCode update required
 
-The minimum versions are V2 2.0.6 and V1 1.16.0. Use the suggested upgrade command or the original package manager. For npm, run the command for the installed version:
+The minimum versions are V2 2.0.6 and V1 1.17.0. Use the suggested upgrade command or the original package manager. For npm, run the command for the installed version:
 
 ```bash
 npm install -g --allow-scripts=@opencode/cli @opencode/cli@latest  # V2

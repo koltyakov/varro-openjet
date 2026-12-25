@@ -10,7 +10,7 @@ OpenJet lets you use [OpenCode](https://opencode.ai) in JetBrains IDEs through [
 
 ## Getting started
 
-You'll need a JetBrains IDE **2025.2 or later** with the embedded browser (JCEF) enabled. OpenJet supports **OpenCode V2 2.0.6+** and **V1 1.16.0+**. You can install OpenCode from chat during setup.
+You'll need a JetBrains IDE **2025.2 or later** with the embedded browser (JCEF) enabled. OpenJet supports **OpenCode V2 2.0.6+** and **V1 1.17.0+**. You can install OpenCode from chat during setup.
 
 1. Download the plugin ZIP from [GitHub Releases](https://github.com/koltyakov/varro-openjet/releases).
 2. In **Settings > Plugins**, open the gear menu, choose **Install Plugin from Disk** and select the ZIP.

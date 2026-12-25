@@ -36,6 +36,7 @@ class OpenCodeHostServices(
     private val server: OpenCodeServer,
     private val editor: EditorIntegration,
     private val settings: VarroSettings,
+    sessionRules: SessionRules,
     private val workspaceRoots: () -> List<String> = { listOfNotNull(project.basePath) },
     private val authorizeSessionDirectory: (String, String) -> Boolean = { _, _ -> false },
     onProviderLimitUpdate: (JsonObject) -> Unit = {},
@@ -351,7 +352,7 @@ class OpenCodeHostServices(
         return readOpenCodePermissions()
     }
 
-    private val permissions = PermissionService(varro.store.VarroStore.getInstance(project),
+    private val permissions = PermissionService(sessionRules,
         apiVersion = { server.transport.apiVersion }, allowConfigPermission = { name, patterns, scope, directory ->
         // The browser replies once on V2 after saving. Never reload the pending request's instance.
         if (scope == "global") globalPermissionConfig().allow(name, patterns)
@@ -363,9 +364,6 @@ class OpenCodeHostServices(
     }) { method, path, body, directory ->
         server.transport.request(method, path, body, RequestOptions(directory = directory)).data
     }
-
-    override fun permissionRules(sessionId: String, rules: JsonElement?, directory: String?) =
-        permissions.sessionRules(sessionId, rules, directory)
 
     @Synchronized override fun allowPermission(body: JsonObject, project: Boolean, directory: String?): JsonArray =
         try {

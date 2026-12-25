@@ -105,7 +105,6 @@ class VarroStore : PersistentStateComponent<VarroStore.StoreState> {
 
         /** Ralph orchestration runs, keyed by manager session id. */
         @JvmField var ralphRuns: String = "{}"
-        @JvmField var permissionRules: String = "{}"
     }
 
     private var state = StoreState()
@@ -245,10 +244,6 @@ class VarroStore : PersistentStateComponent<VarroStore.StoreState> {
     var ralphRuns: JsonObject
         get() = readObject(state.ralphRuns)
         set(value) { state.ralphRuns = Json.stringify(value) }
-
-    var permissionRules: JsonObject
-        @Synchronized get() = readObject(state.permissionRules)
-        @Synchronized set(value) { state.permissionRules = Json.stringify(value) }
 
     var editorRoutes: JsonObject
         get() = readObject(state.editorRoutes)

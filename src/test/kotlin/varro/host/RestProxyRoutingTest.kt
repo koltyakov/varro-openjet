@@ -27,7 +27,11 @@ class RestProxyRoutingTest {
         val records = mutableMapOf<String, JsonObject>()
         val observed = mutableMapOf<String, String>()
         var verified = true
-        var responder: (String, String, String?) -> JsonElement? = { _, _, _ -> JsonArray() }
+        /** V1 sends read the session first. */
+        var responder: (String, String, String?) -> JsonElement? = { method, path, _ ->
+            if (version == 1 && method == "GET" && path == "/session/ses_local") Json.obj("id" to "ses_local") else JsonArray()
+        }
+        var approval: varro.server.StandingApproval? = null
         var nextCursor: (String) -> String? = { null }
         val responses = mutableListOf<JsonObject>()
         val store = varro.store.VarroStore().apply { sessionHistoryScope = scope }
@@ -66,6 +70,7 @@ class RestProxyRoutingTest {
             override fun pendingAttentionSessionId(requestId: String) = pending[requestId]
             override fun pendingAttentionSessionIds(): Collection<String> = pending.values.toSet()
             override fun savedPermissions(method: String, sessionID: String?, body: JsonElement?, options: RequestOptions) = error("Unexpected saved permissions")
+            override fun standingApproval(path: String, body: JsonElement?, options: RequestOptions) = approval
             override fun activateDirectory(directory: String?) = error("Unexpected activation")
         }
 
@@ -320,6 +325,56 @@ class RestProxyRoutingTest {
             assertEquals(version == 2, system.contains("Shell.NotFoundError"))
             assertEquals(version == 2, system.contains("do not investigate, restart, or replace"))
         }
+    }
+
+    @Test fun `V1 sends stop when the session rules cannot be confirmed`() {
+        for (action in listOf("prompt_async", "command")) for (version in listOf(1, 2)) {
+            val fixture = Fixture(version = version)
+            fixture.send("POST", "/session/ses_local/$action", Json.obj())
+            assertEquals(if (version == 1) listOf("GET /session/ses_local", "POST /session/ses_local/$action") else listOf("POST /session/ses_local/$action"),
+                fixture.calls.map { "${it.method} ${it.path}" })
+            fixture.calls.clear()
+            fixture.responder = { method, _, _ -> if (method == "GET") error("offline") else JsonArray() }
+            if (version == 2) fixture.send("POST", "/session/ses_local/$action", Json.obj())
+            else assertThrows(IllegalStateException::class.java) { fixture.send("POST", "/session/ses_local/$action", Json.obj()) }
+            assertEquals(version == 2, fixture.calls.any { it.method == "POST" })
+        }
+    }
+
+    @Test fun `a V1 always reply becomes a single approval when it would override a deny rule`() {
+        val deny = Json.array(listOf(Json.obj("permission" to "bash", "pattern" to "npm run db *", "action" to "deny")))
+        for (version in listOf(1, 2)) for (pattern in listOf("npm run *", "git *")) {
+            val fixture = Fixture(version = version)
+            fixture.approval = varro.server.StandingApproval("ses_local", "bash", listOf(pattern), emptyList())
+            fixture.responder = { method, path, _ -> when {
+                path.startsWith("/session?") -> JsonArray()
+                path == "/session/ses_local" -> Json.obj("id" to "ses_local", "permission" to deny)
+                else -> { assertEquals("POST", method); Json.toElement(true) }
+            } }
+            fixture.send("POST", "/permission/per_1/reply", Json.obj("reply" to "always"))
+            assertEquals(if (version == 1 && pattern == "npm run *") "once" else "always", fixture.lastBody.asObjectOrNull().str("reply"))
+            assertEquals(version == 1 && pattern == "npm run *", fixture.calls.any { it.method == "PATCH" })
+            assertEquals("/permission/per_1/reply", fixture.calls.last().path.substringBefore('?'))
+        }
+    }
+
+    @Test fun `session rules are read and written through the shared rule queue`() {
+        val fixture = Fixture(version = 2)
+        val rule = Json.obj("permission" to "bash", "pattern" to "npm test *", "action" to "allow")
+        var stored = JsonArray()
+        fixture.responder = { method, path, directory ->
+            assertEquals("/session/ses_local", path); assertEquals("/origin", directory)
+            if (method == "PATCH") stored = fixture.lastBody.asObjectOrNull().arr("permission")!!
+            Json.obj("id" to "ses_local", "permission" to stored)
+        }
+        val path = "/varro/permission/session-rules"
+        fun save(rules: List<JsonObject>) = fixture.send("POST", "$path?directory=/origin",
+            Json.obj("sessionId" to "ses_local", "rules" to rules, "defaultPermission" to JsonArray()))
+        assertEquals(Json.array(listOf(rule)), save(listOf(rule)))
+        assertEquals(Json.array(listOf(rule)), fixture.send("GET", "$path?sessionId=ses_local&directory=/origin"))
+        val writes = fixture.calls.count { it.method == "PATCH" }
+        assertThrows(IllegalStateException::class.java) { save(listOf(Json.obj("permission" to "bash"))) }
+        assertEquals(writes, fixture.calls.count { it.method == "PATCH" })
     }
 
     @Test fun `setup chats retain the selected install target across turns and moves`() {

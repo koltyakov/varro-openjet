@@ -103,11 +103,16 @@ class OpenCodeSavedPermissionsTest {
             "/project/current" -> Json.obj("id" to "project")
             else -> error("404 unavailable")
         }) }
-        val rules = service.prepare("POST", "/permission/request/reply", Json.obj("reply" to "always"), RequestOptions())
+        assertNull(service.prepare("POST", "/permission/request/reply", Json.obj("reply" to "once"), RequestOptions()))
+        val approval = service.prepare("POST", "/permission/request/reply", Json.obj("reply" to "always"), RequestOptions())!!
+        assertEquals(Triple("session", "bash", listOf("git *")), Triple(approval.sessionID, approval.permission, approval.patterns))
+        val rules = approval.rules
         assertEquals(1, rules.size)
+        assertTrue(service.approvals("project").isEmpty())
         assertEquals(false, service.handle("GET", null, null, RequestOptions()).bool("supported"))
         service.remember(rules)
         assertEquals(rules.single(), service.handle("GET", null, null, RequestOptions()).arr("rules")!!.single())
+        assertEquals("git *", service.approvals("project").single().str("pattern"))
         service.reset()
         assertEquals(false, service.handle("GET", null, null, RequestOptions()).bool("supported"))
     }

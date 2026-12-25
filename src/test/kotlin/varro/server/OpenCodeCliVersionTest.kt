@@ -8,9 +8,9 @@ import org.junit.rules.TemporaryFolder
 class OpenCodeCliVersionTest {
     @get:Rule val temporary = TemporaryFolder()
 
-    @Test fun `V2 floor is 2_0_6 and V1 floor is unchanged`() {
+    @Test fun `floors are V2 2_0_6 and V1 1_17_0`() {
         for (version in listOf("2.0.5", "2.0.6", "2.4.1")) assertEquals("2.0.6", OpenCodeCli.minimumSupportedVersion(version))
-        for (version in listOf("1.15.9", "1.19.6")) assertEquals("1.16.0", OpenCodeCli.minimumSupportedVersion(version))
+        for (version in listOf("1.16.9", "1.19.6")) assertEquals("1.17.0", OpenCodeCli.minimumSupportedVersion(version))
         org.junit.Assert.assertTrue(OpenCodeCli.compareVersions("2.0.5", OpenCodeCli.minimumSupportedVersion("2.0.5")) < 0)
         assertEquals(0, OpenCodeCli.compareVersions("2.0.6", OpenCodeCli.minimumSupportedVersion("2.0.6")))
     }

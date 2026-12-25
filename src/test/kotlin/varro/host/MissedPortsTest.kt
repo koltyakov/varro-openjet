@@ -355,19 +355,15 @@ class MissedPortsTest {
         assertEquals("ask", judge.judge(Json.obj("permission" to Json.obj("permission" to "external_directory", "sessionID" to "s"))).str("decision"))
     }
 
-    @Test fun `permission save applies server rules before storing and rejects invalid actions`() {
-        val store = VarroStore()
-        val rules = Json.array(listOf(Json.obj("permission" to "bash", "pattern" to "npm test", "action" to "allow")))
-        val service = PermissionService(store) { method, path, body, directory ->
-            assertEquals("PATCH", method); assertEquals("/session/s", path); assertEquals("/workspace", directory)
-            assertEquals(0, store.permissionRules.size())
-            assertEquals(rules, body.asObjectOrNull().arr("permission"))
-            Json.obj("permission" to rules)
+    @Test fun `permission save applies server rules and rejects invalid actions`() {
+        val rules = listOf(PermissionRule("bash", "npm test", "allow"))
+        val service = SessionRules { method, path, body, directory ->
+            assertEquals("/session/s", path); assertEquals("/workspace", directory)
+            if (method == "PATCH") assertEquals(rules.toJson(), body.asObjectOrNull().arr("permission"))
+            Json.obj("id" to "s", "permission" to body.asObjectOrNull().arr("permission"))
         }
-        assertEquals(rules, service.sessionRules("s", rules, "/workspace"))
-        assertEquals(rules, store.permissionRules.arr("s"))
-        val failed = PermissionService(VarroStore()) { _, _, _, _ -> error("offline") }
-        assertThrows(IllegalStateException::class.java) { failed.sessionRules("s", rules, null) }
+        assertEquals(rules, service.update("s", rules, null, "/workspace"))
+        assertThrows(IllegalStateException::class.java) { SessionRules { _, _, _, _ -> error("offline") }.update("s", rules, null, null) }
         assertThrows(IllegalArgumentException::class.java) {
             PermissionService.validateRules(Json.array(listOf(Json.obj("permission" to "bash", "pattern" to "*", "action" to "approve"))))
         }
@@ -375,7 +371,7 @@ class MissedPortsTest {
 
     @Test fun `permission allow validates pending session and leaves the reply to the webview`() {
         val calls = mutableListOf<String>()
-        val service = PermissionService(VarroStore()) { method, path, _, _ ->
+        val request = { method: String, path: String, _: JsonElement?, _: String? ->
             calls.add("$method $path")
             when (path) {
                 "/permission" -> Json.array(listOf(Json.obj("id" to "p", "sessionID" to "s", "permission" to "bash", "always" to listOf("npm test"))))
@@ -383,6 +379,7 @@ class MissedPortsTest {
                 else -> Json.toElement(true)
             }
         }
+        val service = PermissionService(SessionRules(request = request), request = request)
         assertThrows(IllegalStateException::class.java) { service.allow(Json.obj("sessionId" to "wrong", "permissionId" to "p"), false, null) }
         val rules = service.allow(Json.obj("sessionId" to "s", "permissionId" to "p"), false, null)
         assertEquals("npm test", rules[0].asJsonObject.str("pattern"))
@@ -465,6 +462,29 @@ class MissedPortsTest {
             assertEquals(3, prompts.size)
             assertEquals(2, created.get())
             assertEquals("passed", run.arr("iterations")!![0].asJsonObject.str("status"))
+        } finally { runner.close() }
+    }
+
+    @Test fun `Ralph creates children with the rules of their mode and records no prompt while their rules are unconfirmed`() {
+        val run = AtomicReference<JsonObject>()
+        val done = CountDownLatch(1)
+        val requests = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val prepared = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val runner = RalphRunner(JsonObject(), "/workspace", {}, { state ->
+            val value = state.obj("runs").obj("manager")
+            if (value.str("status") in setOf("done", "failed", "incomplete")) { run.set(value!!.deepCopy()); done.countDown() }
+        }, { method, path, body, _ ->
+            requests += "$method $path"
+            assertEquals("/session", path)
+            assertEquals(SessionPermissionRules.forMode("full").toJson(), body.asObjectOrNull().arr("permission"))
+            Json.obj("id" to "child")
+        }, { _, _ -> "- [ ] Work" }, prepareTurn = { child, directory -> prepared += "$child $directory"; error("rules unconfirmed") }, pollMs = 1)
+        try {
+            runner.handle("ralph/start", Json.obj("config" to config()))
+            assertTrue(done.await(5, TimeUnit.SECONDS))
+            assertEquals("child /workspace", prepared.first())
+            assertTrue(requests.none { "prompt" in it })
+            assertTrue(run.get().arr("iterations")!!.all { it.asObjectOrNull().str("promptId") == null })
         } finally { runner.close() }
     }
 

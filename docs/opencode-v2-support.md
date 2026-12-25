@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.16.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `f81a0409`, version 1.5.0. Tested baselines are V1 1.19.6 and V2 2.6.7. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.17.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `713e1eee`, version 1.5.1. Tested baselines are V1 1.19.6 and V2 2.6.7. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4843,6 +4843,39 @@ One limit is shared with upstream: `/instance/dispose` reloads only the workspac
 path. An MCP change reaches a location loaded under another spelling when OpenCode next
 loads that location.
 
+## Varro 1.5.1 sync
+
+Reviewed Varro `f81a0409..713e1eee`. The OpenCode baselines did not change. The V1
+floor rises to 1.17.0, because older servers do not apply a session's deny rules to its
+subagents.
+
+| Upstream change | OpenJet |
+| --- | --- |
+| Sends keep session approvals, and mode changes and broader approvals keep session denials (upstream #94) | `SessionRules`, `SessionPermissionRules` and `NativePermissionRules` |
+| Rules removed from a V1 session no longer reach new subagents (`v1-session-rules.ts`) | `V1SessionRules`. Prompts, commands, scheduled Continue and Ralph wait for the rules |
+| A V1 `always` reply that would override a session denial stays in its session | `RestProxy.limitApproval` replies `once`. A new denial that an existing server approval overrides shows a warning |
+| Usage durations leave out time spent only waiting for an answer (`question-wait.ts`) | `QuestionWait`, for local databases, server history and archives. CSV exports have no duration column |
+| The composer counts only active schedules | Same, in `Schedules.summary` |
+| Settings that an attached server manages are explained | Vendored UI |
+| Older messages mount in steps and touch scrolling keeps its position | Vendored UI |
+| Windows inspector warm-up | Not applicable. OpenJet runs single PowerShell commands without `ConvertTo-Json`, not a persistent inspector |
+| Startup recovery of an unfinished Auto fallback | Not applicable. OpenJet keeps no pending recovery state for it |
+
+The published 2.6.7 adapter, managed-service and moved-session suites passed without
+skips. The V1 suite passed on 1.17.0 and 1.19.6. Both now change, remove and approve
+session rules in every mode against the real server.
+
+Sandbox runs on IDE 2026.2.2 with V1 1.19.6 and V2 2.6.7 changed modes in the composer,
+removed a rule on the Permissions screen, answered its unsaved-changes prompt and sent
+messages afterwards. The rules stayed as saved, and V1 kept no extra message.
+
+V1 can stop answering while it installs its own plugin package on first start. That
+happens without rule changes too, and OpenJet shows its slow-request notice meanwhile.
+
+An accepted V1 prompt counts as running for up to 30 seconds until OpenCode reports its
+turn. A rule removed in that time is overridden at once and leaves the list before the
+next message.
+
 ## Verification
 
 The opt-in integration test launches a released CLI with isolated HOME, XDG directories and database. Its provider is a local deterministic HTTP fixture. It checks authenticated health and SSE, catalogs, pending input, prompt streaming, reopened history, helper and stateless generation, archive/restore, saved-permission editing when supported, permission and form acknowledgement, fork, tail deletion, session deletion, and read-only V1 import. Steering checks interrupt a stalled turn, resume pending steering, and verify after completion and 0, 75 and 250 ms sampling delays that queued input stays parked. It has been run against OpenCode 2.0.6, 2.0.25, 2.0.26, 2.0.28, 2.0.29, 2.0.32, 2.1.1, 2.1.2, 2.1.3, 2.1.4, 2.2.0, 2.2.1 and 2.2.3; the steering regression has been run against 2.0.26, 2.0.28, 2.0.29, 2.0.32, 2.1.1, 2.1.2, 2.1.3, 2.1.4, 2.2.0, 2.2.1 and 2.2.3. From 2.1.2, the fixture also verifies that native free-model exclusions survive both projected provider catalogs. From 2.2.0, it verifies decision endpoint discovery, signed-out server-owned limits, non-chat model filtering and the renamed text-generation route and selected-model admission error. From 2.2.3, it verifies confirmed cleanup with usage and parent-transcript preservation.
@@ -4886,8 +4919,9 @@ VARRO_OPENCODE_V1_TEST_VERSION=1.19.6 \
   ./gradlew test --tests 'varro.server.OpenCodeV1IntegrationTest'
 ```
 
-It has passed on published 1.19.3, 1.19.4, 1.19.5 and 1.19.6. It uses a separate HOME, XDG roots, database, workspace and listener. It does not
-establish V1 streaming, live-provider or support-floor parity.
+It has passed on published 1.17.0, 1.19.3, 1.19.4, 1.19.5 and 1.19.6. On 1.17.0 it skips the variant and
+sharing checks, because that release predates both behaviors. It uses a separate HOME, XDG roots, database, workspace and listener. It does not
+establish V1 streaming or live-provider parity.
 
 Unit tests cover 2.0.5 health discovery, V1 fallback, HTML and authentication failures, credential redaction, pagination, transcript identity, permission retry, annotations, native config edits and read-only import with cleanup. IDE rendering and interactive OAuth sign-in still need manual verification in a sandbox IDE.
 

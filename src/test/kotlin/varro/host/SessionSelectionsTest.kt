@@ -58,7 +58,8 @@ class SessionSelectionsTest {
         } finally { executor.shutdownNow() }
         assertEquals(Json.obj("custom" to "preserved", "varro" to Json.obj("workspaceScope" to "folder",
             "extensionData" to Json.obj("keep" to true),
-            "schemaVersion" to 1, "model" to storedModel("high"), "agent" to "plan", "permissionMode" to "auto")),
+            "schemaVersion" to 1, "model" to storedModel("high"), "agent" to "plan", "permissionMode" to "auto",
+            "permissionRulesStart" to Json.obj("sessionID" to "session", "index" to SessionPermissionRules.forMode("auto").size))),
             fixture.session.obj("metadata"))
         val second = VarroStore()
         second.updateSessionModel("session", model("low"))

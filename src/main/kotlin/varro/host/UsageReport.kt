@@ -128,7 +128,9 @@ class UsageReport(
             OriginalUsageTiming.completed(timings[id to messageId], identity, info)?.let { completed ->
                 info = info.deepCopy().apply { obj("time")?.addProperty("completed", completed) }
             }
-            addUsage(id, SessionPauses.capUsage(info, pauses))
+            addUsage(id, QuestionWait.apply(SessionPauses.capUsage(info, pauses), info.obj("time").long("streamed")) {
+                QuestionWait.tools(value.asObjectOrNull().arr("parts"))
+            })
         }
         if (apiVersion() == 2) {
             val auxiliary = try {
@@ -343,7 +345,7 @@ class UsageReport(
             val created = info.obj("time").long("created")
             val completed = info.obj("time").long("completed")
             if (created != null && completed != null && completed >= created) {
-                durationMs += completed - created
+                durationMs += completed - created - (info.obj("time").long("questionWait") ?: 0).coerceIn(0, completed - created)
                 durationCount++
             }
         }

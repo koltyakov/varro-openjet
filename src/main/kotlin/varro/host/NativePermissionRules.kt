@@ -92,4 +92,86 @@ internal object NativePermissionRules {
         }
         return result
     }
+
+    /**
+     * Patterns that a session approval still has to add. An earlier approval counts until a later `ask`
+     * can override it, for example after a mode change. A later denial is an exception to keep, so it
+     * does not cause another allowance.
+     */
+    fun missingAllowPatterns(rules: List<PermissionRule>, permission: String, patterns: List<String>): List<String> =
+        patterns.filter { pattern ->
+            val approved = rules.indexOfLast { it == PermissionRule(permission, pattern, "allow") }
+            approved < 0 || rules.drop(approved + 1).any {
+                it.action == "ask" && matches(permission, it.permission) && mayOverlap(pattern, it.pattern)
+            }
+        }
+
+    private fun covers(rule: PermissionRule, other: PermissionRule) =
+        covers(rule.permission, other.permission) && covers(rule.pattern, other.pattern)
+
+    private fun mayOverlap(left: PermissionRule, right: PermissionRule) =
+        mayOverlap(left.permission, right.permission) && mayOverlap(left.pattern, right.pattern)
+
+    /** The selected denials, with each later rule that can change their result, in order. */
+    private fun withLaterExceptions(rules: List<PermissionRule>, selectDenial: (PermissionRule, Int) -> Boolean): List<PermissionRule> {
+        val kept = mutableListOf<PermissionRule>()
+        rules.forEachIndexed { index, rule ->
+            if ((rule.action == "deny" && selectDenial(rule, index)) || kept.any { mayOverlap(it, rule) }) kept.add(rule)
+        }
+        return kept
+    }
+
+    /**
+     * The user's session denials that stay in force when a mode change resets the other rules. A denial
+     * that a later rule fully replaces is no longer in force.
+     */
+    fun denials(own: List<PermissionRule>): List<PermissionRule> {
+        val rules = SessionPermissionRules.mergeLatest(own)
+        return withLaterExceptions(rules) { denial, index ->
+            rules.drop(index + 1).none { it.action != "deny" && covers(it, denial) }
+        }
+    }
+
+    /** Whether an approval that OpenCode checks after the session rules would override a denial. */
+    fun overridesDenial(denials: List<PermissionRule>, permission: String, patterns: List<String>): Boolean =
+        denials.any { rule -> rule.action == "deny" && patterns.any { mayOverlap(rule, PermissionRule(permission, it, "allow")) } }
+
+    /**
+     * The user's rules in a list that also has agent rules without a recorded end, as older Varro
+     * versions left it. When no agent matches exactly, its rules changed since. Rules that an agent
+     * still has are then not the user's.
+     */
+    fun withoutAgentRules(rules: List<PermissionRule>, agents: List<List<PermissionRule>>): List<PermissionRule> {
+        var end = 0
+        for (agent in agents) {
+            if (agent.isEmpty()) continue
+            val start = (rules.size - agent.size downTo 0).firstOrNull { offset ->
+                agent.indices.all { agent[it].isSame(rules[offset + it]) }
+            } ?: continue
+            end = maxOf(end, start + agent.size)
+        }
+        if (end > 0) return rules.drop(end)
+        val known = agents.flatten()
+        return rules.filter { rule -> known.none(rule::isSame) }
+    }
+
+    /**
+     * Rules to add for a session approval. OpenCode uses the last match, so the user's narrower denials
+     * have to follow the approval again.
+     */
+    fun approvalRules(session: List<PermissionRule>, own: List<PermissionRule>, permission: String, patterns: List<String>): List<PermissionRule> {
+        val added = mutableListOf<PermissionRule>()
+        for (pattern in missingAllowPatterns(session, permission, patterns)) {
+            val approval = PermissionRule(permission, pattern, "allow")
+            val current = own + added
+            val replaced = current.indexOfLast { it.action != "deny" && covers(it, approval) }
+            // OpenCode asked, so a denial of the whole approved scope was not in force.
+            val exceptions = withLaterExceptions(current.drop(replaced + 1)) { denial, _ ->
+                mayOverlap(denial, approval) && !covers(denial, approval)
+            }
+            added.add(approval)
+            exceptions.mapTo(added) { if (it.action == "ask" && covers(approval, it)) it.copy(action = "allow") else it }
+        }
+        return SessionPermissionRules.mergeLatest(added)
+    }
 }

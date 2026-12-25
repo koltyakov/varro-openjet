@@ -52,6 +52,33 @@ class OpenCodeTransportReadTest {
         } finally { transport.dispose(); server.stop(0) }
     }
 
+    @Test fun `the message that replaces V1 rules never reaches a view`() {
+        val delivered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val events = java.util.concurrent.CopyOnWriteArrayList<com.google.gson.JsonElement>()
+        fun updated(id: String, tools: com.google.gson.JsonObject?) = Json.obj("directory" to "/fixture", "payload" to Json.obj("type" to "message.updated",
+            "properties" to Json.obj("sessionID" to "session", "info" to Json.obj("id" to id, "role" to "user", "tools" to tools))))
+        val server = HttpServer.create(InetSocketAddress("127.0.0.1", 0), 0)
+        server.createContext("/global/event") { exchange ->
+            try {
+                exchange.responseHeaders.add("Content-Type", "text/event-stream")
+                exchange.sendResponseHeaders(200, 0)
+                for (event in listOf(updated("placeholder", Json.obj("varro-rule-reset-placeholder" to true)), updated("prompt", Json.obj("bash" to true))))
+                    exchange.responseBody.write("data: $event\n\n".toByteArray())
+                exchange.responseBody.flush()
+                release.await(5, TimeUnit.SECONDS)
+            } finally { exchange.close() }
+        }
+        server.start()
+        val url = "http://127.0.0.1:${server.address.port}"
+        val transport = OpenCodeTransport({ url }, { "/fixture" }, { ServerStatus.Running(url) }, { false }, {}, { events += it; delivered.countDown() })
+        try {
+            transport.startEventStream()
+            assertTrue(delivered.await(3, TimeUnit.SECONDS))
+            assertEquals(listOf("prompt"), events.map { ServerEvents.parse(it)!!.properties.obj("info").str("id") })
+        } finally { release.countDown(); transport.dispose(); server.stop(0) }
+    }
+
     @Test fun `ordinary reads can be cancelled after response headers arrive`() {
         val headers = CountDownLatch(1)
         val release = CountDownLatch(1)
