@@ -697,6 +697,7 @@ export const VARRO_API_ENDPOINTS = {
   session: `${VARRO_API_NAMESPACE}/session`,
   sessionTrash: `${VARRO_API_NAMESPACE}/session-trash`,
   sessionHistoryScope: `${VARRO_API_NAMESPACE}/session-history-scope`,
+  sessionHistoryFolderOnly: `${VARRO_API_NAMESPACE}/session-history-folder-only`,
   sessionTransferHide: `${VARRO_API_NAMESPACE}/session-transfer/hide`,
   workspaceFile: `${VARRO_API_NAMESPACE}/workspace-file`,
   workspaceFilePick: `${VARRO_API_NAMESPACE}/workspace-file/pick`,
@@ -1136,6 +1137,11 @@ export type HostCapabilities = {
   editors?: boolean;
   detachedEditors?: boolean;
   terminals?: boolean;
+  /**
+   * Off when missing. A chat that was followed to its end stays at the text on screen when much
+   * more has arrived while the page was hidden or disconnected, instead of moving to the new end.
+   */
+  holdsTextOnReturn?: boolean;
 };
 
 export type InitialWebviewState = {

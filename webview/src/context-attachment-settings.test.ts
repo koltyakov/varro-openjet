@@ -152,6 +152,7 @@ describe('context attachment settings', () => {
         syncSession: async () => {},
         syncSessionMessages: async () => {},
         recheckSessionStatus: async () => {},
+        isSessionRunning: async () => false,
         setSessionStatusEntry() {},
         getMessageCount: () => 1,
         continueInterruptedSession: async () => {},

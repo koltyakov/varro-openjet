@@ -105,15 +105,10 @@ internal class SessionHistory(
         }
     }
 
+    /** Rejects when Git cannot be identified; guessing would switch the history scope. */
     private fun project(root: String, batch: SessionHistoryBatch): JsonObject {
-        val project = SessionCatalog.currentProject({ path, directory ->
-            try {
-                batch.request(path, batch.options(directory)).data
-            } catch (failure: varro.server.OpenCodeRequestException) {
-                if (path != "/project") throw failure
-                null
-            }
-        }, root) ?: error("Missing current project")
+        val project = SessionCatalog.currentProject({ path, directory -> batch.request(path, batch.options(directory)).data }, root)
+            ?: error("Missing current project")
         require(project.text("id") != null) { "Malformed current project" }
         return project
     }
@@ -124,7 +119,8 @@ internal class SessionHistory(
         val key = context()
         val state = state(key, root)
         val batch = SessionHistoryBatch(backend, 0) { cancelled() || key != context() || states[root] !== state }
-        val git = project(root, batch).gitID()
+        val project = project(root, batch)
+        val git = project.gitID()
         batch.checkCaller()
         val scope = (requested ?: key.scope).let { if (it == "project" && git == null) "descendants" else it }
         if (requested != null) {
@@ -132,7 +128,7 @@ internal class SessionHistory(
             store.sessionHistoryScope = scope
             catalog?.invalidate()
             clear(scopeChanged = true)
-        }
+        } else catalog?.rememberProject(root, project)
         return Json.obj("scope" to scope, "git" to (git != null)).apply { git?.let { addProperty("projectID", it) } }
     }
 

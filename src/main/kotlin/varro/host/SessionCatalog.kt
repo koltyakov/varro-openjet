@@ -11,6 +11,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * The sessions this project's history catalog owns outside its exact open roots. Port of upstream
@@ -42,6 +43,8 @@ class SessionCatalog(
     private val lineage: (String) -> List<String> = { listOf(it) },
     private val owners: CatalogOwners = CatalogOwners.shared,
     private val nanoTime: () -> Long = System::nanoTime,
+    /** A root was listed without its worktrees, and its project can now be read. */
+    private val projectRestored: () -> Unit = {},
 ) : EventAccess {
     sealed interface RootScope { val root: String }
     data class Exact(override val root: String) : RootScope
@@ -49,11 +52,16 @@ class SessionCatalog(
     data class Project(override val root: String, val projectID: String) : RootScope
 
     private class CachedProject(val connection: Any, val projectID: String?, val expires: Long)
+    private class FailedProject(val connection: Any, val retryAt: Long)
 
     private val projects = ConcurrentHashMap<String, CachedProject>()
     private val projectLoads = ConcurrentHashMap<String, CompletableFuture<Unit>>()
     /** Failed project loads back off briefly; their roots stay undecided rather than non-Git. */
-    private val projectFailures = ConcurrentHashMap<String, Long>()
+    private val projectFailures = ConcurrentHashMap<String, FailedProject>()
+    /** Roots whose project load failed since [showFoldersOnly] last ran. */
+    private val failedLoads = ConcurrentHashMap.newKeySet<String>()
+    /** Counts history-scope changes, so a decision made across one is not kept. */
+    private val revision = AtomicLong()
     /** Known sessions: id to (directory, projectID). Bounded, oldest first. */
     private val sessions = object : LinkedHashMap<String, Pair<String, String?>>() {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, Pair<String, String?>>?) = size > MAX_SESSIONS
@@ -76,6 +84,7 @@ class SessionCatalog(
 
     /** Drops remembered misses, as after a history-scope change. */
     fun invalidate() {
+        revision.incrementAndGet()
         misses.clear()
         projects.clear()
         projectFailures.clear()
@@ -102,9 +111,19 @@ class SessionCatalog(
 
     /** Reuse metadata fetched for a bounded search without performing a second, unbounded lookup. */
     internal fun rememberProject(root: String, project: JsonObject) {
-        val identity = WorkspacePaths.normalizeIdentity(root) ?: return
+        if (storeProject(WorkspacePaths.normalizeIdentity(root) ?: return, project)) projectRestored()
+    }
+
+    /** Returns whether this ends an earlier failure for the root. */
+    private fun storeProject(identity: String, project: JsonObject): Boolean {
         val id = project.text("id")?.takeIf { project.str("vcs") == "git" && it != "global" }
         projects[identity] = CachedProject(connection(), id, nanoTime() + TimeUnit.MILLISECONDS.toNanos(PROJECT_TTL_MS))
+        return projectFailures.remove(identity) != null
+    }
+
+    private fun failProject(identity: String, connection: Any) {
+        projectFailures[identity] = FailedProject(connection, nanoTime() + TimeUnit.MILLISECONDS.toNanos(PROJECT_FAILURE_BACKOFF_MS))
+        failedLoads.add(identity)
     }
 
     private fun needsProject(root: String): Boolean {
@@ -113,31 +132,62 @@ class SessionCatalog(
         return cached.connection != connection() || nanoTime() - cached.expires >= 0
     }
 
-    /** Loads every root's project identity the `project` scope still needs. Blocking. */
-    fun loadProjects() {
+    /**
+     * Whether these roots are listed without their worktrees because a project is still unknown.
+     * The saved history mode stays as it is. Meaningful after [loadProjects].
+     */
+    fun isFolderOnly(roots: Collection<String> = this.roots()): Boolean = roots.any(::needsProject)
+
+    /**
+     * Whether a project load failed since the last call, so startup can succeed by reading again:
+     * lists and pending requests then leave out what cannot be identified instead of failing.
+     */
+    fun showFoldersOnly(): Boolean {
+        if (scope() != "project") return false
+        return roots().mapNotNull(WorkspacePaths::normalizeIdentity).filter(failedLoads::remove).isNotEmpty()
+    }
+
+    /**
+     * Loads every root's project identity the `project` scope still needs. Blocking, except that a
+     * root whose load already failed is rechecked in the background unless the caller must [wait]:
+     * its recovery reports [projectRestored].
+     */
+    fun loadProjects(wait: Boolean = false) {
         roots().filter(::needsProject).forEach { root ->
             val identity = WorkspacePaths.normalizeIdentity(root) ?: return@forEach
-            projectFailures[identity]?.let { until -> if (nanoTime() - until < 0) return@forEach else projectFailures.remove(identity, until) }
-            val created = CompletableFuture<Unit>()
-            val running = projectLoads.putIfAbsent(identity, created)
-            if (running != null) { runCatching { running.get(10, TimeUnit.SECONDS) }; return@forEach }
-            try {
-                val generation = connection()
-                // A missing or malformed record is a failed load, not a non-Git project.
-                val project = readProject(root) ?: error("Missing current project")
-                val projectID = project.text("id") ?: error("Malformed current project")
-                val id = projectID.takeIf { project.str("vcs") == "git" && it != "global" }
-                if (generation == connection()) {
-                    projects[identity] = CachedProject(generation, id, nanoTime() + TimeUnit.MILLISECONDS.toNanos(PROJECT_TTL_MS))
-                }
-            } catch (_: Exception) {
-                // An unknown project keeps the provisional `descendants` scope; a later load retries.
-                projectFailures[identity] = nanoTime() + TimeUnit.MILLISECONDS.toNanos(PROJECT_FAILURE_BACKOFF_MS)
-            } finally {
-                projectLoads.remove(identity, created)
-                created.complete(Unit)
-            }
+            val failed = projectFailures[identity]?.takeIf { it.connection == connection() }
+            if (failed == null) return@forEach loadProject(root, identity)
+            if (nanoTime() - failed.retryAt < 0) return@forEach
+            // One caller takes each recheck.
+            val next = FailedProject(failed.connection, nanoTime() + TimeUnit.MILLISECONDS.toNanos(PROJECT_FAILURE_BACKOFF_MS))
+            if (!projectFailures.replace(identity, failed, next)) return@forEach
+            if (wait) loadProject(root, identity) else runCatching { executor.execute { loadProject(root, identity) } }
         }
+    }
+
+    private fun loadProject(root: String, identity: String) {
+        val generation = connection()
+        val created = CompletableFuture<Unit>()
+        val running = projectLoads.putIfAbsent(identity, created)
+        if (running != null) {
+            // A caller that stops waiting lists the folder alone, so the late answer must report.
+            if (runCatching { running.get(10, TimeUnit.SECONDS) }.isFailure) failProject(identity, generation)
+            return
+        }
+        var restored = false
+        try {
+            // A missing or malformed record is a failed load, not a non-Git project.
+            val project = readProject(root) ?: error("Missing current project")
+            if (project.text("id") == null) error("Malformed current project")
+            if (generation == connection()) restored = storeProject(identity, project)
+        } catch (_: Exception) {
+            // An unknown project keeps the provisional `descendants` scope; a later load retries.
+            failProject(identity, generation)
+        } finally {
+            projectLoads.remove(identity, created)
+            created.complete(Unit)
+        }
+        if (restored) projectRestored()
     }
 
     private fun scheduleProjectLoad() {
@@ -254,11 +304,19 @@ class SessionCatalog(
         inFlight.putIfAbsent(key, created)?.let { return it }
         try {
             executor.execute {
-                val result = try { resolveNow(id, directory) } catch (_: Exception) { Resolution.UNKNOWN }
-                if (result == Resolution.UNRELATED) {
+                var attempts = 0
+                var result: Resolution
+                do {
+                    val before = revision.get()
+                    result = try { resolveNow(id, directory) } catch (_: Exception) { Resolution.UNKNOWN }
+                    if (result != Resolution.UNRELATED) break
                     if (misses.size >= MAX_SESSIONS) misses.clear()
                     misses[key] = nanoTime() + TimeUnit.MILLISECONDS.toNanos(MISS_TTL_MS)
-                }
+                    if (before == revision.get()) break
+                    // The history scope changed meanwhile, so this session may now be listed.
+                    misses.remove(key)
+                    result = Resolution.UNKNOWN
+                } while (++attempts < MAX_RESOLVE_ATTEMPTS)
                 inFlight.remove(key, created)
                 created.complete(result)
             }
@@ -271,7 +329,7 @@ class SessionCatalog(
 
     private fun resolveNow(id: String, directory: String): Resolution {
         val generation = connection()
-        loadProjects()
+        loadProjects(wait = true)
         if (roots().any(::needsProject)) return Resolution.UNKNOWN
         if (isGranted(id, directory)) return Resolution.GRANTED
         if (projectOf(id) == null && claim(directory, null) == null) {
@@ -311,6 +369,7 @@ class SessionCatalog(
         private const val MISS_TTL_MS = 60_000L
         private const val PROJECT_TTL_MS = 5 * 60_000L
         private const val PROJECT_FAILURE_BACKOFF_MS = 10_000L
+        private const val MAX_RESOLVE_ATTEMPTS = 3
 
         /** Path segments of a root: a deeper root is a more specific claim than one containing it. */
         private fun depth(root: String): Int =

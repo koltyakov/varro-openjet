@@ -9,6 +9,7 @@ import type { PermissionMode, QuestionAnswer, RecycleBinEntry } from '../../../s
 import type { SessionSelectionOptions } from '../../lib/app-state-types';
 import type { SessionLoadOptions } from '../data-loaders';
 import type { SessionCommandOptions } from '../session/session-actions';
+import type { SessionStatusCheck, SessionStatusCheckOptions } from '../session/session-status';
 
 let currentOpenCodeRuntime = createOpenCodeRuntime();
 
@@ -30,8 +31,12 @@ export function useOpenCode() {
   return getCurrentOpenCodeRuntime().useOpenCode();
 }
 
-export async function recheckSessionStatus(sessionId: string) {
-  await getCurrentOpenCodeRuntime().recheckSessionStatus(sessionId);
+/** Resolves to what the check established. A check with a signal never joins a pending one. */
+export async function recheckSessionStatus(
+  sessionId: string,
+  options?: SessionStatusCheckOptions
+): Promise<SessionStatusCheck> {
+  return getCurrentOpenCodeRuntime().recheckSessionStatus(sessionId, options);
 }
 
 export async function refreshRoutingState() {

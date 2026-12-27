@@ -56,6 +56,7 @@ import {
   registerMessageBlockRemovalHandler,
   registerInlineDiffLoadHandler,
   registerMissedTranscriptHandler,
+  registerTranscriptSyncHandler,
   registerPresentationFlushHandler,
 } from '../lib/message-list-layout';
 import {
@@ -66,6 +67,7 @@ import {
   type ReadingTail,
 } from '../lib/reading-positions';
 import { getFinalAssistantTextPartId, shouldShowAssistantPartInline } from '../lib/part-utils';
+import { holdsTextOnReturn } from '../host/extensions';
 import type { MessageEntry, Part } from '../types';
 import { editingMessage } from '../lib/message-edit-state';
 import { hasExpandedDiffOverlay } from '../lib/diff-overlay-state';
@@ -230,6 +232,8 @@ const THINKING_AUTO_EXPAND_DELAY_MS = 2_000;
 // Only offer "jump to latest" when at least this much content is hidden
 // below the viewport; a barely-scrolled list doesn't need the button.
 const JUMP_TO_LATEST_MIN_HIDDEN_CONTENT_PX = 240;
+/** Missed output below this share of the viewport is followed instead of held, see `ReturnHold`. */
+const RETURN_HOLD_MIN_VIEWPORT_SHARE = 1 / 3;
 /** Older pages loaded to find a saved reading position before opening at the latest message. */
 const READING_RESTORE_PAGE_LIMIT = 2;
 
@@ -304,12 +308,24 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   );
   const readingAnchor = () => readingRestore()?.position.anchor ?? null;
   const [autoScroll, publishAutoScroll] = createSignal(!mountReadingRestore);
+  /**
+   * Keeps the text that a follower had on screen in place, from the moment the page is hidden, or
+   * just before output missed during a disconnection is applied, until that output has settled.
+   */
+  type ReturnHold = {
+    sessionId: string;
+    anchor: VisibleScrollAnchor;
+    inputEpoch: number;
+    scrollHeight: number;
+  };
+  let returnHold: ReturnHold | null = null;
   // Gestures and send requests can replace one another before Solid commits the UI.
   let followRequested = !mountReadingRestore;
   let reattachedBottom: { sessionId: string; inputEpoch: number; top: number } | null = null;
   function setAutoScroll(enabled: boolean) {
     followRequested = enabled;
-    if (!enabled) reattachedBottom = null;
+    if (enabled) returnHold = null;
+    else reattachedBottom = null;
     publishAutoScroll(enabled);
   }
   // Rows clear their hover from cleanup when they unmount.
@@ -522,8 +538,14 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   } | null = null;
   let pointerScrollOwnershipActive = false;
   let nativeScrollbarActive = false;
-  let scrollTouch: { identifier: number; x: number; y: number; listeners: AbortController } | null =
-    null;
+  let scrollTouch: {
+    identifier: number;
+    x: number;
+    y: number;
+    /** Its press was not registered: the transcript could not scroll yet, or the event got lost. */
+    early: boolean;
+    listeners: AbortController;
+  } | null = null;
   let pointerScrollRange = 0;
   let coldPrefixReserve = 0;
   let trackStartPadding = 0;
@@ -5807,6 +5829,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
 
   function onScroll() {
     if (!containerRef) return;
+    claimEarlyTouch('scroll');
     applyPendingScrollFloor();
     if (
       coldPrefixReserve &&
@@ -6636,9 +6659,13 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
           ? event.clientX >= rect.left && event.clientX <= rect.left + gutterWidth
           : event.clientX >= rect.right - gutterWidth && event.clientX <= rect.right;
       if (!inScrollbarGutter) return;
-    } else {
-      releaseColdPrefixReserve();
     }
+    beginPointerScroll(event.pointerType === 'touch');
+  }
+
+  function beginPointerScroll(touch: boolean) {
+    if (!containerRef) return;
+    if (touch) releaseColdPrefixReserve();
     if (widthResizeActive) {
       publishPendingWidthMeasurements({ preserveVisibleAnchor: false });
       widthResizeAnchor = null;
@@ -6652,7 +6679,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     if (activityCollapseSettleRafId) cancelAnimationFrame(activityCollapseSettleRafId);
     activityCollapseSettleRafId = 0;
     pointerScrollOwnershipActive = true;
-    nativeScrollbarActive = event.pointerType !== 'touch';
+    nativeScrollbarActive = !touch;
     holdScrollFloor();
     pointerScrollRange = bottomScrollTop();
     containerRef.dataset.pointerScrollOwned = '';
@@ -6663,29 +6690,65 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     // The measured append animation writes directly, bypassing performScroll's pointer guard.
     cancelAppendScrollTransition();
     // Touch contact alone is not vertical movement. handleTouchMove records that input.
-    if (event.pointerType !== 'touch') lastScrollInputAt = performance.now();
+    if (!touch) lastScrollInputAt = performance.now();
     directScrollInputEpoch += 1;
     // A second finger-down can stop a fling before the first reverse touchmove.
     // Keep the previous rows available across that handoff.
-    if (event.pointerType === 'touch') touchScrollEpoch = directScrollInputEpoch;
+    if (touch) touchScrollEpoch = directScrollInputEpoch;
     cancelDeferredLayoutAnchor();
     virtualPlaceholderReleaseBlockedUntil = lastScrollInputAt + USER_SCROLL_IDLE_MS;
   }
 
+  /**
+   * An opening transcript is empty at first and then covered until it is at its end. A finger that
+   * comes down meanwhile has nothing to scroll, but the browser pans the transcript with it as soon
+   * as it can. A press can also be lost or not count as the primary pointer. Let the finger own the
+   * movement in each case, or following pulls the transcript back under it.
+   */
+  function claimEarlyTouch(source: 'scroll' | 'touchmove') {
+    if (
+      !scrollTouch?.early ||
+      pointerScrollOwnershipActive ||
+      !containerRef ||
+      hydratingSession() ||
+      // Follow records its destination before the scroll event. Allow for browser rounding.
+      (source === 'scroll' &&
+        (suppressSyncScrollTop || Math.abs(containerRef.scrollTop - lastObservedScrollTop) < 2)) ||
+      containerRef.scrollHeight <= containerRef.clientHeight
+    )
+      return;
+    pendingExpansionScrollAnchor = null;
+    directMovementAnchor = null;
+    pendingWheelResizeAnchor = null;
+    beginPointerScroll(true);
+  }
+
   function handleTouchStart(event: TouchEvent) {
-    if (!pointerScrollOwnershipActive || event.touches.length !== 1) return;
+    if (event.touches.length !== 1) return;
     const touch = event.touches[0];
-    const target = event.target;
-    if (!touch || !target) return;
+    if (touch) trackScrollTouch(touch, event.target);
+  }
+
+  function trackScrollTouch(touch: Touch, target: EventTarget | null) {
+    if (!containerRef || !(target instanceof Node)) return false;
+    // The covered transcript is hidden, so the shell around it gets the touch.
+    if (target !== containerRef.parentElement && !containerRef.contains(target)) return false;
     // Touch events stay on the starting element. If a row or sticky preview unmounts
     // mid-pan, even touchend no longer bubbles to the list or document.
     scrollTouch?.listeners.abort();
     const listeners = new AbortController();
-    scrollTouch = { identifier: touch.identifier, x: touch.clientX, y: touch.clientY, listeners };
+    scrollTouch = {
+      identifier: touch.identifier,
+      x: touch.clientX,
+      y: touch.clientY,
+      early: !pointerScrollOwnershipActive,
+      listeners,
+    };
     const options = { passive: true, signal: listeners.signal };
     target.addEventListener('touchmove', handleTouchMove, options);
     target.addEventListener('touchend', handleTouchEnd, options);
     target.addEventListener('touchcancel', handleTouchEnd, options);
+    return true;
   }
 
   function handleTouchMove(event: Event) {
@@ -6696,6 +6759,8 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     const deltaY = scrollTouch.y - touch.clientY;
     scrollTouch.x = touch.clientX;
     scrollTouch.y = touch.clientY;
+    claimEarlyTouch('touchmove');
+    if (scrollTouch.early && !pointerScrollOwnershipActive) return;
     if (
       Math.abs(deltaY) <= Math.abs(deltaX) ||
       nestedScrollerWillConsumeMovement(event.target, deltaY, deltaX)
@@ -6710,14 +6775,20 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     // hands the gesture to native scrolling. Momentum must remain detached after touchend.
     if (deltaY < 0) {
       resumeAutoScrollAfterDiffFocus = false;
-      disengageBottomFollow();
+      // The browser may not pan with an early finger. Then the transcript stays at its end and keeps
+      // following. Otherwise its first scroll event releases it.
+      if (!scrollTouch.early) disengageBottomFollow();
     }
   }
 
   function handleTouchEnd(event: Event) {
     if (!scrollTouch || !(event instanceof TouchEvent)) return;
-    for (const touch of Array.from(event.touches)) {
-      if (touch.identifier === scrollTouch.identifier) return;
+    const remaining = Array.from(event.touches);
+    if (remaining.some((touch) => touch.identifier === scrollTouch?.identifier)) return;
+    // The remaining finger gets no new pointerdown. Rebind to its original target and
+    // use its current position as the baseline without releasing the scroll range.
+    for (const touch of remaining) {
+      if (trackScrollTouch(touch, touch.target)) return;
     }
     scrollTouch.listeners.abort();
     scrollTouch = null;
@@ -7432,7 +7503,8 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     containerRef.addEventListener('focusin', handleFocusIn);
     containerRef.addEventListener('focusout', handleFocusOut);
     containerRef.addEventListener('pointerdown', handlePointerDown);
-    containerRef.addEventListener('touchstart', handleTouchStart, { passive: true });
+    const shell = containerRef.parentElement ?? containerRef;
+    shell.addEventListener('touchstart', handleTouchStart, { passive: true });
     document.addEventListener('click', handleExternalLayoutClickCapture, true);
     document.addEventListener('keydown', handleKeyDown);
     document.addEventListener('keydown', handleKeyDownCapture, true);
@@ -7651,7 +7723,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       diffFocusResumeRafId = 0;
       containerRef?.removeEventListener('pointerdown', handlePointerDown);
       scrollFloor.disconnect();
-      containerRef?.removeEventListener('touchstart', handleTouchStart);
+      shell.removeEventListener('touchstart', handleTouchStart);
       scrollTouch?.listeners.abort();
       scrollTouch = null;
       document.removeEventListener('click', handleExternalLayoutClickCapture, true);
@@ -8090,6 +8162,9 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       cancelPendingScroll();
       pendingScrollToBottomRequest = false;
       bottomFollowResumePending = false;
+      returnHold = null;
+      transcriptMissed = false;
+      endRequestedWhileMissed = false;
       setAwaitingMissedTranscript(false);
       deferredScrollToBottomRequestKey = null;
       expectedScrollTop = -1;
@@ -8298,6 +8373,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       }
       if (!requestChanged && deferredScrollToBottomRequestKey !== requestKey) return;
       if (scrollRequestInputEpoch !== directScrollInputEpoch) return;
+      if (requestChanged && transcriptMissed) endRequestedWhileMissed = true;
       invalidatePendingHistoryRestoration(sessionId);
       if (navigating) {
         if (requestChanged) deferredScrollToBottomRequestKey = requestKey;
@@ -8899,6 +8975,119 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   const motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
   const [reducedMotion, setReducedMotion] = createSignal(motionQuery?.matches ?? false);
   let lastVisibilityHidden = document.hidden;
+  // Set in the same task as the events that decide on a hold, before Solid commits signals.
+  let transcriptMissed = false;
+  let endRequestedWhileMissed = false;
+  let returnHoldFrame = 0;
+
+  function holdTextForReturn() {
+    const sessionId = state.activeSessionId;
+    if (
+      !holdsTextOnReturn() ||
+      endRequestedWhileMissed ||
+      !sessionId ||
+      revealedReading?.sessionId !== sessionId ||
+      !containerRef ||
+      containerRef.clientHeight <= 1 ||
+      !followRequested ||
+      !canResumeFollow()
+    )
+      return false;
+    const anchor =
+      captureExactPaintedVisibleScrollAnchor(0, true, true) ??
+      captureWidthResizeVisibleScrollAnchor();
+    if (!anchor) return false;
+    const { tail } = revealedReading;
+    disengageBottomFollow();
+    rememberDetachedVisibleAnchor(anchor);
+    setUnreadTail({ sessionId, tail });
+    returnHold = {
+      sessionId,
+      anchor,
+      inputEpoch: directScrollInputEpoch,
+      scrollHeight: containerRef.scrollHeight,
+    };
+    return true;
+  }
+
+  function restoreHeldText() {
+    const hold = returnHold;
+    if (!hold || hold.inputEpoch !== directScrollInputEpoch) return;
+    // Structural restoration reads the committed follow state.
+    flush();
+    if (!genericStructuralAnchorCanOwnScroll(hold.sessionId)) return;
+    clearPendingStructuralScrollAnchor();
+    restoreVisibleScrollAnchor(hold.anchor, { useMessageOffsetFallback: true });
+    scheduleStructuralScrollAnchorRestore(hold.anchor, hold.sessionId, false);
+  }
+
+  /** Decides between the held text and the end once the page is visible and nothing is missing. */
+  function settleReturnHold() {
+    const hold = returnHold;
+    if (!hold) return;
+    // An earlier hold can still have a frame waiting.
+    cancelAnimationFrame(returnHoldFrame);
+    let attempts = 0;
+    let stableFrames = 0;
+    let previousHeight = -1;
+    const settle = () => {
+      if (disposed || returnHold !== hold || !containerRef) return;
+      // The reveal or the missed transcript starts this again.
+      if (document.hidden || transcriptMissed) return;
+      const { scrollHeight } = containerRef;
+      attempts += 1;
+      stableFrames = scrollHeight === previousHeight ? stableFrames + 1 : 0;
+      previousHeight = scrollHeight;
+      if (stableFrames < 2 && attempts < STRUCTURAL_ANCHOR_SETTLE_FRAME_LIMIT) {
+        returnHoldFrame = requestAnimationFrame(settle);
+        return;
+      }
+      finishReturnHold(hold, containerRef);
+    };
+    returnHoldFrame = requestAnimationFrame(settle);
+  }
+
+  function finishReturnHold(hold: ReturnHold, container: HTMLElement) {
+    const { sessionId } = hold;
+    returnHold = null;
+    const below = distanceFromBottom() - untrack(appendBottomReserve);
+    const readerMoved = hold.inputEpoch !== directScrollInputEpoch;
+    const holds =
+      below >
+      (readerMoved
+        ? REATTACH_THRESHOLD_PX
+        : container.clientHeight * RETURN_HOLD_MIN_VIEWPORT_SHARE);
+    if (holds || editingMessage() || diffFocusPauseActive || stickyNavigationOwnsScroll()) {
+      if (container.scrollHeight <= hold.scrollHeight + 1) setUnreadTail(null);
+      return;
+    }
+    // Ease the few missed lines into view like live output.
+    clearPendingStructuralScrollAnchor();
+    lastAutoScrolledBottomScrollTop = container.scrollTop;
+    bottomFollowMotion.reset();
+    pinnedToBottom = true;
+    setAutoScroll(true);
+    queueMicrotask(() => {
+      if (disposed || state.activeSessionId !== sessionId || !autoScroll()) return;
+      if (distanceFromBottom() > 1) performScroll({ force: true });
+      startFollowLoop(sessionId);
+    });
+  }
+
+  /** So much was missed that the held text is no longer loaded: open at the end, before paint. */
+  function releaseLostReturnHold() {
+    const hold = returnHold;
+    if (!hold || untrack(messageIndexById).has(hold.anchor.messageId)) return;
+    clearPendingStructuralScrollAnchor();
+    rememberDetachedVisibleAnchor(null);
+    pinnedToBottom = true;
+    setAutoScroll(true);
+    flush();
+    bottomFollowResumePending = true;
+    performScroll({ force: true, immediate: true });
+    startFollowLoop(hold.sessionId);
+  }
+  onCleanup(() => cancelAnimationFrame(returnHoldFrame));
   let bottomBeforeHide:
     | { sessionId: string | null; scrollHeight: number; clientHeight: number }
     | undefined;
@@ -8913,6 +9102,15 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     const wasHidden = lastVisibilityHidden;
     const hidden = document.hidden;
     lastVisibilityHidden = hidden;
+    if (hidden && !wasHidden) holdTextForReturn();
+    if (returnHold) {
+      setPresentationHidden(hidden);
+      if (!hidden && wasHidden) {
+        restoreHeldText();
+        settleReturnHold();
+      }
+      return;
+    }
     const resumesFollow = canResumeFollow();
     if (hidden && !wasHidden && resumesFollow && containerRef) {
       bottomBeforeHide = {
@@ -8937,15 +9135,36 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   };
   const onMissedTranscript = (sessionId: string, pending: boolean) => {
     if (sessionId !== state.activeSessionId) return;
+    transcriptMissed = pending;
+    if (!pending) endRequestedWhileMissed = false;
     setAwaitingMissedTranscript(pending);
-    if (pending) {
+    if (!pending) releaseLostReturnHold();
+    if (returnHold) {
+      if (!pending) settleReturnHold();
+    } else if (pending) {
       if (canResumeFollow()) bottomFollowResumePending = true;
     } else if (bottomFollowResumePending && canResumeFollow()) {
       // Late row measurements stay immediate until this follower settles.
       startFollowLoop(sessionId);
     }
   };
+  const onTranscriptSync = (sessionId: string) => {
+    if (sessionId !== state.activeSessionId || !transcriptMissed) return;
+    if (document.hidden) return;
+    const hold = returnHold;
+    if (!hold) {
+      if (!holdTextForReturn()) return;
+    } else if (hold.inputEpoch === directScrollInputEpoch) {
+      // A closing keyboard can have moved the text since the page was hidden.
+      hold.anchor =
+        captureExactPaintedVisibleScrollAnchor(0, true, true) ??
+        captureWidthResizeVisibleScrollAnchor() ??
+        hold.anchor;
+    }
+    restoreHeldText();
+  };
   onCleanup(registerMissedTranscriptHandler(onMissedTranscript));
+  onCleanup(registerTranscriptSyncHandler(onTranscriptSync));
   const onMotionChange = () => setReducedMotion(motionQuery?.matches ?? false);
   document.addEventListener('visibilitychange', onVisibilityChange);
   motionQuery?.addEventListener?.('change', onMotionChange);
@@ -9222,8 +9441,30 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       if (following) setUnreadTail(null);
     }
   );
+  // A prompt below the held text blocks the work, so the button names it.
+  const promptBelow = createMemo(() => {
+    if (!holdsTextOnReturn() || autoScroll()) return null;
+    const label = hasActivePermission()
+      ? 'Review permission'
+      : hasActiveQuestion()
+        ? 'Answer question'
+        : null;
+    if (!label || !containerRef) return null;
+    scrollTop();
+    viewportHeight();
+    measurementVersion();
+    trackLayoutVersion();
+    const prompts = trackRef?.querySelectorAll('.permission-prompt, .question-prompt-card');
+    const prompt = prompts?.item(prompts.length - 1);
+    // A virtualized prompt below the mounted rows has no element.
+    if (!prompt) return shouldVirtualize() ? label : null;
+    return prompt.getBoundingClientRect().top >= containerRef.getBoundingClientRect().bottom - 24
+      ? label
+      : null;
+  });
+  const jumpToLatestText = () => promptBelow() ?? (hasUnreadReplies() ? 'New replies' : null);
   const jumpToLatestLabel = () =>
-    hasUnreadReplies() ? 'Jump to new replies' : 'Scroll to latest message';
+    promptBelow() ?? (hasUnreadReplies() ? 'Jump to new replies' : 'Scroll to latest message');
   const showJumpToLatest = createMemo(() => {
     if (autoScroll() || readingRestore() || messages().length === 0) return false;
     if (editingMessage()) return false;
@@ -9234,10 +9475,13 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     viewportHeight();
     measurementVersion();
     trackLayoutVersion();
+    // Until the missed output has settled, a short addition may still be followed.
+    if (returnHold && returnHold.inputEpoch === directScrollInputEpoch)
+      return distanceFromBottom() > viewportHeight() * RETURN_HOLD_MIN_VIEWPORT_SHARE;
     // A short new reply can fit in less hidden space than the plain button waits for.
     return (
       distanceFromBottom() >
-      (hasUnreadReplies() ? REATTACH_THRESHOLD_PX : JUMP_TO_LATEST_MIN_HIDDEN_CONTENT_PX)
+      (jumpToLatestText() ? REATTACH_THRESHOLD_PX : JUMP_TO_LATEST_MIN_HIDDEN_CONTENT_PX)
     );
   });
 
@@ -10044,6 +10288,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
             <VirtualizedContent
               presentation={presentation}
               messages={messages()}
+              messageSnapshots={messageSnapshots()}
               modelChangeMap={modelChangeMap()}
               modelChangeAfterSummaryMessageIds={modelChangeAfterSummaryMessageIds()}
               sessionPauseMap={rowSessionPauseMap()}
@@ -10253,7 +10498,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         <Tooltip content={jumpToLatestLabel()}>
           <button
             type="button"
-            class={`jump-to-latest-button${hasUnreadReplies() ? ' has-new-replies' : ''}`}
+            class={`jump-to-latest-button${jumpToLatestText() ? ' has-new-replies' : ''}`}
             aria-label={jumpToLatestLabel()}
             onPointerDown={(event) => {
               if (event.button === 0)
@@ -10261,9 +10506,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
             }}
             onClick={() => requestMessageListScrollToBottom()}
           >
-            <Show when={hasUnreadReplies()}>
-              <span>New replies</span>
-            </Show>
+            <Show when={jumpToLatestText()}>{(text) => <span>{text()}</span>}</Show>
             <Show
               when={activeSessionWorking()}
               fallback={

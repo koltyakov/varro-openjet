@@ -11,7 +11,7 @@ import {
 } from '../../lib/message-metrics';
 import { resolveTaskSessionId } from '../../lib/task-session';
 import type { TaskSessionInfo, TaskSessionLookup } from '../../lib/task-session';
-import type { AssistantMessage, MessageEntry } from '../../types';
+import type { AssistantMessage, MessageEntry, ReasoningPart, TextPart } from '../../types';
 import { isSessionResumeMessage, pauseCompletedAt } from '../../../shared/session-pauses';
 import type { SessionPauseBoundary } from '../../../shared/session-pauses';
 import { hasUserMessageContent, parseUserMessageContent } from '../../lib/user-message-content';
@@ -278,10 +278,17 @@ export function getAssistantDialogSummaryMap(
 
 const MIN_GENERATION_INTERVAL_MS = 100;
 const MAX_PLAUSIBLE_TOKENS_PER_SECOND = 5_000;
+/** Rates above this are not trusted after a long wait, which may hide part of the generation. */
+const MAX_TOKENS_PER_SECOND_AFTER_LONG_WAIT = 200;
+/** Waits up to this are ordinary time to first token, even before a short, fast answer. */
+const LONG_WAIT_MS = 1_500;
+/** A long wait matters only when it is also a material share of the block interval. */
+const LONG_WAIT_INTERVAL_RATIO = 0.5;
 
 /**
  * Estimate generation speed only for primary responses with matching token counts and
- * explicit timing for every generated text/reasoning part. Missing or invalid timing
+ * explicit timing for every generated text/reasoning part. When a part has none, OpenCode's
+ * own first-token and stream-end times cover the whole response instead. Invalid timing
  * returns no metric; request/response duration includes initial latency and must never
  * be used as a fallback. Tool execution, permission waits, and child-session work are
  * not generation time for these tokens.
@@ -291,12 +298,17 @@ const MAX_PLAUSIBLE_TOKENS_PER_SECOND = 5_000;
  * missed, or whether the interval contains other waits. The result remains an estimate.
  * V2 text snapshots omit timing. The adapter restores matching durable text/reasoning
  * boundaries, including on reload. These are server-observed block intervals, not
- * exact provider token timings; missing boundaries and tool-call responses stay excluded.
+ * exact provider token timings; tool-call responses stay excluded.
  *
  * Providers can deliver a whole block at once, for example a non-streamed complete
  * message or a buffered stream flush. The block interval then measures delivery, not
  * generation, and only delta events (which are live-only) could prove otherwise. Reject
  * intervals that are too short to be a streamed generation or imply impossible speed.
+ *
+ * Some answers, often Claude text without visible reasoning, stay silent for seconds and then
+ * arrive at many times the speed the same model otherwise shows. Block timestamps cannot
+ * prove what happened during the wait, so this is a heuristic: drop a high rate after a long
+ * wait, and keep fast answers that start promptly and ordinary rates after any wait.
  */
 function getAssistantDialogTokensPerSecond(
   messages: readonly AssistantMessage[],
@@ -310,27 +322,28 @@ function getAssistantDialogTokensPerSecond(
     // Tool-call argument tokens have no matching generation timestamps.
     if (!parts || parts.some((part) => part.type === 'tool')) continue;
     const generatedParts = parts.filter(
-      (part) =>
+      (part): part is TextPart | ReasoningPart =>
         part.type === 'reasoning' || (part.type === 'text' && !part.synthetic && !part.ignored)
     );
     if (generatedParts.length === 0) continue;
-    const intervals = generatedParts.flatMap((part) => {
-      if (part.type !== 'text' && part.type !== 'reasoning') return [];
-      const time = part.time;
-      return time &&
-        time.end !== undefined &&
-        Number.isFinite(time.start) &&
-        Number.isFinite(time.end) &&
-        time.end > time.start
+    const times = generatedParts.some((part) => part.time?.end === undefined)
+      ? [{ start: message.time.firstToken, end: message.time.streamed }]
+      : generatedParts.map((part) => part.time);
+    const intervals = times.flatMap((time) =>
+      time?.start !== undefined &&
+      time.end !== undefined &&
+      Number.isFinite(time.start) &&
+      Number.isFinite(time.end) &&
+      time.end > time.start
         ? [{ start: time.start, end: time.end }]
-        : [];
-    });
+        : []
+    );
     const count = message.tokens.output + message.tokens.reasoning;
     if (!Number.isFinite(count) || count <= 0) continue;
     const start = Math.min(...intervals.map((interval) => interval.start));
     const end = Math.max(...intervals.map((interval) => interval.end));
     const hasGenerationTiming =
-      intervals.length === generatedParts.length &&
+      intervals.length === times.length &&
       (message.tokens.reasoning === 0 ||
         generatedParts.some((part) => part.type === 'reasoning')) &&
       (message.tokens.output === 0 || generatedParts.some((part) => part.type === 'text')) &&
@@ -340,8 +353,12 @@ function getAssistantDialogTokensPerSecond(
     if (!hasGenerationTiming) continue;
     const elapsed = end - start;
     if (!Number.isFinite(elapsed) || elapsed < MIN_GENERATION_INTERVAL_MS) continue;
-    // Burst-delivered blocks measure transport, not generation.
-    if ((count * 1000) / elapsed > MAX_PLAUSIBLE_TOKENS_PER_SECOND) continue;
+    const rate = (count * 1000) / elapsed;
+    const wait = start - message.time.created;
+    const waitedLong = wait > LONG_WAIT_MS && wait > elapsed * LONG_WAIT_INTERVAL_RATIO;
+    // Burst-delivered blocks, and probably held-back ones, measure transport, not generation.
+    if (rate > MAX_PLAUSIBLE_TOKENS_PER_SECOND) continue;
+    if (rate > MAX_TOKENS_PER_SECOND_AFTER_LONG_WAIT && waitedLong) continue;
     tokens += count;
     durationMs += elapsed;
   }

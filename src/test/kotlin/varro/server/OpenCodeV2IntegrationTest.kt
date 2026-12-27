@@ -729,6 +729,7 @@ class OpenCodeV2IntegrationTest {
             assertFalse(transport.request("GET", "/session").data!!.asJsonArray.any { it.asObjectOrNull().str("id") == id })
             if (OpenCodeCli.compareVersions(version, "2.5.1") >= 0) verifyProcessStop(transport, workspace, providerInputs, shellCommand)
             if (OpenCodeCli.compareVersions(version, "2.0.32") >= 0) verifyAttachedQuotaCredentials(transport, root)
+            if (OpenCodeCli.compareVersions(version, "2.0.32") >= 0) verifyReauthentication(transport)
             if (OpenCodeCli.compareVersions(version, "2.3.0") >= 0) verifyTransferredWorktree(transport, root)
             if (OpenCodeCli.compareVersions(version, "2.4.3") >= 0) verifyPrimaryModelRouting(transport, root, providerInputs)
         } finally {
@@ -1132,6 +1133,30 @@ class OpenCodeV2IntegrationTest {
         }
         transport.savedPermissions.handle("DELETE", sessionID, Json.obj("id" to rule.str("id")), options)
         assertEquals(0, transport.savedPermissions.handle("GET", sessionID, null, options).arr("rules")!!.size())
+    }
+
+    /** Relies on OpenCode keeping every sign-in and listing the active one first. Keys are synthetic. */
+    private fun verifyReauthentication(transport: OpenCodeTransport) {
+        fun saved() = transport.request("GET", "/api/integration/openai").data.asObjectOrNull().obj("data").arr("connections").orEmpty()
+            .map { it.asJsonObject }.filter { it.str("type") == "credential" }.map { it.str("id")!! }
+        fun signIn(again: Boolean) = transport.request("PUT", "/auth/openai", Json.obj("type" to "api", "key" to "fixture-unused-key").apply {
+            if (again) addProperty("reauthenticate", true)
+        })
+        assertEquals(emptyList<String>(), saved())
+        try {
+            signIn(false)
+            val kept = saved().single()
+            signIn(false)
+            val failed = saved().first()
+            assertEquals(setOf(kept, failed), saved().toSet())
+            assertEquals(2, saved().size)
+            signIn(true)
+            val replaced = saved()
+            assertEquals(2, replaced.size)
+            assertEquals(kept, replaced.last())
+            assertFalse(failed in replaced)
+        } finally { saved().forEach { transport.request("DELETE", "/api/credential/$it") } }
+        assertEquals(emptyList<String>(), saved())
     }
 
     private fun verifyAttachedQuotaCredentials(transport: OpenCodeTransport, root: java.nio.file.Path) {

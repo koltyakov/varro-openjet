@@ -38,6 +38,7 @@ object ApiRoutes {
         const val SESSION = "$NAMESPACE/session"
         const val SESSION_TRASH = "$NAMESPACE/session-trash"
         const val SESSION_HISTORY_SCOPE = "$NAMESPACE/session-history-scope"
+        const val SESSION_HISTORY_FOLDER_ONLY = "$NAMESPACE/session-history-folder-only"
         const val SESSION_TRANSFER_HIDE = "$NAMESPACE/session-transfer/hide"
         const val WORKSPACE_FILE = "$NAMESPACE/workspace-file"
         const val WORKSPACE_PROBLEMS = "$NAMESPACE/workspace-problems"
@@ -285,6 +286,7 @@ object ApiRoutes {
                         request.query["options"]?.singleOrNull() == "true" &&
                         ("older" !in request.query || request.query["older"]?.singleOrNull() == "true")))
         },
+        route(Endpoints.SESSION_HISTORY_FOLDER_ONLY, methodsNoQuery("POST")),
         route(Endpoints.OPENCODE_CONFIG, methodsNoQuery("GET")),
         route(Endpoints.OPENCODE_CONFIG_MODEL_ROUTING, methodsNoQuery("POST")),
         route(Endpoints.OPENCODE_CONFIG_DISABLE_PROVIDER, methodsNoQuery("POST")),

@@ -36,7 +36,8 @@ internal class OpenCodeV2Adapter(
     private fun submissionLock(id: String) = submissions[(id.hashCode() and Int.MAX_VALUE) % submissions.size]
     private val admissions = PromptAdmissions()
     private val deliveries = ConcurrentHashMap<String, java.util.concurrent.CompletableFuture<JsonElement?>>()
-    private data class OAuthAttempt(val integration: String, val id: String, val provider: String, val directory: String?, val paste: Boolean)
+    private data class OAuthAttempt(val integration: String, val id: String, val provider: String, val directory: String?, val paste: Boolean,
+        val staleCredentialID: String? = null)
     private val oauth = ConcurrentHashMap<String, OAuthAttempt>()
     private val backgroundWork = OpenCodeV2BackgroundWork(clock)
     private val backgroundJobs = OpenCodeV2BackgroundJobs()
@@ -185,7 +186,13 @@ internal class OpenCodeV2Adapter(
                 return result(config)
             }
             "/agent" -> {
-                val agents = objects(data("GET", scoped("/api/agent"))).map(OpenCodeV2Projection::agent).toMutableList()
+                var native = objects(data("GET", scoped("/api/agent")))
+                for (read in 1 until EMPTY_AGENT_CATALOG_READS) {
+                    if (native.isNotEmpty()) break
+                    Thread.sleep(EMPTY_AGENT_CATALOG_RETRY_MS)
+                    native = objects(data("GET", scoped("/api/agent")))
+                }
+                val agents = native.map(OpenCodeV2Projection::agent).toMutableList()
                 val config = request("GET", "/config", null, options).data.asObjectOrNull()
                 config.obj("agent")?.entrySet()?.forEach { (name, value) -> value.asObjectOrNull()?.let { agent ->
                     val existing = agents.firstOrNull { it.str("name") == name }
@@ -1031,9 +1038,28 @@ internal class OpenCodeV2Adapter(
         if (override == null) try { data("GET", "/api/provider/${encode(provider)}").asObjectOrNull().str("integrationID")?.let { integration = it } }
         catch (failure: Exception) { if (failure.message?.startsWith("404 ") != true) throw failure }
         val base = "/api/integration/${encode(integration)}"
+        fun staleCredential(info: JsonObject?) = if (input.bool("reauthenticate") == true) activeCredentialID(info) else null
+        // OpenCode adds each sign-in beside the earlier ones. Drop the one a re-authentication replaced,
+        // but only once another is active. The new sign-in is already saved, so neither a closed dialog
+        // nor a failed removal may undo its success.
+        fun removeStaleCredential(credentialID: String?) {
+            if (credentialID == null) return
+            val settled = options.copy(unscoped = true, isCancelled = { false }, deadlineNanos = null, timeoutMs = 5_000)
+            val suffix = directory?.let { "?location%5Bdirectory%5D=${encode(it)}" }.orEmpty()
+            try {
+                val activeID = activeCredentialID(wire("GET", base + suffix, null, settled).data.asObjectOrNull().obj("data"))
+                if (activeID == null || activeID == credentialID) return
+                wire("DELETE", "/api/credential/${encode(credentialID)}$suffix", null, settled)
+            } catch (failure: Exception) {
+                com.intellij.openapi.diagnostic.logger<OpenCodeV2Adapter>().warn("Could not remove the replaced $integration sign-in", failure)
+            }
+        }
         if (method == "PUT" && input.str("type") == "api") {
-            val form = data("GET", base).asObjectOrNull().arr("methods").orEmpty().mapNotNull { it.asObjectOrNull() }.firstOrNull { it.str("type") == "key" }.arr("form")
+            val info = data("GET", base).asObjectOrNull()
+            val staleCredentialID = staleCredential(info)
+            val form = info.arr("methods").orEmpty().mapNotNull { it.asObjectOrNull() }.firstOrNull { it.str("type") == "key" }.arr("form")
             raw("POST", "$base/connect/key", Json.obj("key" to input.get("key"), "answer" to authAnswers(form, input.get("metadata"))))
+            removeStaleCredential(staleCredentialID)
             return Json.toElement(true)
         }
         if (method == "DELETE") {
@@ -1044,16 +1070,20 @@ internal class OpenCodeV2Adapter(
             return Json.toElement(true)
         }
         if (action == "authorize") {
-            val methods = data("GET", base).asObjectOrNull().arr("methods").orEmpty().mapNotNull { it.asObjectOrNull() }.filter { it.str("type") in setOf("key", "oauth", "external") }
+            val info = data("GET", base).asObjectOrNull()
+            val staleCredentialID = staleCredential(info)
+            val methods = info.arr("methods").orEmpty().mapNotNull { it.asObjectOrNull() }.filter { it.str("type") in setOf("key", "oauth", "external") }
             val selected = methods.getOrNull(input.int("method") ?: 0)
             if (selected.str("type") == "external") {
                 raw("POST", "$base/connect/external", Json.obj("methodID" to selected?.get("id"), "answer" to authAnswers(selected.arr("form"), input.get("inputs"))))
+                removeStaleCredential(staleCredentialID)
                 return Json.obj("url" to "", "method" to "complete", "instructions" to "")
             }
             require(selected.str("type") == "oauth") { "Unsupported OpenCode authentication method" }
             val attempt = data("POST", "$base/connect/oauth", Json.obj("methodID" to selected?.get("id"), "answer" to authAnswers(selected.arr("form"), input.get("inputs")))).asObjectOrNull()
             val id = attempt.str("attemptID") ?: error("Invalid OpenCode OAuth attempt")
-            oauth[id] = OAuthAttempt(integration, id, provider, directory, attempt.str("mode") == "auto" && attempt.bool("paste") == true)
+            oauth[id] = OAuthAttempt(integration, id, provider, directory, attempt.str("mode") == "auto" && attempt.bool("paste") == true,
+                staleCredentialID)
             return Json.obj("attemptID" to id, "url" to attempt?.get("url"), "method" to if (attempt.str("mode") == "code") "code" else "auto", "instructions" to attempt.str("instructions").orEmpty()).apply {
                 if (attempt.bool("paste") == true) addProperty("paste", true)
             }
@@ -1081,6 +1111,7 @@ internal class OpenCodeV2Adapter(
                     Thread.sleep(500)
                 }
                 completed = true
+                removeStaleCredential(attempt.staleCredentialID)
                 return Json.toElement(true)
             } finally {
                 oauth.remove(attempt.id, attempt)
@@ -1092,6 +1123,10 @@ internal class OpenCodeV2Adapter(
         }
         error("This credential operation requires OpenCode v2 credential management")
     }
+
+    /** The saved sign-in in use. OpenCode lists it first and replaces shared identity sign-ins itself. */
+    private fun activeCredentialID(integration: JsonObject?): String? = integration.arr("connections")?.getOrNull(0).asObjectOrNull()
+        ?.takeIf { it.str("type") == "credential" && it.obj("experimental").text("identity") == null }?.text("id")
 
     private fun authMethods(integration: JsonObject?) = Json.array(integration.arr("methods").orEmpty().mapNotNull { it.asObjectOrNull() }
         .filter { it.str("type") in setOf("oauth", "key", "external") }.map { method -> Json.obj("type" to if (method.str("type") == "key") "api" else method.str("type"), "label" to (method.str("label") ?: "API key"),
@@ -1146,6 +1181,13 @@ internal class OpenCodeV2Adapter(
         private val admissionPosts: java.util.concurrent.ExecutorService = java.util.concurrent.Executors.newCachedThreadPool { runnable ->
             Thread(runnable, "varro-prompt-admission").apply { isDaemon = true }
         }
+
+        /**
+         * A folder OpenCode has not loaded yet lists no agents until its built-in ones register. The
+         * total wait stays below the two-second budget of the Ask-agent check, which reads this catalog.
+         */
+        private const val EMPTY_AGENT_CATALOG_READS = 5
+        private const val EMPTY_AGENT_CATALOG_RETRY_MS = 200L
 
         /** Recent messages scanned for the user prompt that opens a requested reply's turn. */
         private const val DIFF_ANCHOR_SCAN_LIMIT = 200

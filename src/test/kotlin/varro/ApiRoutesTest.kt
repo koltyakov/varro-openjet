@@ -25,6 +25,12 @@ class ApiRoutesTest {
         assertFalse(ApiRoutes.isAllowed("GET", "${search.substringBefore("&directory")}&continuation=1"))
     }
 
+    @Test fun `folder only history accepts nothing but its own request`() {
+        val path = ApiRoutes.Endpoints.SESSION_HISTORY_FOLDER_ONLY
+        assertTrue(ApiRoutes.isAllowed("POST", path))
+        for (method in listOf("GET", "PATCH", "DELETE")) assertFalse(ApiRoutes.isAllowed(method, path))
+        for (query in listOf("directory=/repo", "projectID=other")) assertFalse(ApiRoutes.isAllowed("POST", "$path?$query"))
+    }
 
     @Test fun `session location is a scoped read with no arbitrary inventory access`() {
         val path = "/varro/session/ses_fixture/location"

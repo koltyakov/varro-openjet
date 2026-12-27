@@ -52,6 +52,7 @@ import { uiStore } from '../../lib/stores/ui-store';
 import { toApprovedPermissionReference, toPlainJudgeModel } from '../../lib/judge-request';
 import { resetMessageEditState } from '../../lib/message-edit-state';
 import {
+  prepareForTranscriptSync,
   setMissedTranscriptPending,
   shouldRemovePermissionGroup,
 } from '../../lib/message-list-layout';
@@ -179,7 +180,11 @@ import {
   type QueuedAttachmentSnapshot,
   type UnconfirmedPromptHandler,
 } from '../session/session-send';
-import { SessionStatusOperations } from '../session/session-status';
+import {
+  SessionStatusOperations,
+  type SessionStatusCheck,
+  type SessionStatusCheckOptions,
+} from '../session/session-status';
 import { resolveMessagesSelectedModel, SessionSyncOperations } from '../session/session-sync';
 import { createTodoSyncOperations } from '../todo-sync';
 import { asRecord, isString } from '../../lib/runtime-values';
@@ -233,7 +238,10 @@ export type EditMessageOptions = {
 
 export interface OpenCodeRuntime {
   useOpenCode(): { client: typeof client };
-  recheckSessionStatus(sessionId: string): Promise<void>;
+  recheckSessionStatus(
+    sessionId: string,
+    options?: SessionStatusCheckOptions
+  ): Promise<SessionStatusCheck>;
   refreshRoutingState(): Promise<void>;
   refreshProviderLimit(providerID: string, modelID?: string | null): Promise<void>;
   continueInterruptedSession(sessionId: string): Promise<void>;
@@ -881,13 +889,14 @@ export function describeUnfinishedReplySync(
 
 async function fetchSessionMessages(
   sessionId: string,
-  options?: { isCurrent?: () => boolean; directory?: string }
+  options?: { isCurrent?: () => boolean; directory?: string; signal?: AbortSignal }
 ): Promise<MessageEntry[]> {
   const requestRevision = getSessionMessageWindowRevision(sessionId);
   const requestMutationRevision = getSessionMessageSnapshotMutationRevision(sessionId);
   const incoming = await client.session.messages(sessionId, {
     limit: MESSAGE_HISTORY_WINDOW,
     directory: options?.directory ?? getSessionDirectory(sessionId),
+    signal: options?.signal,
   });
   const activeMessages = appStore.state.messages.filter(
     (entry) => entry.info.sessionID === sessionId
@@ -1124,10 +1133,11 @@ async function loadSessionWithMessages(
 
 async function loadSessionMessagesAllowingEmpty(
   sessionId: string,
-  isCurrent: () => boolean = () => true
+  isCurrent: () => boolean = () => true,
+  signal?: AbortSignal
 ): Promise<MessageEntry[]> {
   try {
-    return await fetchSessionMessages(sessionId, { isCurrent });
+    return await fetchSessionMessages(sessionId, { isCurrent, signal });
   } catch (err) {
     if (isEmptyHistoryError(err)) return [];
     throw err;
@@ -1407,9 +1417,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
   let missedTranscript: MissedTranscript | null = null;
   // Diagnostics only: why the running message-history request for each session was made.
   const activeMessageSyncReasons = new Map<string, readonly string[]>();
-  const sessionMessageSyncCoordinator = createSessionMessageSyncCoordinator((sessionId, reasons) =>
-    runSessionMessageSync(sessionId, reasons)
-  );
+  const sessionMessageSyncCoordinator = createSessionMessageSyncCoordinator(runSessionMessageSync);
   const [documentVisible, setDocumentVisible] = createSignal(
     document.visibilityState === 'visible'
   );
@@ -1463,10 +1471,23 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     shouldResyncSessionAfterIdle: (sessionId) => appStore.state.activeSessionId === sessionId,
     syncSession: (sessionId) => syncSession(sessionId),
     syncSessionMessages: (sessionId) => syncSessionMessages(sessionId, 'idle status recheck'),
+    restartSessionMessages: (sessionId) =>
+      sessionMessageSyncCoordinator.restart(sessionId, 'idle status recheck'),
     syncBusySessionMessages: (sessionId) =>
       syncPolledSessionMessages(sessionId, 'busy status recheck'),
     loadSessionStatuses: loadSessionStatusesFromSnapshot,
     loadSessionStatusSnapshot: loadCurrentSessionStatusSnapshot,
+    loadFreshSessionStatusSnapshot: () => {
+      statusSnapshots.clear();
+      return loadCurrentSessionStatusSnapshot();
+    },
+    loadSeparateSessionStatusSnapshot: async (signal) => {
+      const generation = workspaceGeneration;
+      const startedAt = captureSessionStatusSnapshotTime();
+      const statuses = await client.session.status({ fresh: true, signal });
+      if (generation !== workspaceGeneration) throw new WorkspaceLoadInvalidatedError();
+      return { statuses, startedAt };
+    },
     isActiveSession: (sessionId) => appStore.state.activeSessionId === sessionId,
     getMessages: () => appStore.state.messages,
     onSessionSettled: () => {
@@ -1483,6 +1504,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     clearPendingAbortTree,
     markPendingAbortTree,
     updateUsageLimitState,
+    isSessionRunning,
     recheckSessionStatus: recheckSessionStatusWithState,
   } = sessionStatusOperations;
 
@@ -2002,8 +2024,11 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     );
   }
 
-  function recheckSessionStatus(sessionId: string): Promise<void> {
-    return recheckSessionStatusWithState(sessionId);
+  function recheckSessionStatus(
+    sessionId: string,
+    options?: SessionStatusCheckOptions
+  ): Promise<SessionStatusCheck> {
+    return recheckSessionStatusWithState(sessionId, options);
   }
 
   function syncPendingPermissions(options?: {
@@ -2981,26 +3006,47 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     health: client.health,
     loadInitialData: async () => {
       const workspace = workspaceGeneration;
-      const [snapshots, , statuses] = await Promise.all([
-        dataLoaders.loadEssentialSnapshots({
-          onWaitingForPlugins: (waiting) => {
-            if (workspace !== workspaceGeneration) return;
-            uiStore.setStartupWaitingForPlugins(waiting);
-            if (!waiting) uiStore.setStartupAddonWarning(null);
-          },
-          onAddonWarning: (warning) => {
-            if (workspace === workspaceGeneration) uiStore.setStartupAddonWarning(warning);
-          },
-        }),
-        syncPendingPermissions({ waitForAutomation: false }),
-        loadCurrentSessionStatusSnapshot(),
-      ]);
-      if (snapshots.state !== 'loaded')
-        throw new Error(
-          snapshots.state === 'superseded'
-            ? 'Startup snapshots were superseded by a workspace change'
-            : `Could not load ${snapshots.failed.join(', ')}${snapshots.error ? `: ${snapshots.error}` : ''}`
-        );
+      const load = () => {
+        const reads = [
+          dataLoaders.loadEssentialSnapshots({
+            onWaitingForPlugins: (waiting) => {
+              if (workspace !== workspaceGeneration) return;
+              uiStore.setStartupWaitingForPlugins(waiting);
+              if (!waiting) uiStore.setStartupAddonWarning(null);
+            },
+            onAddonWarning: (warning) => {
+              if (workspace === workspaceGeneration) uiStore.setStartupAddonWarning(warning);
+            },
+          }),
+          syncPendingPermissions({ waitForAutomation: false }),
+          loadCurrentSessionStatusSnapshot(),
+        ] as const;
+        const loaded = Promise.all(reads).then(([snapshots, , statuses]) => {
+          if (snapshots.state !== 'loaded')
+            throw new Error(
+              snapshots.state === 'superseded'
+                ? 'Startup snapshots were superseded by a workspace change'
+                : `Could not load ${snapshots.failed.join(', ')}${snapshots.error ? `: ${snapshots.error}` : ''}`
+            );
+          return statuses;
+        });
+        return { reads, loaded };
+      };
+      const first = load();
+      let statuses: SessionStatusSnapshot;
+      try {
+        statuses = await first.loaded;
+      } catch (error) {
+        // A history mode that cannot be read must not block the folder's own chats.
+        const retry =
+          workspace === workspaceGeneration &&
+          (await client.varro.sessionHistoryScope.showFoldersOnly().catch(() => false));
+        if (!retry) throw error;
+        // New reads would otherwise join the failing ones.
+        await Promise.allSettled(first.reads);
+        if (workspace !== workspaceGeneration) throw error;
+        statuses = await load().loaded;
+      }
       if (workspace === workspaceGeneration)
         startupStatusSnapshot = { workspace, snapshot: statuses };
     },
@@ -3163,6 +3209,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
     syncSession,
     syncSessionMessages: (sessionId) => syncSessionMessages(sessionId, 'prompt send'),
     recheckSessionStatus,
+    isSessionRunning,
     setSessionStatusEntry,
     getMessageCount: (sessionId) => {
       const loadedCount = appStore.state.messages.filter(
@@ -3306,19 +3353,22 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
         );
       },
       loadingStartedAt: uiStore.loadingStartedAt,
-      loadSessionMessages: (sessionId, isCurrentSync = () => true) => {
+      loadSessionMessages: (sessionId, isCurrentSync = () => true, signal) => {
         const generation = workspaceGeneration;
         return loadSessionMessagesAllowingEmpty(
           sessionId,
-          () => generation === workspaceGeneration && isCurrentSync()
+          () => generation === workspaceGeneration && isCurrentSync(),
+          signal
         );
       },
-      setSessionMessagesIncremental: (sessionId, messages, options) =>
+      setSessionMessagesIncremental: (sessionId, messages, options) => {
+        prepareForTranscriptSync(sessionId);
         setSessionMessagesIncremental(sessionId, messages, options, {
           preserveSessionStreaming: sessionId !== appStore.state.activeSessionId,
           authoritativeSessionSnapshot: true,
           syncReasons: takeMessageSyncReasons(sessionId),
-        }),
+        });
+      },
       handoffTodosToMessages,
       loadSessionMetadata: (id) => client.session.get(id, { directory: getSessionDirectory(id) }),
     },
@@ -3477,6 +3527,7 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
       ]);
     },
     recheckSessionStatus,
+    isSessionRunning,
     stopLoading: uiStore.stopLoading,
   });
 
@@ -3776,14 +3827,15 @@ export function createOpenCodeRuntime(): OpenCodeRuntime {
 
   async function runSessionMessageSync(
     sessionId: string,
-    reasons: readonly string[]
+    reasons: readonly string[],
+    signal?: AbortSignal
   ): Promise<boolean> {
     activeMessageSyncReasons.set(sessionId, reasons);
     const missed = missedTranscript?.sessionId === sessionId ? missedTranscript : null;
     let applied: boolean;
     try {
       applied = await messageSyncGenerations.run(sessionId, (token) =>
-        sessionSyncOperations.syncSessionMessages(sessionId, token)
+        sessionSyncOperations.syncSessionMessages(sessionId, token, signal)
       );
     } catch (err) {
       if (missed) retryFailedMissedTranscript(missed);

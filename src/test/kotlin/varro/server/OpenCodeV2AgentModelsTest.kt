@@ -45,6 +45,28 @@ class OpenCodeV2AgentModelsTest {
         }
     }
 
+    @Test fun `an agent list still empty while its folder loads is read again`() {
+        fun agents(emptyReads: Int, cancelled: () -> Boolean = { false }): Pair<Int, List<String?>> {
+            var reads = 0
+            val adapter = OpenCodeV2Adapter({ _, path, _, _ ->
+                OpenCodeResponse(when (path.substringBefore('?')) {
+                    "/api/agent" -> Json.obj("data" to if (reads++ < emptyReads) emptyList() else listOf(Json.obj("id" to "build", "mode" to "primary")))
+                    "/api/config" -> Json.obj("data" to emptyList<Any>())
+                    else -> error("Unexpected $path")
+                })
+            }, OpenCodeV2SessionState(temporary.newFolder().toPath()))
+            val listed = try {
+                adapter.request("GET", "/agent", null, RequestOptions(directory = "/repo", isCancelled = { reads > 0 && cancelled() })).data!!.asJsonArray
+            } catch (_: java.util.concurrent.CancellationException) { return reads to listOf("cancelled") }
+            return reads to listed.map { it.asJsonObject.str("name") }
+        }
+        assertEquals(1 to listOf("build"), agents(0))
+        assertEquals(3 to listOf("build"), agents(2))
+        // A folder without agents stays empty after a bounded wait.
+        assertEquals(5 to emptyList<String?>(), agents(100))
+        assertEquals(1 to listOf("cancelled"), agents(100) { true })
+    }
+
     @Test fun `configured models work without a resolved model and absent models stay absent`() {
         assertEquals("builder", read(Json.obj("model" to "configured/builder"), nativeModel = null).obj("model").str("modelID"))
         assertFalse(read(Json.obj(), nativeModel = null).hasNonNull("model"))

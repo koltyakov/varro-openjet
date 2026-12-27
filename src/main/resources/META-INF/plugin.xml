@@ -58,6 +58,10 @@
     <change-notes><![CDATA[
         <h3>0.19.x</h3>
         <ul>
+            <li>Load chats when OpenCode cannot identify the Git project, and bring worktree chats back once it can.</li>
+            <li>On OpenCode V2, signing in again after a sign-in failure replaces the failed sign-in instead of adding another.</li>
+            <li>Start new chats with your default agent when OpenCode is still loading a folder.</li>
+            <li>Return a command that failed to send to the composer.</li>
             <li>Keep the deny rules you add to a chat when its permission mode changes or a broader approval is added.</li>
             <li>Keep chat approvals when you send a message.</li>
             <li>OpenCode V1 now needs 1.17.0 or newer, because older versions ignore a chat's deny rules in subagents.</li>

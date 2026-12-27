@@ -198,6 +198,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         connection = { listOf(server.requestGeneration(), server.url(), transferRoots().map(varro.server.WorkspacePaths::normalizeIdentity)) },
         executor = com.intellij.util.concurrency.AppExecutorUtil.getAppExecutorService(),
         lineage = sessionGrants::lineage,
+        projectRestored = { if (!project.isDisposed) broadcast("session/catalog-invalidated") },
     )
 
     private val eventRouter = GrantedEventRouter<varro.server.ParsedServerEvent>(EventAccesses(sessionGrants, sessionCatalog), ::isHiddenOrRecycled,

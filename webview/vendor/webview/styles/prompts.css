@@ -39,6 +39,8 @@
 }
 
 .question-summary-title {
+  position: relative;
+  flex: 1;
   min-width: 0;
   overflow: hidden;
   color: var(--color-vscode-fg);
@@ -65,6 +67,12 @@
 
 .question-summary-item + .question-summary-item {
   border-top: 1px solid var(--color-vscode-border-default);
+}
+
+.question-summary-label {
+  font-size: 12px;
+  font-weight: 600;
+  overflow-wrap: anywhere;
 }
 
 .question-summary-question {
@@ -1427,6 +1435,38 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light)
     padding-right: 6px;
     padding-left: 6px;
   }
+}
+
+.native-form .question-prompt-title {
+  position: relative;
+  flex: 1;
+  min-width: 0;
+  overflow: clip;
+  overflow-wrap: anywhere;
+}
+
+.question-title-measure {
+  position: absolute;
+  visibility: hidden;
+  width: max-content;
+  white-space: nowrap;
+}
+
+.question-title-measure::before {
+  content: attr(data-title);
+}
+
+.question-title-measure::after {
+  content: attr(data-required);
+  font-weight: 400;
+}
+
+.native-question-field:has(> .question-prompt-hint:first-child) {
+  margin-top: 12px;
+}
+
+.native-question-field .native-form-field-heading {
+  overflow-wrap: anywhere;
 }
 
 .native-form-field {

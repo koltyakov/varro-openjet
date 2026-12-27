@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.17.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `713e1eee`, version 1.5.1. Tested baselines are V1 1.19.6 and V2 2.6.7. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.17.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `096640e1`, version 1.5.4. Tested baselines are V1 1.19.6 and V2 2.6.7. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4875,6 +4875,54 @@ happens without rule changes too, and OpenJet shows its slow-request notice mean
 An accepted V1 prompt counts as running for up to 30 seconds until OpenCode reports its
 turn. A rule removed in that time is overridden at once and leaves the list before the
 next message.
+
+## Varro 1.5.4 sync
+
+Reviewed Varro `713e1eee..096640e1`. The OpenCode baselines and support floors did not
+change.
+
+| Upstream change | OpenJet |
+| --- | --- |
+| Signing in again after an authentication failure replaces the failed sign-in | `OpenCodeV2Adapter.authenticate` |
+| An agent list that is empty while OpenCode loads a folder is read again | Same limits in the V2 `/agent` route |
+| Chats load when the Git project cannot be identified, and worktree chats return on their own | `SessionCatalog`, `RestProxy.pendingSnapshot` and `/varro/session-history-folder-only` |
+| A failed project read no longer changes the history scope | `SessionHistory.project` |
+| A session checked while the history scope changes is checked again | `SessionCatalog.resolveOne` |
+| New chats replace a provisional default agent once the catalog fills in | Vendored UI |
+| Failed commands return to the composer, and Stop stays available during an active turn | Vendored UI |
+| The chat list explains missing updates and shows status check results | Vendored UI |
+| Touch scrolling, question titles, list alignment and toolbar labels | Vendored UI |
+| Status and catalog reads stop joining a stuck request | Not applicable. OpenJet does not share status reads, and project reads time out after five seconds |
+| Final-answer timing for generation speed | Not applicable. OpenJet keeps no timing annotations and passes OpenCode's own V2 times through |
+| `hostCapabilities.holdsTextOnReturn` | Not set. It is opt-in, and OpenJet follows new output as VS Code does |
+| VS Code browser tools (`varro.vscodeMcp.enableBrowser`) | Not applicable to JetBrains |
+
+### Replacing a failed sign-in
+
+OpenCode V2 saves each sign-in beside the earlier ones. When a provider has a recorded
+authentication failure, the dialog sends `reauthenticate: true`. The adapter notes the
+active credential before it starts. Once the new sign-in is saved and active, it removes
+only the old one through OpenCode. Failed or cancelled attempts, other accounts,
+environment keys and shared identities stay as they are. A failed removal is logged and
+does not fail the sign-in.
+
+### Projects that cannot be identified
+
+Worktree scope needs the Git project of each open root. When that read fails, lists cover
+the folder and its subfolders and carry `folderOnly`, so the webview keeps the worktree
+chats it already shows. Pending requests name undecided sessions in
+`unavailableSessionIDs` instead of failing. Upstream lists only the exact folder here.
+
+OpenJet retries on the next read after 10 seconds, in the background. When the project is
+known again, `session/catalog-invalidated` reloads the list. The saved scope never changes.
+
+The published 2.6.7 adapter, managed-service and moved-session suites passed without
+skips. The adapter suite now signs in to a real server repeatedly and checks which
+credential is removed. Browser and external sign-ins are covered by unit tests only.
+
+A sandbox run on IDE 2026.2.2 with V2 2.6.7 started while the project list was
+unavailable. It listed the folder's chats, then restored the worktree chats and the
+history mode without a reload. V1 1.19.6 listed both chats and sent a message.
 
 ## Verification
 

@@ -782,6 +782,7 @@ class RestProxy internal constructor(
         val items = locations.annotate(JsonArray().apply { ordered.take(limit).forEach(::add) }, isCancelled)
         return Json.obj("items" to items, "hasMore" to (ordered.size > limit || more)).apply {
             if (scoped?.incomplete == true) addProperty("incomplete", true)
+            if (scoped?.folderOnly == true) addProperty("folderOnly", true)
         }
     }
 
@@ -790,8 +791,11 @@ class RestProxy internal constructor(
         return path.substringBefore('?') + "?" + (others + "limit=$limit").joinToString("&")
     }
 
-    /** A scoped catalog read: admitted rows, whether more exist, and whether the read stopped at its bound. */
-    private class ScopedRows(val rows: JsonArray, val more: Boolean, val incomplete: Boolean)
+    /**
+     * A scoped catalog read: admitted rows, whether more exist, whether the read stopped at its bound,
+     * and whether it leaves out worktree chats because a project could not be identified.
+     */
+    private data class ScopedRows(val rows: JsonArray, val more: Boolean, val incomplete: Boolean, val folderOnly: Boolean = false)
 
     private fun isArchivedRoot(session: JsonObject?) =
         session.text("parentID") == null && session.obj("time").num("archived") != null
@@ -837,6 +841,8 @@ class RestProxy internal constructor(
         val catalog = catalog?.takeIf { it.isScoped() && (directory == null || workspaceRoots().any { root -> WorkspacePaths.isSame(root, directory) }) }
         if (catalog == null && !archivedOnly) return null
         catalog?.loadProjects()
+        // Read before the scopes: a project that loads in between must not make a narrower list look complete.
+        val folderOnly = catalog?.isFolderOnly(workspaceRoots().filter { directory == null || WorkspacePaths.isSame(it, directory) }) == true
         val scopes = catalog?.scopes()?.filter { directory == null || WorkspacePaths.isSame(it.root, directory) }.orEmpty()
         val selected = scopes.singleOrNull()
         // These scopes list every directory at once. Learn each folder's saved spellings first, so its
@@ -851,7 +857,7 @@ class RestProxy internal constructor(
                 grants?.observe(session)
                 setupGuides.observe(backend.url(), session)
             }
-            return ScopedRows(Json.array(rows), pages.any { it.more }, pages.any { it.incomplete })
+            return ScopedRows(Json.array(rows), pages.any { it.more }, pages.any { it.incomplete }, folderOnly)
         }
         val projectID = (selected as? SessionCatalog.Project)?.projectID
         val endpoint = if (catalog == null) "/session" else "/experimental/session"
@@ -896,10 +902,10 @@ class RestProxy internal constructor(
         val listed = read(directory, exact = false)
         val folder = if (catalog == null) directory ?: backend.workspaceDirectory() else null
         val saved = folder?.let { backend.savedDirectories(it, RequestOptions(isCancelled = isCancelled)) }.orEmpty()
-        if (saved.isEmpty()) return listed
+        if (saved.isEmpty()) return listed.copy(folderOnly = folderOnly)
         // Each saved spelling has its own cursor.
         val pages = listOf(listed) + saved.map { read(it, exact = true) }
-        return ScopedRows(Json.array(pages.flatMap { it.rows.toList() }), pages.any { it.more }, pages.any { it.incomplete })
+        return ScopedRows(Json.array(pages.flatMap { it.rows.toList() }), pages.any { it.more }, pages.any { it.incomplete }, folderOnly)
     }
 
     private fun mergeTransfers(sessions: JsonArray, request: ApiRoutes.Request): JsonArray =
@@ -926,7 +932,8 @@ class RestProxy internal constructor(
      * retains elsewhere and the subagents inheriting their grants. OpenCode scopes pending requests
      * to their location, so each verified destination is queried. Requests there from unrelated
      * sessions are omitted; an inconclusive ancestry rejects the snapshot, because the webview
-     * treats an omission as resolution.
+     * treats an omission as resolution. While a project cannot be identified, its worktree sessions
+     * stay undecided, so they are named as unavailable instead and startup can continue.
      */
     internal fun pendingSnapshot(path: String, isCancelled: () -> Boolean): PendingRequests.Snapshot {
         val generation = backend.requestGeneration()
@@ -943,8 +950,9 @@ class RestProxy internal constructor(
             ?: error("Malformed pending $kind response")
         val access = access ?: return PendingRequests.Snapshot(base)
         catalog?.loadProjects()
+        val undecided = if (catalog?.isFolderOnly(roots) == true) mutableSetOf<String>() else null
         val destinations = (roots + (grants?.verifiedDestinations() ?: emptyList()) +
-            promptDirectories(access, isCancelled) + (catalog?.ownedDirectories() ?: emptyList()))
+            promptDirectories(access, undecided, isCancelled) + (catalog?.ownedDirectories() ?: emptyList()))
             .filterNot { WorkspacePaths.isSame(it, current) }
             .distinctBy(WorkspacePaths::normalizeIdentity)
         checkCurrent()
@@ -970,11 +978,10 @@ class RestProxy internal constructor(
                 continue
             }
             if (required) listed.forEach(::add)
-            else PendingRequests.granted(listed, directory, access, ::hidden).forEach(::add)
+            else PendingRequests.granted(listed, directory, access, undecided, ::hidden).forEach(::add)
         }
         checkCurrent()
-        if (missing.isEmpty()) return PendingRequests.Snapshot(result)
-        val unavailable = catalog?.ownedSessionsIn(missing).orEmpty() +
+        val unavailable = undecided.orEmpty() + if (missing.isEmpty()) emptyList() else catalog?.ownedSessionsIn(missing).orEmpty() +
             grants?.grantedSessionsIn(missing, backend.pendingAttentionSessionIds()).orEmpty()
         return PendingRequests.Snapshot(result, unavailable.filterNot { access.isHiddenLineage(listOf(it), ::hidden) }.toSet())
     }
@@ -986,8 +993,9 @@ class RestProxy internal constructor(
      * server-wide active sessions on V2; prompts this host already saw are included too. Only
      * sessions this window owns or is granted count. Their locations come from known records or one
      * canonical read each; an unreadable candidate rejects the snapshot rather than dropping its prompt.
+     * A candidate that only an unidentified project could decide is added to [undecided] when given.
      */
-    private fun promptDirectories(access: EventAccess, isCancelled: () -> Boolean): List<String> {
+    private fun promptDirectories(access: EventAccess, undecided: MutableSet<String>?, isCancelled: () -> Boolean): List<String> {
         val active = if (backend.apiVersion == 2) {
             backend.request("GET", "/api/session/active", options = RequestOptions(unscoped = true, isCancelled = isCancelled))
                 .data.asObjectOrNull()?.obj("data")?.keySet().orEmpty()
@@ -1012,7 +1020,10 @@ class RestProxy internal constructor(
                 else -> when (access.resolve(listOf(id), directory)) {
                     SessionGrants.Resolution.GRANTED -> directory
                     SessionGrants.Resolution.UNRELATED -> null
-                    SessionGrants.Resolution.UNKNOWN -> error("Could not resolve pending request session ancestry")
+                    SessionGrants.Resolution.UNKNOWN -> {
+                        checkNotNull(undecided) { "Could not resolve pending request session ancestry" }.add(id)
+                        null
+                    }
                 }
             }
         }
@@ -1149,6 +1160,8 @@ class RestProxy internal constructor(
                         if (scope != null) historyChanged(true)
                     }
                 }
+
+            pathname == ApiRoutes.Endpoints.SESSION_HISTORY_FOLDER_ONLY -> Json.toElement(catalog?.showFoldersOnly() == true)
 
             pathname == ApiRoutes.Endpoints.SESSION_TRANSFER_HIDE -> {
                 val sessionId = body.asObjectOrNull().str("sessionID") ?: error("Invalid session ID")

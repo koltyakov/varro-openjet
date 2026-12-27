@@ -89,9 +89,11 @@ class RestProxyRoutingTest {
             { id -> transfers.get(id)?.obj("transfer")?.bool("available") == true },
             { observed[it] }, { id -> records[id]?.deepCopy() }, { 1 }, Executor { it.run() })
         val owners = CatalogOwners()
+        var project: JsonObject? = Json.obj("id" to "prj_repo", "vcs" to "git")
+        var restored = 0
         val catalog = SessionCatalog("/origin", { listOf("/origin") }, { store.sessionHistoryScope },
-            { Json.obj("id" to "prj_repo", "vcs" to "git") }, { id -> records[id]?.deepCopy() }, { 1 }, Executor { it.run() },
-            grants::lineage, owners).also { owners.register(it) }
+            { project }, { id -> records[id]?.deepCopy() }, { 1 }, Executor { it.run() },
+            grants::lineage, owners, projectRestored = { restored++ }).also { owners.register(it) }
 
         private val services = java.lang.reflect.Proxy.newProxyInstance(RestProxy.HostServices::class.java.classLoader,
             arrayOf(RestProxy.HostServices::class.java)) { _, method, args ->
@@ -1019,6 +1021,73 @@ class RestProxyRoutingTest {
         }
         assertEquals("Could not resolve pending request session ancestry",
             assertThrows(IllegalStateException::class.java) { fixture.send("GET", "/permission") }.message)
+    }
+
+    @Test fun `startup reads succeed while the project cannot be identified, and say what they leave out`() {
+        for (version in listOf(1, 2)) {
+            val f = Fixture(scope = "project", version = version)
+            f.project = null
+            f.records["ses_nested"] = f.session("ses_nested", "/origin/nested")
+            f.records["ses_tree"] = f.session("ses_tree", "/worktrees/feature")
+            f.records["ses_moved"] = f.session("ses_moved", "/worktrees/next")
+            f.store.hideSession("ses_hidden")
+            f.pending["per_moved"] = "ses_moved"; f.pending["per_hidden"] = "ses_hidden"
+            var identified: JsonElement? = null
+            f.responder = { _, path, directory ->
+                when {
+                    path.startsWith("/experimental/session") || path.startsWith("/session?") -> Json.array(listOf(f.records["ses_nested"], f.records["ses_tree"]))
+                    path == "/api/session/active" -> Json.obj("data" to Json.obj("ses_tree" to Json.obj("type" to "running")))
+                    path == "/session/status" -> Json.obj("ses_tree" to Json.obj("type" to "busy"))
+                    path == "/project/current" -> identified ?: error("503 Project unavailable")
+                    path == "/permission" -> Json.array(when (directory) {
+                        "/worktrees/feature" -> listOf(Json.obj("id" to "per_tree", "sessionID" to "ses_tree"))
+                        "/worktrees/next" -> listOf(Json.obj("id" to "per_moved", "sessionID" to "ses_moved"))
+                        else -> emptyList()
+                    })
+                    path.startsWith("/session/") -> f.records[path.removePrefix("/session/")] ?: error("404 Session not found")
+                    else -> JsonArray()
+                }
+            }
+            val page = f.page(10)
+            assertEquals(listOf("ses_nested"), page.arr("items")!!.map { it.asJsonObject.str("id") })
+            assertEquals(true, page.bool("folderOnly"))
+            // Worktree prompts are named as undecided rather than dropped, and hidden chats stay hidden.
+            val pending = f.send("GET", "/permission")!!.asJsonObject
+            assertEquals(0, pending.arr("items")!!.size())
+            val undecided = pending.arr("unavailableSessionIDs")!!.strings().toSet()
+            assertTrue("ses_moved" in undecided)
+            assertEquals(version == 2, "ses_tree" in undecided)
+            assertFalse("ses_hidden" in undecided)
+            assertEquals(true, f.send("POST", ApiRoutes.Endpoints.SESSION_HISTORY_FOLDER_ONLY)?.asBoolean)
+            assertEquals(false, f.send("POST", ApiRoutes.Endpoints.SESSION_HISTORY_FOLDER_ONLY)?.asBoolean)
+
+            // The history menu reports the failure and keeps the saved scope.
+            assertThrows(IllegalStateException::class.java) { f.send("GET", scopePath) }
+            assertThrows(IllegalStateException::class.java) { f.send("POST", scopePath, Json.obj("scope" to "directory")) }
+            assertEquals("project", f.store.sessionHistoryScope)
+            identified = Json.obj("id" to "prj_repo", "vcs" to "git")
+            assertEquals("project", f.send("GET", scopePath).asObjectOrNull().str("scope"))
+            assertEquals(1, f.restored)
+
+            val restored = f.page(10)
+            assertEquals(setOf("ses_nested", "ses_tree"), restored.arr("items")!!.map { it.asJsonObject.str("id") }.toSet())
+            assertNull(restored.get("folderOnly"))
+            assertTrue("per_moved" in f.send("GET", "/permission")!!.asJsonArray.map { it.asJsonObject.str("id") })
+        }
+    }
+
+    @Test fun `a project whose version control cannot be read is not taken for a plain folder`() {
+        val f = Fixture(scope = "project")
+        f.responder = { _, path, _ ->
+            when (path) {
+                "/project/current" -> Json.obj("id" to "prj_repo", "worktree" to "/origin")
+                "/project" -> error("503 Project list unavailable")
+                else -> JsonArray()
+            }
+        }
+        assertThrows(IllegalStateException::class.java) { f.send("GET", scopePath) }
+        assertThrows(IllegalStateException::class.java) { f.send("POST", scopePath, Json.obj("scope" to "project")) }
+        assertEquals("project", f.store.sessionHistoryScope)
     }
 
     @Test fun `scoped catalog pages list nested and worktree sessions this window owns`() {

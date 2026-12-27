@@ -387,12 +387,16 @@ object PendingRequests {
 
     /**
      * The requests whose sessions hold a grant for `directory`, learning missing ancestry first.
-     * Throws when any ancestry is inconclusive rather than omitting its requests.
+     * Inconclusive ancestry throws, or reports the session to [undecided], rather than silently
+     * omitting its requests.
      */
-    fun granted(listed: JsonArray, directory: String, grants: EventAccess, hidden: (String) -> Boolean): List<JsonElement> {
+    fun granted(listed: JsonArray, directory: String, grants: EventAccess, undecided: MutableSet<String>? = null,
+        hidden: (String) -> Boolean): List<JsonElement> {
         val sessions = listed.mapNotNull(::sessionId).distinct()
         val unresolved = sessions.filterNot { grants.isGranted(it, directory) }
-        if (unresolved.isNotEmpty() && grants.resolve(unresolved, directory) == SessionGrants.Resolution.UNKNOWN) {
+        if (undecided != null) {
+            unresolved.filterTo(undecided) { grants.resolve(listOf(it), directory) == SessionGrants.Resolution.UNKNOWN }
+        } else if (unresolved.isNotEmpty() && grants.resolve(unresolved, directory) == SessionGrants.Resolution.UNKNOWN) {
             error("Could not resolve pending request session ancestry")
         }
         return listed.filter { value ->

@@ -14,7 +14,7 @@ class SessionCatalogTest {
         val owners: CatalogOwners,
         root: String,
         var scope: String,
-        val project: JsonObject? = Json.obj("id" to "prj_repo", "vcs" to "git"),
+        var project: JsonObject? = Json.obj("id" to "prj_repo", "vcs" to "git"),
         val records: MutableMap<String, JsonObject> = mutableMapOf(),
     ) {
         var roots = listOf(root)
@@ -24,16 +24,20 @@ class SessionCatalogTest {
         var manual = false
         val tasks = ArrayDeque<Runnable>()
         var clock = 0L
+        var connection = 1
+        var restored = 0
+        var onSessionRead: () -> Unit = {}
         val catalog = SessionCatalog(
             key = root,
             roots = { roots },
             scope = { scope },
             readProject = { projectReads += it; project },
-            readSession = { id -> reads += id; if (readFailure) error("Session read failed"); records[id]?.deepCopy() },
-            connection = { 1 },
+            readSession = { id -> reads += id; onSessionRead(); if (readFailure) error("Session read failed"); records[id]?.deepCopy() },
+            connection = { connection },
             executor = Executor { if (manual) tasks.addLast(it) else it.run() },
             owners = owners,
             nanoTime = { clock },
+            projectRestored = { restored++ },
         ).also { owners.register(it) }
 
         fun runTasks() { while (tasks.isNotEmpty()) tasks.removeFirst().run() }
@@ -170,6 +174,80 @@ class SessionCatalogTest {
         failing.clock += 11_000_000_000L
         failing.catalog.loadProjects()
         assertEquals(2, failing.projectReads.size)
+    }
+
+    @Test fun `an unidentified project lists its folder alone and recovers in the background`() {
+        val window = Window(CatalogOwners(), "/repo", "project", project = null).apply { manual = true }
+        assertFalse(window.catalog.showFoldersOnly())
+        window.catalog.loadProjects()
+        assertTrue(window.catalog.isFolderOnly())
+        assertTrue(window.catalog.isFolderOnly(listOf("/repo")))
+        assertFalse(window.catalog.isFolderOnly(emptyList()))
+        assertEquals(listOf(SessionCatalog.Descendants("/repo")), window.catalog.scopes())
+        // Startup asks once per failure.
+        assertTrue(window.catalog.showFoldersOnly())
+        assertFalse(window.catalog.showFoldersOnly())
+
+        // Within the backoff nothing is read; after it, one recheck runs without holding up the reader.
+        window.catalog.loadProjects()
+        assertTrue(window.tasks.isEmpty())
+        window.clock += 11_000_000_000L
+        window.catalog.loadProjects()
+        window.catalog.loadProjects()
+        assertEquals(1, window.tasks.size)
+        assertEquals(1, window.projectReads.size)
+        window.runTasks()
+        assertEquals(2, window.projectReads.size)
+        assertEquals(0, window.restored)
+        assertTrue(window.catalog.isFolderOnly())
+
+        window.project = Json.obj("id" to "prj_repo", "vcs" to "git")
+        window.clock += 11_000_000_000L
+        window.catalog.loadProjects()
+        assertTrue(window.catalog.isFolderOnly())
+        window.runTasks()
+        assertEquals(1, window.restored)
+        assertFalse(window.catalog.isFolderOnly())
+        assertEquals(listOf(SessionCatalog.Project("/repo", "prj_repo")), window.catalog.scopes())
+        // Refreshing a known project is not a recovery.
+        window.clock += 6 * 60_000_000_000L
+        window.catalog.loadProjects()
+        assertEquals(4, window.projectReads.size)
+        assertEquals(1, window.restored)
+
+        // The other scopes need no project.
+        window.connection = 2
+        assertTrue(window.catalog.isFolderOnly())
+        window.scope = "descendants"
+        assertFalse(window.catalog.isFolderOnly())
+        assertFalse(window.catalog.showFoldersOnly())
+    }
+
+    @Test fun `a project read for the history menu ends a failure at once`() {
+        val window = Window(CatalogOwners(), "/repo", "project", project = null)
+        window.catalog.loadProjects()
+        window.catalog.rememberProject("/repo", Json.obj("id" to "prj_repo", "vcs" to "git"))
+        assertEquals(1, window.restored)
+        assertFalse(window.catalog.isFolderOnly())
+        window.catalog.rememberProject("/repo", Json.obj("id" to "prj_repo", "vcs" to "git"))
+        assertEquals(1, window.restored)
+        // A failure belongs to its connection: a new server is asked at once.
+        val moved = Window(CatalogOwners(), "/repo", "project", project = null)
+        moved.catalog.loadProjects()
+        moved.connection = 2
+        moved.project = Json.obj("id" to "prj_repo", "vcs" to "git")
+        moved.catalog.loadProjects()
+        assertFalse(moved.catalog.isFolderOnly())
+    }
+
+    @Test fun `a session decided across a history scope change is decided again`() {
+        val window = Window(CatalogOwners(), "/repo", "descendants")
+        window.records["ses_tree"] = record("ses_tree", "/worktrees/feature")
+        // The user widens the history while the record of a worktree session is being read.
+        window.onSessionRead = { window.scope = "project"; window.catalog.invalidate() }
+        assertEquals(Resolution.GRANTED, window.catalog.resolve(listOf("ses_tree"), "/worktrees/feature"))
+        assertEquals(listOf("ses_tree"), window.reads)
+        assertEquals(listOf("/repo"), window.projectReads)
     }
 
     @Test fun `owned directories feed pending snapshots and exclude roots and other windows`() {
