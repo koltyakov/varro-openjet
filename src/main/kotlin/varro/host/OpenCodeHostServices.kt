@@ -18,6 +18,7 @@ import varro.protocol.bool
 import varro.protocol.obj
 import varro.protocol.str
 import varro.protocol.text
+import varro.host.quota.ClaudeQuotaCoordinator
 import varro.host.quota.QuotaCredentials
 import varro.server.OpenCodeServer
 import varro.server.RequestOptions
@@ -52,6 +53,7 @@ class OpenCodeHostServices(
         attachOnly = server::isAttachOnly,
         requestUsageLimits = { directory -> server.transport.request("GET", "/api/experimental/usage/limits", options =
             RequestOptions(directory = directory, maxResponseBytes = 1024 * 1024)).data },
+        claudeQuotas = ClaudeQuotaCoordinator.shared,
     )
 
     fun clearProviderQuotaCache() {

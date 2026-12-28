@@ -64,7 +64,14 @@ import {
   setMessageBlockExpanded,
   trackMessageBlockExpansionState,
 } from '../../lib/tool-call-expansion-state';
-import type { AssistantMessage, Part, QuestionRequest, TextPart, ToolPart } from '../../types';
+import type {
+  AssistantMessage,
+  CompactionPart,
+  Part,
+  QuestionRequest,
+  TextPart,
+  ToolPart,
+} from '../../types';
 import { MarkdownRenderer } from '../MarkdownRenderer';
 import { MessagePart } from '../MessagePart';
 import { PermissionPrompt } from '../PermissionPrompt';
@@ -946,7 +953,7 @@ export function AssistantMessageContent(props: {
                     info={props.info}
                     parts={item().parts}
                     summaryParts={active().summaryParts}
-                    expansionKey={active().group.key}
+                    group={active().group}
                     showSummary={true}
                     textForPart={props.textForPart}
                     isPartStreaming={props.isPartStreaming}
@@ -1066,7 +1073,7 @@ export function AssistantMessageContent(props: {
                   isActivityGroupExpanded(activityGroup().key))
               );
             })}
-            expansionKey={activityGroup().key}
+            group={activityGroup()}
             showSummary={showSummary()}
             textForPart={props.textForPart}
             isPartStreaming={props.isPartStreaming}
@@ -1224,6 +1231,51 @@ export function AssistantMessageContent(props: {
     );
   };
 
+  const renderErrorActions = () => {
+    let actions: HTMLDivElement | undefined;
+    const hasAction = () => !!(props.errorAction || props.onRetry);
+    const [visible, setVisible] = createSignal(untrack(hasAction));
+    createEffect(hasAction, (show) => {
+      // Publish the reserve and hide Retry in the same update. Waiting for
+      // cleanup lets the browser clamp the transcript for one frame.
+      if (!show) {
+        if (actions?.isConnected) prepareForMessageBlockRemoval(actions);
+        actions = undefined;
+      }
+      setVisible(show);
+    });
+    return (
+      <Show when={visible()}>
+        <div
+          class="assistant-message-flow-item-error-actions"
+          ref={(element) => {
+            actions = element;
+          }}
+        >
+          <button
+            type="button"
+            class="assistant-message-flow-item-error-action"
+            disabled={isLoading() || props.errorRetryAt !== undefined}
+            onClick={() => (props.errorAction ? props.errorAction.run() : props.onRetry?.())}
+          >
+            <Show when={!props.errorAction || props.errorAction.label === 'Retry'}>
+              <UiIcon source={undoIcon} width="13" height="13" aria-hidden="true" />
+            </Show>
+            <Show when={props.errorAction?.label === 'Re-authenticate'}>
+              <UiIcon source={fingerprintCircleIcon} width="13" height="13" aria-hidden="true" />
+            </Show>
+            <span class="assistant-message-flow-item-error-action-label">
+              {props.errorAction?.label || 'Retry'}
+            </span>
+            <Show when={retrySeconds() !== undefined}>
+              <span class="assistant-message-flow-item-error-countdown">({retrySeconds()}s)</span>
+            </Show>
+          </button>
+        </div>
+      </Show>
+    );
+  };
+
   return (
     <div class="assistant-message-flow">
       <For each={renderItems()} keyed={(item) => item.key}>
@@ -1309,36 +1361,7 @@ export function AssistantMessageContent(props: {
               </div>
             </Show>
           </div>
-          <Show when={props.errorAction || props.onRetry}>
-            <div class="assistant-message-flow-item-error-actions">
-              <button
-                type="button"
-                class="assistant-message-flow-item-error-action"
-                disabled={isLoading() || props.errorRetryAt !== undefined}
-                onClick={() => (props.errorAction ? props.errorAction.run() : props.onRetry?.())}
-              >
-                <Show when={!props.errorAction || props.errorAction.label === 'Retry'}>
-                  <UiIcon source={undoIcon} width="13" height="13" aria-hidden="true" />
-                </Show>
-                <Show when={props.errorAction?.label === 'Re-authenticate'}>
-                  <UiIcon
-                    source={fingerprintCircleIcon}
-                    width="13"
-                    height="13"
-                    aria-hidden="true"
-                  />
-                </Show>
-                <span class="assistant-message-flow-item-error-action-label">
-                  {props.errorAction?.label || 'Retry'}
-                </span>
-                <Show when={retrySeconds() !== undefined}>
-                  <span class="assistant-message-flow-item-error-countdown">
-                    ({retrySeconds()}s)
-                  </span>
-                </Show>
-              </button>
-            </div>
-          </Show>
+          {renderErrorActions()}
         </div>
       </Show>
       <Show when={readModeOpen() && finalTextContent().trim().length > 0}>
@@ -1408,7 +1431,7 @@ function AssistantActivityGroup(props: {
   info: AssistantMessage;
   parts: AssistantActivityPart[];
   summaryParts: AssistantActivityPart[];
-  expansionKey: string;
+  group: AssistantActivityGroupInfo;
   showSummary: boolean;
   textForPart: (part: Part) => string | null;
   isPartStreaming?: (part: Part) => boolean;
@@ -1417,7 +1440,19 @@ function AssistantActivityGroup(props: {
   permissionMatchForTool?: (part: ToolPart) => ToolCallPermissionMatch | null;
   onSummaryShown?: () => void;
 }) {
-  const expanded = () => isActivityGroupExpanded(props.expansionKey);
+  const expanded = () => isActivityGroupExpanded(props.group.key);
+  const details = () => {
+    const markers = props.group.compactions;
+    if (!markers) return props.parts;
+    const parts: (AssistantActivityPart | CompactionPart)[] = [];
+    if (props.showSummary) parts.push(...(markers.get(null) ?? []));
+    for (const part of props.parts) {
+      parts.push(part);
+      const after = markers.get(getAssistantActivityPartKey(part));
+      if (after) parts.push(...after);
+    }
+    return parts;
+  };
   const activityStatus = createMemo(() => getAssistantActivityStatus(props.summaryParts));
   const activityItems = createMemo(() => getAssistantActivityCountItems(props.summaryParts), {
     equals: (previous, next) =>
@@ -1440,7 +1475,7 @@ function AssistantActivityGroup(props: {
 
   const toggleExpanded = () => {
     const nextExpanded = !expanded();
-    setMessageBlockExpanded(props.expansionKey, nextExpanded);
+    setMessageBlockExpanded(props.group.key, nextExpanded);
   };
 
   const handleClick = (event: MouseEvent) => {
@@ -1455,7 +1490,7 @@ function AssistantActivityGroup(props: {
         <button
           type="button"
           class="assistant-activity-summary"
-          data-activity-summary-group-key={encodeURIComponent(props.expansionKey)}
+          data-activity-summary-group-key={encodeURIComponent(props.group.key)}
           aria-expanded={ariaBoolean(expanded())}
           onMouseDown={activateButtonOnPrimaryMouseDown}
           onClick={handleClick}
@@ -1472,7 +1507,7 @@ function AssistantActivityGroup(props: {
       </Show>
       <Show when={expanded()}>
         <div class="assistant-activity-details">
-          <For each={props.parts}>
+          <For each={details()}>
             {(part) => (
               <div
                 class="assistant-activity-detail"
@@ -1481,7 +1516,7 @@ function AssistantActivityGroup(props: {
                     ? isStepFilesTool(part.tool) && isFileEditPart(part)
                       ? 'edit'
                       : getToolKind(part.tool)
-                    : 'reasoning'
+                    : part.type
                 }
               >
                 <MessagePart

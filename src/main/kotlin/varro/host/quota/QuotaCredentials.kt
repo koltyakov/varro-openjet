@@ -1,6 +1,8 @@
 package varro.host.quota
 
 import com.google.gson.JsonObject
+import com.google.gson.JsonParser
+import com.google.gson.stream.JsonReader
 import varro.protocol.*
 import java.nio.file.Files
 import java.nio.file.Path
@@ -41,11 +43,35 @@ class QuotaCredentials(
 
     /** Claude Code's OAuth record, including its subscription fields when a stored login supplies the token. */
     fun claudeAgentLogin(): JsonObject? {
-        environment["CLAUDE_CODE_OAUTH_TOKEN"]?.trim()?.takeIf { it.isNotEmpty() }?.let { return Json.obj("accessToken" to it) }
+        explicitClaudeToken()?.let { return Json.obj("accessToken" to it) }
         runCatching { Json.parseOrNull(readClaudeKeychain().orEmpty()).asObjectOrNull().obj("claudeAiOauth") }
             .getOrNull()?.takeIf { it.string("accessToken") != null }?.let { return it }
         // Missing, inaccessible or malformed Claude credentials are a signed-out state.
         return runCatching { read(claudePath).obj("claudeAiOauth") }.getOrNull()?.takeIf { it.string("accessToken") != null }
+    }
+
+    private fun explicitClaudeToken() = environment["CLAUDE_CODE_OAUTH_TOKEN"]?.trim()?.takeIf { it.isNotEmpty() }
+
+    /**
+     * The account Claude Code is signed in to, which stays the same when it renews its token.
+     * An explicit token can belong to any account, so it has none. Neither has an unreadable file.
+     */
+    fun claudeAccountId(): String? {
+        if (explicitClaudeToken() != null) return null
+        return runCatching {
+            // Claude Code also keeps project history here, so skip everything but the account.
+            JsonReader(Files.newBufferedReader(home.resolve(".claude.json"))).use { reader ->
+                reader.beginObject()
+                while (reader.hasNext()) {
+                    if (reader.nextName() != "oauthAccount") { reader.skipValue(); continue }
+                    val account = JsonParser.parseReader(reader).asObjectOrNull()
+                    return@use account.string("accountUuid")?.let {
+                        Json.stringify(Json.array(listOf(it, account.string("organizationUuid").orEmpty())))
+                    }
+                }
+                null
+            }
+        }.getOrNull()
     }
 
     val v2DatabasePath: Path get() = environment["OPENCODE_DB"]?.trim()?.takeIf { it.isNotEmpty() }?.let(Path::of)

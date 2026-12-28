@@ -220,6 +220,13 @@ const STREAMING_FOLLOW_MAX_LAG_PX = 64;
 const WIDTH_RESIZE_SETTLE_MS = 100;
 
 const HISTORY_LOAD_THRESHOLD_PX = 24;
+/** How much further a fling travels, as time at its current speed. Measured on Chrome for Android. */
+const TOUCH_GLIDE_MS = 700;
+/** Loaded content that a resting reader needs above, so that an ordinary fling stays within it. */
+const TOUCH_HISTORY_RESERVE_PX = 7000;
+/** One scroll event is too short to tell the speed: two can follow within a millisecond. */
+const TOUCH_SPEED_WINDOW_MS = 50;
+const TOUCH_REST_MS = 120;
 
 const APPEND_SCROLL_TRANSITION_MS = 180;
 
@@ -492,11 +499,23 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   let lastWheelAt = Number.NEGATIVE_INFINITY;
   let lastUserScrollAt = Number.NEGATIVE_INFINITY;
   let lastUserOwnedScrollMovementAt = Number.NEGATIVE_INFINITY;
+  let touchMomentumRafId = 0;
+  let touchSpeed = 0;
+  let touchSpeedSample = { at: 0, travel: 0 };
+  let touchHistoryTimerId: ReturnType<typeof setTimeout> | undefined;
   let lastWheelUpAt = Number.NEGATIVE_INFINITY;
   let lastScrollInputAt = Number.NEGATIVE_INFINITY;
   let virtualPlaceholderReleaseBlockedUntil = Number.NEGATIVE_INFINITY;
   let directScrollInputEpoch = 0;
   let touchScrollEpoch = -1;
+  let upwardTouchEpoch = -1;
+  let downwardTouchEpoch = -1;
+  let followWrite: { requested: number; actual: number } | null = null;
+  let unheardPanEpoch = -1;
+  /** Signed distance of movement without a known cause, until it is clear whose it is. */
+  let unheardPanTravel = 0;
+  let unheardPanRafId = 0;
+  let unheardPanHeldFollow = false;
   let userScrollOwnershipEpoch = 0;
   let activeSessionGeneration = 0;
   let historyAnchorSettleOwner: {
@@ -580,6 +599,8 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   const SCROLL_INPUT_WINDOW_MS = 500;
   const OVERLAY_SCROLLBAR_HIT_WIDTH_PX = 16;
   const USER_SCROLL_IDLE_MS = 240;
+  const UNHEARD_PAN_HOLD_MS = 200;
+  const UNHEARD_PAN_HOLD_FRAMES = 4;
 
   const [scrollTop, setScrollTop] = createSignal(0);
   const [fastThumbJump, setFastThumbJump] = createSignal<'measure' | 'held' | null>(null);
@@ -1634,10 +1655,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
           anchor === hydratedInputDestination ||
           !inlineDiffHeightHolds.get(mount.messageId)?.loads.size
         )
-          restoreVisibleScrollAnchor(anchor, {
-            useMessageOffsetFallback: true,
-            reserveBottomOverflow: true,
-          });
+          restoreChangedLayoutAnchor(anchor);
         // Otherwise the settle pass owns it. Frame-published details can commit after that
         // pass already ran in this frame; the pass then repeats before paint.
         else resumeChangedLayoutAnchor('mount');
@@ -1795,6 +1813,34 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     }
   });
 
+  function restoreChangedLayoutAnchor(anchor: VisibleScrollAnchor) {
+    restoreVisibleScrollAnchor(anchor, {
+      useMessageOffsetFallback: true,
+      reserveBottomOverflow: true,
+    });
+    if (!containerRef || containerRef.scrollTop > 0.5 || anchor !== hydratedInputDestination)
+      return;
+    const element = getMountedScrollAnchorElement(anchor);
+    if (!element || mountedAnchorDelta(anchor, element, containerRef) >= -0.5) return;
+    // Rows that mounted shorter than estimated put this gesture's destination above the start of
+    // the list. The reader stopped at the start instead. Hold what is painted there: an older page
+    // makes room above, and restoring the old row would then move the reader.
+    const painted = captureExactPaintedVisibleScrollAnchor(0, false, true);
+    if (!painted) {
+      cancelDeferredLayoutAnchor();
+      return;
+    }
+    directMovementAnchor = { anchor: painted, scrollTop: containerRef.scrollTop };
+    rememberDetachedVisibleAnchor(painted);
+    settleChangedLayoutAnchor(
+      painted,
+      state.activeSessionId,
+      userScrollOwnershipEpoch,
+      directScrollInputEpoch,
+      true
+    );
+  }
+
   function settleChangedLayoutAnchor(
     anchor: VisibleScrollAnchor,
     sessionId: string | null,
@@ -1837,10 +1883,8 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         finish();
         return;
       }
-      restoreVisibleScrollAnchor(anchor, {
-        useMessageOffsetFallback: true,
-        reserveBottomOverflow: true,
-      });
+      restoreChangedLayoutAnchor(anchor);
+      if (resumeChangedLayoutAnchor !== resume) return;
       if (++attempts < 12) frameId = requestAnimationFrame(settle);
       // Keep the exact anchor while deferred previews load, without idle
       // frame polling. Detail completion resumes a bounded pre-paint settle.
@@ -2992,7 +3036,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         (!preserveBottom || pending.attempts >= STRUCTURAL_ANCHOR_SETTLE_FRAME_LIMIT);
       if (stableLongEnough || pending.attempts >= STRUCTURAL_ANCHOR_SETTLE_FRAME_LIMIT) {
         clearPendingStructuralScrollAnchor(pending);
-        if (preserveBottom && sessionId) {
+        if (preserveBottom && sessionId && touchAllowsReattachment()) {
           appendBottomReserveTarget = 0;
           if (untrack(appendBottomReserve) > 0.5) setAppendBottomReserve(0);
           pinnedToBottom = true;
@@ -3069,7 +3113,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     }
     restoringPendingHistoryAnchor = true;
     try {
-      return restoreVisibleScrollAnchor(pendingAnchor.anchor);
+      return restoreVisibleScrollAnchor(pendingAnchor.anchor, { followsMovement: true });
     } finally {
       // Solid flushes row mounts after the setter returns, so cover the rest of this update turn.
       queueMicrotask(() => {
@@ -3090,7 +3134,12 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
 
   function restoreVisibleScrollAnchor(
     anchor: VisibleScrollAnchor | null,
-    options?: { useMessageOffsetFallback?: boolean; reserveBottomOverflow?: boolean }
+    options?: {
+      useMessageOffsetFallback?: boolean;
+      reserveBottomOverflow?: boolean;
+      /** The anchor moves along with the reader, so restoring it never undoes a movement. */
+      followsMovement?: boolean;
+    }
   ) {
     if (!containerRef) return false;
     // Native key animation can advance before its scroll notification reaches us.
@@ -3127,6 +3176,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     if (delta === null) return false;
     if (Math.abs(delta) > 0.5) {
       const nextScrollTop = containerRef.scrollTop + delta;
+      if (!options?.followsMovement && undoesUnheardMovement(nextScrollTop)) return true;
       let waitForReserveMount = false;
       if (options?.reserveBottomOverflow) {
         // Keep the target reachable while replacement content consumes the temporary deficit.
@@ -3186,10 +3236,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
           untrack(changedLayoutAnchor) === layoutAnchor &&
           directScrollInputEpoch === inputEpoch
         ) {
-          restoreVisibleScrollAnchor(layoutAnchor, {
-            useMessageOffsetFallback: true,
-            reserveBottomOverflow: true,
-          });
+          restoreChangedLayoutAnchor(layoutAnchor);
         }
       });
       return;
@@ -3950,6 +3997,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     )
       return;
     if (exitingActivityPartKeys().size > 0 && activityExitBottomTarget !== null) {
+      if (undoesUnheardMovement(activityExitBottomTarget)) return;
       // Keep the fixed exit target reachable, but do not reserve for summary drift:
       // that cannot move the summary and would feed back through spacer mutations.
       const shortfall =
@@ -3986,6 +4034,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     if (Math.abs(delta) <= 0.5) return;
 
     const nextScrollTop = containerRef.scrollTop + delta;
+    if (undoesUnheardMovement(nextScrollTop)) return;
     appendBottomReserveTarget = nextScrollTop;
     // Growth above the summary already extends the scroll range. Reserve only an
     // actual shortfall, not that same growth again as accumulating empty space.
@@ -4599,6 +4648,11 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       bottomFollowMotion.reset();
       return;
     }
+    if (unheardPanRafId) {
+      unheardPanHeldFollow = true;
+      bottomFollowMotion.reset();
+      return;
+    }
     if (
       (appendScrollRafId && !options?.duringAppend) ||
       (!options?.force && userScrollRecentlyActive() && !followModeLocked)
@@ -4692,6 +4746,10 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     expectedScrollTop = result.nextScrollTop;
     ignoreScrollUntil = result.nextIgnoreScrollUntil;
     lastObservedScrollTop = result.nextScrollTop;
+    followWrite = {
+      requested: result.nextScrollTop,
+      actual: containerRef?.scrollTop ?? result.nextScrollTop,
+    };
     lastAutoScrolledTrackHeight = trackRef?.getBoundingClientRect().height ?? lastTrackHeight;
     lastAutoScrolledBottomScrollTop = result.nextScrollTop;
     pinnedToBottom = true;
@@ -4861,6 +4919,10 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     const previousBottomTarget = Math.max(lastAutoScrolledBottomScrollTop, lastObservedScrollTop);
     const currentBottomTarget = bottomScrollTop();
     if (currentBottomTarget >= previousBottomTarget - 0.5) return;
+    if (unheardPanHeld()) {
+      unheardPanHeldFollow = true;
+      return;
+    }
 
     appendBottomReserveTarget = previousBottomTarget;
     setAppendBottomReserve((reserve) => reserve + previousBottomTarget - currentBottomTarget);
@@ -4981,6 +5043,10 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     appendBottomReserveTarget = 0;
     if (reserve > 0.5) setAppendBottomReserve(0);
     if (!autoScroll() || !pinnedToBottom || stickyNavigationOwnsScroll()) return;
+    if (unheardPanHeld()) {
+      unheardPanHeldFollow = true;
+      return;
+    }
 
     setPreservedScrollTop(nextBottom);
     lastAutoScrolledBottomScrollTop = nextBottom;
@@ -5193,6 +5259,10 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       ) {
         appendScrollRafId = 0;
         appendScrollSessionId = null;
+        return;
+      }
+      if (unheardPanRafId) {
+        appendScrollRafId = requestAnimationFrame(tick);
         return;
       }
 
@@ -5540,11 +5610,13 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         !!state.streamingText.length || !!state.streamingPartId || presentation.pending();
       const isWorking = !!visibleRunningToolPart() || activeSessionWorking();
       if (isStreaming) bottomFollowObservedStreaming = true;
-      // A prepend can restart the follower before the initial page walk has finished.
-      // Its completion positions the full snapshot and restarts the follower itself.
+      // Leaving a busy chat can start the follower on the next chat's empty list.
+      // The initial reply and any viewport-filling pages restart it with the actual rows.
       if (
         initialPositioningSessionId() === sessionId &&
-        activeOlderHistoryLoads.get(sessionId)?.initialFill
+        (state.messagesLoading ||
+          state.pendingSessionSelectionId ||
+          activeOlderHistoryLoads.get(sessionId)?.initialFill)
       ) {
         activeFollowLoopSessionId = null;
         return;
@@ -5561,7 +5633,6 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       // Give those measurements a frame before revealing even a live turn.
       if (
         initialPositioningSessionId() === sessionId &&
-        !state.messagesLoading &&
         shouldVirtualize() &&
         openingRange() !== 'buffer'
       ) {
@@ -5667,6 +5738,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     let stableFrames = 0;
     for (let attempt = 0; attempt < 12; attempt += 1) {
       if (attempt > 0) await waitForAnimationFrame();
+      while (unheardPanHeld()) await waitForAnimationFrame();
       if (
         directScrollInputEpoch !== inputEpoch ||
         editRevealEpoch !== revealEpoch ||
@@ -5827,9 +5899,192 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       moveFollowPrefix(previousScrollTop, row.getBoundingClientRect().top - rowTop);
   }
 
+  /**
+   * A fling sends no input events, and the browser goes on scrolling while a long task keeps the
+   * page from drawing. Count idle time from the frame after a movement, or a late scroll event
+   * looks like a layout shift and the reader is put back where the task began.
+   */
+  function holdTouchMomentum() {
+    cancelAnimationFrame(touchMomentumRafId);
+    clearTimeout(touchHistoryTimerId);
+    // Scroll events precede the callbacks of their own frame.
+    touchMomentumRafId = requestAnimationFrame(() => {
+      touchMomentumRafId = requestAnimationFrame(() => {
+        touchMomentumRafId = 0;
+        lastUserOwnedScrollMovementAt = performance.now();
+        scheduleTouchHistoryReserve();
+      });
+    });
+  }
+
+  /** Prepares the next fling while the transcript rests, when adding a page interrupts nothing. */
+  function scheduleTouchHistoryReserve() {
+    clearTimeout(touchHistoryTimerId);
+    if (upwardTouchEpoch !== directScrollInputEpoch) return;
+    touchHistoryTimerId = setTimeout(() => {
+      if (
+        !containerRef ||
+        upwardTouchEpoch !== directScrollInputEpoch ||
+        touchMomentumRafId ||
+        pointerScrollOwnershipActive ||
+        containerRef.scrollTop > TOUCH_HISTORY_RESERVE_PX ||
+        autoScroll() ||
+        stickyNavigationOwnsScroll() ||
+        !showTruncatedHistoryBanner() ||
+        historyLoadFailed()
+      )
+        return;
+      void handleLoadOlderHistory()?.then(scheduleTouchHistoryReserve);
+    }, TOUCH_REST_MS);
+  }
+
+  function releaseTouchMomentum() {
+    cancelAnimationFrame(touchMomentumRafId);
+    clearTimeout(touchHistoryTimerId);
+    touchMomentumRafId = 0;
+    upwardTouchEpoch = -1;
+    unheardPanEpoch = -1;
+    followWrite = null;
+    releaseUnheardPan();
+  }
+
+  function unheardPanHeld() {
+    return unheardPanRafId !== 0;
+  }
+
+  function releaseUnheardPan() {
+    cancelAnimationFrame(unheardPanRafId);
+    unheardPanRafId = 0;
+    unheardPanTravel = 0;
+    unheardPanHeldFollow = false;
+  }
+
+  function holdUnheardPan() {
+    cancelAnimationFrame(unheardPanRafId);
+    const startedAt = performance.now();
+    let frames = 0;
+    // Count frames too, or a long task ends this before the next movement can arrive.
+    const tick = () => {
+      frames += 1;
+      if (frames < UNHEARD_PAN_HOLD_FRAMES || performance.now() - startedAt < UNHEARD_PAN_HOLD_MS) {
+        unheardPanRafId = requestAnimationFrame(tick);
+        return;
+      }
+      const resume = unheardPanHeldFollow && autoScroll();
+      releaseUnheardPan();
+      const sessionId = state.activeSessionId;
+      if (resume && sessionId) startFollowLoop(sessionId);
+    };
+    unheardPanRafId = requestAnimationFrame(tick);
+  }
+
+  /**
+   * Whether an anchor would only put back a movement that may be the reader's. Ask before reserving
+   * space for the write. Without the write, each pass would find the space missing and add more.
+   */
+  function undoesUnheardMovement(nextScrollTop: number) {
+    if (
+      !unheardPanRafId ||
+      !containerRef ||
+      Math.abs(containerRef.scrollTop - unheardPanTravel - nextScrollTop) > 1
+    )
+      return false;
+    unheardPanHeldFollow = true;
+    return true;
+  }
+
+  function scrollInputActive(now: number) {
+    return (
+      pointerScrollOwnershipActive ||
+      now - lastWheelAt <= ACTIVE_WHEEL_WINDOW_MS ||
+      now - lastScrollInputAt <= SCROLL_INPUT_WINDOW_MS ||
+      now - lastUserOwnedScrollMovementAt <= USER_SCROLL_IDLE_MS ||
+      (touchMomentumRafId !== 0 && touchScrollEpoch === directScrollInputEpoch)
+    );
+  }
+
+  /** Whether input that the page received explains a movement in this direction. */
+  function explainsMovement(delta: number, now: number) {
+    if (now - lastWheelAt <= ACTIVE_WHEEL_WINDOW_MS) return true;
+    if (touchScrollEpoch !== directScrollInputEpoch)
+      return now - lastScrollInputAt <= SCROLL_INPUT_WINDOW_MS;
+    if (!scrollInputActive(now)) return false;
+    // Upward input would have ended following. A finger that turned back would have said so.
+    return delta < 0
+      ? upwardTouchEpoch === directScrollInputEpoch && !autoScroll()
+      : downwardTouchEpoch === directScrollInputEpoch;
+  }
+
+  /**
+   * The browser scrolls on its own thread and can pan the transcript without sending the page any
+   * event of the finger. Every write records its destination, so movement that starts elsewhere and
+   * that the layout cannot explain is the reader's. Without this, following goes on under the finger
+   * and pulls the transcript back on every swipe.
+   */
+  function claimUnheardPan() {
+    if (
+      !containerRef ||
+      !(navigator.maxTouchPoints > 0) ||
+      pointerScrollOwnershipActive ||
+      suppressSyncScrollTop ||
+      hydratingSession() ||
+      stickyNavigationInProgress()
+    )
+      return;
+    const top = containerRef.scrollTop;
+    // Browsers round the destination of a write. That is not movement.
+    const known =
+      followWrite?.requested === lastObservedScrollTop ? followWrite.actual : lastObservedScrollTop;
+    // A shorter range moves the transcript to its new end, and no further.
+    const bottom = bottomScrollTop();
+    const delta = top - Math.min(known, bottom);
+    if (Math.abs(delta) < 0.1 || (delta < 0 && top >= bottom - 1)) return;
+    const now = performance.now();
+    if (explainsMovement(delta, now)) {
+      if (unheardPanEpoch !== directScrollInputEpoch) return;
+    } else {
+      // One movement can still be a clamp that the layout has undone since. Hold automatic
+      // scrolling until another one in the same direction tells. No clamp arrives at the end.
+      const arrives = delta > 1 && top >= bottom - 1 && !scrollInputActive(now);
+      const repeated = unheardPanTravel * delta > 0;
+      unheardPanTravel = repeated ? unheardPanTravel + delta : delta;
+      if (!arrives && (!repeated || Math.abs(unheardPanTravel) <= 1)) {
+        holdUnheardPan();
+        return;
+      }
+      pendingExpansionScrollAnchor = null;
+      directMovementAnchor = null;
+      pendingWheelResizeAnchor = null;
+      takeDirectScroll(true);
+      unheardPanEpoch = directScrollInputEpoch;
+    }
+    // Its movement is the only input this pan ever reports.
+    lastScrollInputAt = now;
+    if (delta > 0) {
+      downwardTouchEpoch = directScrollInputEpoch;
+      return;
+    }
+    upwardTouchEpoch = directScrollInputEpoch;
+    resumeAutoScrollAfterDiffFocus = false;
+    disengageBottomFollow();
+  }
+
+  // Once touch has detached the reader, proximity alone cannot reclaim the viewport.
+  // Only a return pan or its momentum reaching the physical end can do that. Another
+  // input source changes the epoch; explicit requests such as Send bypass this check.
+  function touchAllowsReattachment(activeMovement = false) {
+    return (
+      touchScrollEpoch !== directScrollInputEpoch ||
+      (activeMovement &&
+        downwardTouchEpoch === directScrollInputEpoch &&
+        getDistanceFromBottom(containerRef) <= 1)
+    );
+  }
+
   function onScroll() {
     if (!containerRef) return;
     claimEarlyTouch('scroll');
+    untrack(claimUnheardPan);
     applyPendingScrollFloor();
     if (
       coldPrefixReserve &&
@@ -5844,11 +6099,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     const top = clampEditScrollTop(containerRef.scrollTop);
     const currentViewportHeight = containerRef.clientHeight;
     const scrollDelta = top - lastObservedScrollTop;
-    const userScrollInputActive =
-      pointerScrollOwnershipActive ||
-      now - lastWheelAt <= ACTIVE_WHEEL_WINDOW_MS ||
-      now - lastScrollInputAt <= SCROLL_INPUT_WINDOW_MS ||
-      now - lastUserOwnedScrollMovementAt <= USER_SCROLL_IDLE_MS;
+    const userScrollInputActive = scrollInputActive(now);
     // Layout can acquire an anchor between a wheel/key event and its native movement,
     // or while touch momentum goes on without any further input events.
     // Let the actual destination replace that pre-movement anchor.
@@ -6014,6 +6265,15 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       !structuralAnchorSettling
     ) {
       lastUserOwnedScrollMovementAt = now;
+      if (touchScrollEpoch === directScrollInputEpoch) {
+        touchSpeedSample.travel -= scrollDelta;
+        const sampled = now - touchSpeedSample.at;
+        if (sampled >= TOUCH_SPEED_WINDOW_MS) {
+          touchSpeed = touchSpeedSample.travel / sampled;
+          touchSpeedSample = { at: now, travel: 0 };
+        }
+        holdTouchMomentum();
+      }
       releaseOffscreenBottomReserve();
     }
     // Reflow can clamp a followed destination before ResizeObserver runs. The prior
@@ -6026,6 +6286,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       top >= containerRef.scrollHeight - currentViewportHeight - 1;
     const userScrolledUp =
       !clampedAtBottom &&
+      !unheardPanRafId &&
       !inlinePreviewOwnsBottom() &&
       (now - lastWheelUpAt <= 160 ||
         (scrollDelta < -0.5 &&
@@ -6136,7 +6397,8 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       !autoScrollEnabled &&
       !userScrolledUp &&
       distance <= REATTACH_THRESHOLD_PX &&
-      scrollDelta > 1;
+      scrollDelta > (touchScrollEpoch === directScrollInputEpoch ? 0 : 1) &&
+      touchAllowsReattachment(userScrollInputActive);
     const decision = resolveAutoScrollOnUserScroll({
       top,
       distanceFromBottom: distance,
@@ -6232,8 +6494,14 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         rememberDetachedVisibleAnchor(captureDetachedVisibleScrollAnchor(top));
       }
       scheduleDetachedVisibleAnchorRefresh();
+      // One scroll event can cover far more than the wheel step that saved this row. Once the
+      // row has left the mounted range, it no longer describes the reader's position.
+      const savedDestination =
+        movedLayoutAnchor && getMountedScrollAnchorElement(movedLayoutAnchor)
+          ? movedLayoutAnchor
+          : null;
       if (
-        (pendingInlineDiffLoads.size > 0 || movedLayoutAnchor) &&
+        (pendingInlineDiffLoads.size > 0 || savedDestination) &&
         actualScrollMovement &&
         userScrollInputActive &&
         !layoutAnchorSettling &&
@@ -6243,7 +6511,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         !diffFocusPauseActive &&
         !pendingExpansionScrollAnchor
       ) {
-        let anchor = movedLayoutAnchor;
+        let anchor: VisibleScrollAnchor | null = savedDestination;
         if (anchor) {
           // Reconcile unpresented partial growth against the user's actual movement
           // before deciding whether that gesture exposed an earlier paragraph.
@@ -6272,7 +6540,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
           anchor = captureExactPaintedVisibleScrollAnchor(0, false, true);
         }
         if (anchor) {
-          if (movedLayoutAnchor) {
+          if (savedDestination) {
             directMovementAnchor = { anchor, scrollTop: containerRef.scrollTop };
             pendingWheelResizeAnchor = null;
             rememberDetachedVisibleAnchor(anchor);
@@ -6298,14 +6566,70 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       !pointerScrollOwnershipActive &&
       top <= 3 * currentViewportHeight &&
       !historyLoadFailed();
+    // A fling stops for good at the last loaded row, but adding a page holds up drawing. Add one
+    // in the middle of a fling only if the rest of it needs the room. The epoch ends this with
+    // the gesture: a new press, a finger that turns back and nested scrolling do not renew it.
+    const approachingTouchHistory =
+      upwardTouchEpoch === directScrollInputEpoch &&
+      userScrollInputActive &&
+      actualScrollMovement &&
+      scrollDelta < 0 &&
+      top <= 1.5 * currentViewportHeight + touchSpeed * TOUCH_GLIDE_MS &&
+      !historyLoadFailed();
     if (
-      (top <= HISTORY_LOAD_THRESHOLD_PX || approachingHistory) &&
+      (top <= HISTORY_LOAD_THRESHOLD_PX || approachingHistory || approachingTouchHistory) &&
       showTruncatedHistoryBanner() &&
       !stickyNavigationOwnsScroll() &&
       (!autoScrollEnabled || decision.nextAutoScroll === false)
     ) {
       void handleLoadOlderHistory();
     }
+  }
+
+  function preserveOpeningWheelDestination() {
+    const sessionId = state.activeSessionId;
+    if (
+      !containerRef ||
+      !sessionId ||
+      initialPositioningSessionId() !== sessionId ||
+      openingRange() === 'buffer' ||
+      !shouldVirtualize() ||
+      pointerScrollOwnershipActive ||
+      deferredLayoutInputAnchor
+    )
+      return;
+
+    // Until positioning reaches the bottom, the mounted tail can be far from
+    // the viewport. Passive delivery may already include the first upward step.
+    const movedUp = Math.max(0, lastObservedScrollTop - containerRef.scrollTop);
+    if (getDistanceFromBottom(containerRef) > movedUp + 1) return;
+    // The estimated first visible row can shrink when the buffer mounts. Use
+    // the mounted row even if the wheel just moved it below the viewport.
+    const id = messageIds()[visibleRange().coreStart];
+    const anchor = id && captureMessageScrollAnchor(id);
+    if (!anchor) return;
+    const destination = {
+      anchor,
+      scrollTop: containerRef.scrollTop,
+      inputEpoch: directScrollInputEpoch,
+      sessionId,
+    };
+    deferredLayoutInputAnchor = destination;
+    // Scroll notification can lag behind native movement. Process the actual
+    // movement before the pending mounts can clamp it to the new bottom.
+    queueMicrotask(() => {
+      if (deferredLayoutInputAnchor !== destination) return;
+      if (
+        !disposed &&
+        containerRef &&
+        state.activeSessionId === sessionId &&
+        directScrollInputEpoch === destination.inputEpoch &&
+        !followRequested &&
+        containerRef.scrollTop < lastObservedScrollTop - 0.5
+      )
+        onScroll();
+      else deferredLayoutInputAnchor = null;
+    });
   }
 
   function onWheel(event: WheelEvent) {
@@ -6474,6 +6798,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         // add an already-submitted follow write to the native wheel destination afterward.
         const applyWheelMovement = !wheelListenerPassive && event.cancelable && !!containerRef;
         if (applyWheelMovement) event.preventDefault();
+        preserveOpeningWheelDestination();
         disengageBottomFollow();
         if (applyWheelMovement && containerRef) {
           containerRef.scrollTop = Math.max(0, containerRef.scrollTop + deltaY);
@@ -6664,7 +6989,24 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   }
 
   function beginPointerScroll(touch: boolean) {
-    if (!containerRef) return;
+    const container = containerRef;
+    if (!container) return;
+    takeDirectScroll(touch, () => {
+      pointerScrollOwnershipActive = true;
+      nativeScrollbarActive = !touch;
+      holdScrollFloor();
+      pointerScrollRange = bottomScrollTop();
+      container.dataset.pointerScrollOwned = '';
+      // Browser anchoring can otherwise adjust a detached, non-virtualized list
+      // while the native thumb is held, then the next pointer move restores the
+      // thumb's position. Let the pointer alone own scrolling until release.
+      container.style.overflowAnchor = 'none';
+    });
+  }
+
+  /** Ends every layout and navigation scroll in favor of one that the reader started. */
+  function takeDirectScroll(touch: boolean, own?: () => void) {
+    releaseUnheardPan();
     if (touch) releaseColdPrefixReserve();
     if (widthResizeActive) {
       publishPendingWidthMeasurements({ preserveVisibleAnchor: false });
@@ -6678,15 +7020,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     clearActivityExitSummaryAnchor();
     if (activityCollapseSettleRafId) cancelAnimationFrame(activityCollapseSettleRafId);
     activityCollapseSettleRafId = 0;
-    pointerScrollOwnershipActive = true;
-    nativeScrollbarActive = !touch;
-    holdScrollFloor();
-    pointerScrollRange = bottomScrollTop();
-    containerRef.dataset.pointerScrollOwned = '';
-    // Browser anchoring can otherwise adjust a detached, non-virtualized list
-    // while the native thumb is held, then the next pointer move restores the
-    // thumb's position. Let the pointer alone own scrolling until release.
-    containerRef.style.overflowAnchor = 'none';
+    own?.();
     // The measured append animation writes directly, bypassing performScroll's pointer guard.
     cancelAppendScrollTransition();
     // Touch contact alone is not vertical movement. handleTouchMove records that input.
@@ -6771,9 +7105,12 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     touchScrollEpoch = directScrollInputEpoch;
     cancelDeferredLayoutAnchor();
     virtualPlaceholderReleaseBlockedUntil = lastScrollInputAt + USER_SCROLL_IDLE_MS;
-    // Release follow before the browser delivers movement, including after pointercancel
-    // hands the gesture to native scrolling. Momentum must remain detached after touchend.
-    if (deltaY < 0) {
+    if (deltaY > 0) {
+      downwardTouchEpoch = directScrollInputEpoch;
+    } else {
+      // Release follow before the browser delivers movement, including after pointercancel
+      // hands the gesture to native scrolling. Momentum must remain detached after touchend.
+      upwardTouchEpoch = directScrollInputEpoch;
       resumeAutoScrollAfterDiffFocus = false;
       // The browser may not pan with an early finger. Then the transcript stays at its end and keeps
       // following. Otherwise its first scroll event releases it.
@@ -6793,6 +7130,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     scrollTouch.listeners.abort();
     scrollTouch = null;
     releasePointerScrollOwnership();
+    scheduleTouchHistoryReserve();
   }
 
   function releasePointerScrollOwnership(event?: PointerEvent) {
@@ -6895,6 +7233,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       const shouldResume =
         resumeAutoScrollAfterDiffFocus &&
         directScrollInputEpoch === inputEpoch &&
+        !unheardPanHeld() &&
         !hasExpandedDiffOverlay();
       resumeAutoScrollAfterDiffFocus = false;
       if (shouldResume) requestMessageListScrollToBottom();
@@ -7255,6 +7594,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       onBeforeMessageListScrollToBottom((targetMessageId, options) =>
         untrack(() => {
           scrollRequestInputEpoch = directScrollInputEpoch;
+          releaseUnheardPan();
           setReadingRestore(null);
           immediateScrollRequest = !targetMessageId && !!options?.immediate;
           const sessionId = state.activeSessionId;
@@ -7439,11 +7779,22 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     );
     cleanups.push(unregisterPermissionRemoval);
     const stopCapturingThinkingAnchor = onBeforeShowThinkingPreferenceChange(() => {
+      // A turn can already be aligned while its navigation loop waits for stable heights.
+      // Hand it to the layout pass before invalidating the prefix can unmount the card.
+      const navigating = stickyNavigationOwnsScroll();
+      const targetId = navigating ? activeTurnNavigationTargetId() : null;
+      const arrived = targetId ? captureArrivedTurnAnchor(targetId) : null;
+      const readingTarget = arrived ? (captureThinkingResponseAnchor(arrived) ?? arrived) : null;
       const canPreserveAnchor =
         !autoScroll() &&
-        !stickyNavigationOwnsScroll() &&
+        (!navigating || !!arrived) &&
         !editingMessage() &&
         !pendingExpansionScrollAnchor;
+      if (canPreserveAnchor && arrived) {
+        animateTurnNavigationDestination(arrived.messageId);
+        cancelStickyNavigation();
+        rememberDetachedVisibleAnchor(readingTarget);
+      }
       const widthAnchorElement =
         canPreserveAnchor && widthResizeAnchor
           ? getMountedScrollAnchorElement(widthResizeAnchor)
@@ -7470,7 +7821,8 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         ) <= 1
       );
       const anchor: VisibleScrollAnchor | null = canPreserveAnchor
-        ? (captureThinkingVisibleScrollAnchor() ??
+        ? (readingTarget ??
+          captureThinkingVisibleScrollAnchor() ??
           (widthAnchorElement && !widthAnchorElement.closest('.chat-thinking-box')
             ? widthResizeAnchor
             : null) ??
@@ -7720,6 +8072,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       containerRef?.removeEventListener('focusin', handleFocusIn);
       containerRef?.removeEventListener('focusout', handleFocusOut);
       if (diffFocusResumeRafId) cancelAnimationFrame(diffFocusResumeRafId);
+      releaseTouchMomentum();
       diffFocusResumeRafId = 0;
       containerRef?.removeEventListener('pointerdown', handlePointerDown);
       scrollFloor.disconnect();
@@ -8172,6 +8525,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
       followModeLocked = false;
       lastScrollInputAt = Number.NEGATIVE_INFINITY;
       lastUserOwnedScrollMovementAt = Number.NEGATIVE_INFINITY;
+      releaseTouchMomentum();
       pinnedToBottom = !editingAtSessionStart && !reading;
       diffFocusPauseActive = false;
       resumeAutoScrollAfterDiffFocus = false;
@@ -8777,6 +9131,9 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   let previousThinkingLayoutSignatures = new Map<string, string>();
   createEffect(thinkingLayoutSignatures, (current) => {
     const preferredAnchor = pendingThinkingLayoutAnchor;
+    const inputEpoch = directScrollInputEpoch;
+    const navigationEpoch = stickyJumpSettleEpoch;
+    const generation = activeSessionGeneration;
     scheduleChangedLayoutRowMeasurements(
       previousThinkingLayoutSignatures,
       current,
@@ -8791,7 +9148,15 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
         ) {
           setWidthResizePinnedMessageId(null);
           // Releasing the pin can hydrate a different virtual range in this same frame.
-          restoreVisibleScrollAnchor(preferredAnchor);
+          // Always release it, but let newer input or navigation keep its destination.
+          if (
+            inputEpoch === directScrollInputEpoch &&
+            navigationEpoch === stickyJumpSettleEpoch &&
+            generation === activeSessionGeneration &&
+            !autoScroll()
+          ) {
+            restoreVisibleScrollAnchor(preferredAnchor);
+          }
         }
         pendingThinkingLayoutAnchor = null;
       }
@@ -8891,12 +9256,11 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
     return compactActivityMessages().filter((message) => {
       const isTurnAssistant = turn?.assistantMessageIds.has(message.info.id) ?? false;
       if (message.info.id === turn?.userMessageId || isTurnAssistant) inTurn = true;
-      // Compaction paints outside assistant rows, but still ends preceding activity previews.
-      // Keep it in transcript order without replacing the real prompt's presentation identity.
+      // Even folded compactions end preceding previews without replacing the real prompt.
       return (
         isTurnAssistant ||
         (inTurn &&
-          message.info.role === 'user' &&
+          (message.info.role === 'user' || message.info.mode === 'automatic') &&
           message.parts.some((part) => part.type === 'compaction'))
       );
     });
@@ -9235,6 +9599,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
             partId: part.id,
             kind: 'activity',
             running: isAssistantActivityPartRunning(part),
+            groupOnContent: part.type === 'reasoning',
             animateExit: part.type === 'reasoning',
             settled: settledEditKeys.has(key),
             // Parallel edits in one step share a tray block instead of replacing each other.
@@ -9257,7 +9622,7 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
             ).has(part.messageID),
             expanded: expandedActivityKeys.has(key),
           });
-        } else if (shouldShowAssistantPartInline(part)) {
+        } else if (part.type === 'compaction' || shouldShowAssistantPartInline(part)) {
           items.push({ key, partId: part.id, kind: 'instant' });
         }
       }
@@ -9623,20 +9988,35 @@ export function MessageList(props: { quotaResetSection?: QuotaResetSection | nul
   }
 
   function rememberTurnNavigationAnchor(messageId: string) {
+    rememberDetachedVisibleAnchor(captureTurnNavigationAnchor(messageId));
+  }
+
+  function captureArrivedTurnAnchor(messageId: string): VisibleScrollAnchor | null {
+    const target = captureTurnNavigationAnchor(messageId);
+    if (!containerRef || !target?.element?.classList.contains('user-message-card')) return null;
+    const offset = target.top - getMessageJumpTopInset();
+    if (Math.abs(offset) <= 1) return target;
+    // A short final answer can leave too little content to reach the inset.
+    return offset > 0 &&
+      target.top < containerRef.clientHeight &&
+      getDistanceFromBottom(containerRef) <= 1
+      ? target
+      : null;
+  }
+
+  function captureTurnNavigationAnchor(messageId: string): VisibleScrollAnchor | null {
     const target = getStickyUserMessageSourceElement(messageId);
     const row = mountedMessageRows.get(messageId);
     const containerRect = containerRef?.getBoundingClientRect();
-    rememberDetachedVisibleAnchor(
-      target && row && containerRect
-        ? {
-            messageId,
-            element: target,
-            top: target.getBoundingClientRect().top - containerRect.top,
-            messageTop: row.getBoundingClientRect().top - containerRect.top,
-            topPad: visibleRange().topPad,
-          }
-        : captureMessageScrollAnchor(messageId)
-    );
+    return target && row && containerRect
+      ? {
+          messageId,
+          element: target,
+          top: target.getBoundingClientRect().top - containerRect.top,
+          messageTop: row.getBoundingClientRect().top - containerRect.top,
+          topPad: visibleRange().topPad,
+        }
+      : captureMessageScrollAnchor(messageId);
   }
 
   function animateTurnNavigationDestination(messageId: string) {

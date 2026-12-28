@@ -16,6 +16,7 @@ internal class QuotaAdapters(
     fun poll(
         provider: JsonObject, auth: JsonObject, model: String?, now: Long,
         claudeAgentLogin: JsonObject? = if (provider.str("id") == "claude-agent") credentials.claudeAgentLogin() else null,
+        shareClaudeUsage: (() -> JsonObject) -> JsonObject = { it() },
     ): JsonObject? {
         val id = provider.str("id") ?: return null
         fun available(windows: List<JsonObject>, plan: String? = null, creditBalance: Double? = null): JsonObject = Json.obj(
@@ -79,8 +80,7 @@ internal class QuotaAdapters(
                 val endpoint = "https://api.anthropic.com/api/oauth/usage" + if (claudeAgent) "?cedar_ember=1" else ""
                 val headers = mapOf("anthropic-beta" to "oauth-2025-04-20",
                     "User-Agent" to if (claudeAgent) "claude-cli/2.1.334 (external, cli)" else "claude-code/2.1.334")
-                var resets: JsonObject? = null
-                try {
+                fun readUsage(): JsonObject {
                     var response = send(endpoint, access, headers)
                     if (claudeAgent && response.code in setOf(401, 403)) {
                         throw QuotaFailure("Anthropic usage endpoint rejected credentials (${response.code}). Run claude auth login to sign in again.", response.code)
@@ -96,7 +96,7 @@ internal class QuotaAdapters(
                         response = send(endpoint, access, headers)
                     }
                     val payload = checked(response).json()
-                    if (claudeAgent) resets = claudeResetGrants(payload, now)
+                    val limits = mutableListOf<JsonObject>()
                     for (key in listOf("five_hour", "seven_day", "seven_day_sonnet", "monthly_limit", "extra_usage")) {
                         val row = payload.obj(key) ?: continue
                         if (row.bool("is_enabled") == false || row.bool("isEnabled") == false) continue
@@ -104,24 +104,36 @@ internal class QuotaAdapters(
                         val used = row.number("used_credits", "usedCredits")
                         window(key, periodLabel(key), if (limit != null && used != null) limit - used else null,
                             limit, row.reset(now, "resets_at", "resetsAt"), row.number("utilization"),
-                            if (limit != null && used != null) "credits" else "unknown")?.let(windows::add)
+                            if (limit != null && used != null) "credits" else "unknown")?.let(limits::add)
                     }
                     (anthropicFableWindow(payload, now) ?: payload.obj(ANTHROPIC_FABLE_LEGACY_KEY)?.let { row ->
                         if (row.bool("is_enabled") == false || row.bool("isEnabled") == false) null
                         else window(ANTHROPIC_FABLE_ID, ANTHROPIC_FABLE_LABEL, null, null, row.reset(now, "resets_at", "resetsAt"), row.number("utilization"))
                     })?.let { fable ->
                         // Keep weekly windows together, ahead of monthly and extra-usage spend.
-                        val spend = windows.indexOfFirst { it.str("id") in setOf("monthly_limit", "extra_usage") }
-                        windows.add(if (spend < 0) windows.size else spend, fable)
+                        val spend = limits.indexOfFirst { it.str("id") in setOf("monthly_limit", "extra_usage") }
+                        limits.add(if (spend < 0) limits.size else spend, fable)
                     }
-                } catch (failure: Exception) { if (windows.isEmpty()) throw failure }
-                available(windows, plan).apply {
-                    resets?.let {
-                        add("usageLimitResets", it)
-                        addProperty("status", "available")
-                        if (!has("windows")) add("windows", Json.array(emptyList<JsonObject>()))
-                        addProperty("note", "Polled Anthropic OAuth usage endpoint")
+                    return available(limits).apply {
+                        if (claudeAgent) claudeResetGrants(payload, now)?.let {
+                            add("usageLimitResets", it)
+                            addProperty("status", "available")
+                            if (!has("windows")) add("windows", Json.array(emptyList<JsonObject>()))
+                            addProperty("note", "Polled Anthropic OAuth usage endpoint")
+                        }
                     }
+                }
+                // Claude Agent shares this poll, so its quotas can come from an earlier one or another model.
+                val usage = try { if (claudeAgent) shareClaudeUsage(::readUsage) else readUsage() }
+                    catch (failure: Exception) { if (windows.isEmpty()) throw failure else null }
+                if (usage == null || usage.str("status") != "available" && windows.isNotEmpty()) return available(windows, plan)
+                usage.apply {
+                    addProperty("modelID", model)
+                    if (str("status") != "available") return@apply
+                    // Local windows are newer than the endpoint's, but the result keeps the older check time.
+                    if (windows.isNotEmpty()) add("windows", Json.array((windows + elements("windows").mapNotNull { it.asObjectOrNull() })
+                        .distinctBy { it.str("id") }))
+                    plan?.let { addProperty("planName", it) }
                 }
             }
             "openai" -> {

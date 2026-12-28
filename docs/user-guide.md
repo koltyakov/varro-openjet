@@ -25,7 +25,7 @@ Select a suggestion in an empty chat to start an editable draft. Suggestions use
 | --- | --- |
 | Queue a message for the next turn | **Enter** or **Send** |
 | Give the agent instructions for the current turn | **Ctrl+Enter** or **Cmd+Enter** on macOS |
-| Ask a side question without interrupting the turn | `/btw` on OpenCode V2 |
+| Ask a side question without interrupting the turn | `/btw`, or Ctrl+/ (Cmd+/ on macOS), on OpenCode V2 |
 
 Set **Chat > Enter while working** to `steer` to swap the first two actions. Both shortcuts queue the message if approval is pending or you change the agent, model or reasoning level.
 
@@ -133,11 +133,13 @@ Quota badges show remaining allowances and reset times when available. Supported
 
 Pin providers in the chat provider list to see remaining quotas in the IDE status bar, even with chat closed. You can give each provider a custom display name. Under **Usage and Limits > Pinned provider quotas**, show all providers at once or rotate every 15 seconds.
 
-The status bar skips providers already selected in visible chats. Hover to see the remaining pinned providers. Quotas refresh every two minutes without running model inference.
+The status bar skips providers already selected in visible chats. Hover to see the remaining pinned providers. Quotas refresh every two minutes, or about every five for Claude Agent, without running model inference.
 
 Anthropic's weekly Fable allowance appears in the limits popup but not in inline or status-bar summaries. Claude Code logins also report their Pro or Max plan.
 
 Claude Agent's limits popup includes saved full, Fable, weekly and 5-hour reset grants when the usage API reports them. OpenJet does not redeem reset grants.
+
+If Anthropic refuses a usage check, Claude Agent keeps its last known limits for up to 24 hours. A warning icon marks them, and each limit disappears once it resets. They stay when Claude Code renews its login and are cleared when the IDE restarts. OpenJet reads the account ID from `~/.claude.json` to avoid showing another account's limits.
 
 ### Continue after a quota reset
 

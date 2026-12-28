@@ -6,7 +6,11 @@ import {
 } from '../../lib/assistant-activity';
 import { isAbortedAssistantError } from '../../../shared/error-classification';
 import { isAssistantMessage } from '../../lib/message-metrics';
-import { isWorkspaceDirectoryText, shouldShowAssistantPartInline } from '../../lib/part-utils';
+import {
+  isWorkspaceDirectoryText,
+  shouldShowAssistantPartInline,
+  showsCompactionDivider,
+} from '../../lib/part-utils';
 import { isReasoningPartVisible } from '../../lib/reasoning-content';
 import {
   getToolFileChangeSignature,
@@ -34,6 +38,7 @@ export type StreamingLayoutProjection = {
 export type MessageBlockBoundary = {
   startsBordered: boolean;
   endsBordered: boolean;
+  endsWithCompactAction?: boolean;
   signature: string;
 };
 
@@ -48,6 +53,7 @@ export function sameMessageBlockBoundaries(
       !earlier ||
       earlier.startsBordered !== boundary.startsBordered ||
       earlier.endsBordered !== boundary.endsBordered ||
+      earlier.endsWithCompactAction !== boundary.endsWithCompactAction ||
       earlier.signature !== boundary.signature
     ) {
       return false;
@@ -132,12 +138,13 @@ export function getMessageBlockBoundaryMap(
       const origin = message.info.originSessionID ? ':origin' : '';
       const expandedPrompt =
         !followup && options.expandedActivityGroup(getPromptExpansionKey(messageId));
-      const hasBorder =
+      const compactAction =
         hasContent &&
-        (!!origin ||
-          (!isPlanImplementationMessage(message.info, message.parts) &&
-            !followup &&
-            getStopProcessActionLabel(message.info, message.parts) === null));
+        !origin &&
+        (followup ||
+          isPlanImplementationMessage(message.info, message.parts) ||
+          getStopProcessActionLabel(message.info, message.parts) !== null);
+      const hasBorder = hasContent && !compactAction;
       const interruptedStart = options.modelChangeMessageIds?.has(messageId) ?? false;
       const interruptedEnd =
         (options.dialogSummaryMessageIds?.has(messageId) ?? false) ||
@@ -145,6 +152,7 @@ export function getMessageBlockBoundaryMap(
       boundaries.set(messageId, {
         startsBordered: hasBorder && !interruptedStart,
         endsBordered: hasBorder && !interruptedEnd,
+        endsWithCompactAction: compactAction && !expandedFollowup && !interruptedEnd,
         signature: `user:${hasContent ? 'content' : 'empty'}:${hasBorder && !interruptedStart ? 'b' : 'u'}:${hasBorder && !interruptedEnd ? 'b' : 'u'}${origin}${expandedPrompt ? ':prompt-open' : ''}${expandedFollowup ? ':followup-open' : ''}${parsed.automaticActions.length ? `:${parsed.automaticActions.join('|')}` : ''}`,
       });
       continue;
@@ -251,9 +259,15 @@ export function getBorderedAdjacencyLayoutSegment(
       !!previousVisible?.boundary.endsBordered &&
       boundary.startsBordered &&
       !renderEmptyMessageIds.has(messageId);
+    // Opening a follow-up changes the next visible reply's top padding too.
+    const spacing = previousVisible?.boundary.endsWithCompactAction
+      ? 'compact'
+      : followsBordered
+        ? 'tight'
+        : 'normal';
     signatures.set(
       messageId,
-      `${boundary.signature}\u0000${previousVisible?.messageId ?? ''}\u0000${followsBordered ? 'tight' : 'normal'}`
+      `${boundary.signature}\u0000${previousVisible?.messageId ?? ''}\u0000${spacing}`
     );
     if (!renderEmptyMessageIds.has(messageId)) previousVisible = { messageId, boundary };
   }
@@ -407,7 +421,17 @@ export function getCompactActivityDisclosureLayoutSignatures(
               (part) => `${part.messageID}\u0000${part.id}\u0000${getPartLayoutState?.(part) ?? ''}`
             )
             .join('\u0002');
-          const signature = `${group.key}\u0000${group.ownerMessageId}\u0000${group.ownerPartId}\u0000${isExpanded(group.key) ? 'expanded' : 'collapsed'}\u0000${partSignature}`;
+          const expanded = isExpanded(group.key);
+          const markers =
+            expanded && group.compactions
+              ? JSON.stringify(
+                  [...group.compactions].map(([key, parts]) => [
+                    key,
+                    parts.map((part) => [part.id, part.overflow]),
+                  ])
+                )
+              : '';
+          const signature = `${group.key}\u0000${group.ownerMessageId}\u0000${group.ownerPartId}\u0000${expanded ? 'expanded' : 'collapsed'}\u0000${partSignature}${markers}`;
           groupSignatures.set(group, signature);
           return signature;
         })
@@ -448,7 +472,7 @@ export function getRenderEmptyMessageIds(
       if (
         !hasUserMessageContent(parsed) &&
         parsed.automaticActions.length === 0 &&
-        !message.parts.some((part) => part.type === 'compaction') &&
+        !message.parts.some(showsCompactionDivider) &&
         message.info.summary?.diffsOmitted !== true
       ) {
         result.add(message.info.id);

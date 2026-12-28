@@ -86,11 +86,13 @@ Chat and quota polling use different paths. Chat goes through OpenCode; quota po
 - Attach-only V2 supports OpenAI subscription quotas through the connected server's authenticated `/api/credential` endpoint. Only its active OpenAI OAuth account is used. An unavailable endpoint, inactive account or API-key login cannot fall back to the IDE's database, local Codex login or environment tokens. Other attached providers and V1 remain unsupported.
 - ChatGPT token sharing cannot read numeric usage limits or reset credits. Reconnect OpenAI using **Codex browser (legacy)** to display them.
 - Check the IDE's HTTP proxy and certificate settings if the quota error concerns connectivity or TLS.
-- After a failed poll, a badge may show the last successful snapshot for up to 15 minutes. Rate-limit responses trigger backoff, so repeated requests may not immediately produce a new poll.
+- After a failed poll, a badge may show the last successful snapshot for up to 15 minutes, or 24 hours for Z.ai and Claude Agent. Rate-limit responses trigger backoff, so repeated requests may not immediately produce a new poll.
 
 Antigravity requires a detected local language-server port or both `ANTIGRAVITY_BASE_URL` and `ANTIGRAVITY_CSRF_TOKEN` in the IDE's environment. The URL must use a loopback IP address. Setting these only in a terminal after the IDE starts does not update the IDE's environment.
 
-Quota caches belong to each project. Different project windows may temporarily display snapshots from different polls.
+Claude Agent limits are checked about every five minutes and can lag a finished turn by that long. If they stay stale, run `claude auth login`.
+
+Except for Claude Agent, quota caches belong to each project. Different project windows may temporarily display snapshots from different polls.
 
 ## Sessions or preferences look wrong
 

@@ -23,6 +23,7 @@ class ProviderQuotaBackend(
         request("GET", "/api/experimental/usage/limits", null, directory)
     },
     private val lookupTimeoutMs: Long = 12_000,
+    private val claudeQuotas: ClaudeQuotaCoordinator = ClaudeQuotaCoordinator(clock),
 ) : AutoCloseable {
     private data class Key(val provider: String, val model: String?, val directory: String?)
     private data class Entry(val identity: String, val status: JsonObject, val expires: Long)
@@ -43,6 +44,7 @@ class ProviderQuotaBackend(
         @Volatile var identity = ""
         @Volatile var retired = false
         var authFailure: AuthFailure? = null
+        @Volatile var claude: ClaudeQuotaCoordinator.Login? = null
     }
     @Volatile private var closed = false
 
@@ -144,6 +146,13 @@ class ProviderQuotaBackend(
                     "OpenAI subscription limits require an active Codex OAuth connection on the OpenCode server.")
                 val token = if (attached) auth.obj("openai").str("access") else credentials.token(provider, auth)
                 val claudeAgentLogin = if (key.provider == "claude-agent") credentials.claudeAgentLogin() else null
+                val claudeAccount = claudeAgentLogin?.let { credentials.claudeAccountId() }
+                val claude = claudeAgentLogin.str("accessToken")?.let { access ->
+                    ClaudeQuotaCoordinator.Login(access, claudeAccount, anthropicPlanName(claudeAgentLogin!!)) {
+                        credentials.claudeAgentToken() == access && credentials.claudeAccountId() == claudeAccount
+                    }
+                }
+                poll.claude = claude
                 // The plan travels with the cached status, so a subscription change invalidates it.
                 val claudeAgentToken = claudeAgentLogin?.let { login ->
                     listOf("accessToken", "subscriptionType", "rateLimitTier").joinToString("\u0000") { login.str(it).orEmpty() }
@@ -156,7 +165,7 @@ class ProviderQuotaBackend(
                     Json.stringify(if (key.provider == "anthropic" && auth.obj("anthropic").str("type") != "oauth") credentials.read(credentials.claudePath) else null),
                     Json.stringify(if (key.provider == "openai") credentials.codex(auth) else null),
                     if (key.provider in setOf("google", "gemini")) credentials.gemini(key.provider, auth).orEmpty() else "",
-                    token.orEmpty(), claudeAgentToken.orEmpty(),
+                    token.orEmpty(), claudeAgentToken.orEmpty(), claudeAccount.orEmpty(),
                     if (key.provider == "github-copilot" && token == null) credentials.copilotFallback().orEmpty() else "")
                 poll.identity = identity
                 if (localZai) synchronized(lifecycle) {
@@ -178,7 +187,9 @@ class ProviderQuotaBackend(
                     request("PUT", "/auth/$id", value, key.directory)
                 }
                 val adapters = QuotaAdapters(http, credentials, writeAuth)
-                adapters.poll(provider, auth, key.model, clock(), claudeAgentLogin) ?: run {
+                adapters.poll(provider, auth, key.model, clock(), claudeAgentLogin) { usage ->
+                    if (claude == null) usage() else claudeQuotas.get(claude, usage)
+                } ?: run {
                     var windows = directWindows(provider.obj("models").obj(key.model.orEmpty()), clock())
                         .ifEmpty { directWindows(provider, clock()) }
                     if (windows.isEmpty()) {
@@ -191,7 +202,8 @@ class ProviderQuotaBackend(
                 }
             }
         } catch (failure: QuotaFailure) {
-            rejectedCredentials = failure.code in setOf(401, 403)
+            // The Claude coordinator delays its own retries, for every project.
+            rejectedCredentials = failure.code in setOf(401, 403) && !isClaudeAgent(key)
             status(key, if (failure.code in setOf(401, 403)) "unsupported" else "error", failure.message.orEmpty())
         } catch (_: javax.net.ssl.SSLException) {
             status(key, "error", "Provider TLS connection failed. Check the IDE's certificate settings.")
@@ -236,7 +248,7 @@ class ProviderQuotaBackend(
         val ttl = when (result.str("status")) {
             "available" -> { backoff.remove(key); 30_000L }
             "unsupported" -> { backoff.remove(key); 60_000L }
-            else -> if (result.str("note")?.contains("429") == true) {
+            else -> if (result.str("note")?.contains("429") == true && !isClaudeAgent(key)) {
                 backoff.compute(key) { _, previous -> ((previous ?: 30_000L) * 2).coerceAtMost(if (isZai(key)) 300_000L else 3_600_000L) }!!
             } else { backoff.remove(key); 15_000L }
         }
@@ -249,6 +261,14 @@ class ProviderQuotaBackend(
         }
         if (isZai(key) && (result.str("status") == "error" || rejectedCredentials)) {
             result = retainedZai(key, identity, result) ?: result
+        } else if (isClaudeAgent(key)) {
+            if (result.str("status") == "error") poll.claude?.let { login ->
+                claudeQuotas.retained(login, clock() + ttl)?.let {
+                    it.addProperty("modelID", key.model)
+                    login.planName?.let { plan -> it.addProperty("planName", plan) }
+                    result = it
+                }
+            }
         } else if (result.str("status") == "error") {
             previous?.takeIf { it.expires > clock() && clock() - (it.status.long("checkedAt") ?: 0) < 900_000 }?.let {
                 result = it.status.deepCopy().apply {
@@ -267,10 +287,16 @@ class ProviderQuotaBackend(
         } else {
             lastGood.remove(key)
         }
-        var expires = if (result.str("status") == "available") minOf(clock() + ttl, (result.long("checkedAt") ?: clock()) + if (isZai(key)) ZAI_RETENTION else 900_000)
+        var expires = if (result.str("status") == "available") minOf(clock() + ttl, (result.long("checkedAt") ?: clock()) + when {
+            isZai(key) -> ZAI_RETENTION
+            isClaudeAgent(key) -> ClaudeQuotaCoordinator.RETENTION_MS
+            else -> 900_000
+        })
             else clock() + ttl
         if (isZai(key)) result.elements("windows").mapNotNull { it.asObjectOrNull().long("resetAt") }.minOrNull()?.let { expires = minOf(expires, it) }
-        result.obj("usageLimitResets")?.takeIf { it.bool("stale") == true }?.long("checkedAt")?.let { expires = minOf(expires, it + 900_000) }
+        if (isClaudeAgent(key)) expires = (result.elements("windows").mapNotNull { it.asObjectOrNull().long("resetAt") } +
+            listOfNotNull(result.long("retryAt"))).filter { it > clock() }.fold(expires, ::minOf)
+        else result.obj("usageLimitResets")?.takeIf { it.bool("stale") == true }?.long("checkedAt")?.let { expires = minOf(expires, it + 900_000) }
         if (isZai(key) && (result.str("status") != "available" || result.bool("stale") == true)) {
             result.addProperty("retryAt", if (rejectedCredentials) authFailures[key.provider]?.retryAt ?: expires else expires)
         }
@@ -280,6 +306,7 @@ class ProviderQuotaBackend(
     }
 
     private fun isZai(key: Key) = key.provider in setOf("zai", "zai-coding-plan")
+    private fun isClaudeAgent(key: Key) = key.provider == "claude-agent"
 
     private fun retainedZai(key: Key, identity: String, failure: JsonObject): JsonObject? {
         val entry = zaiAccounts[identity]?.takeIf { it.expires > clock() } ?: return null

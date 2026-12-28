@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.17.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `096640e1`, version 1.5.4. Tested baselines are V1 1.19.6 and V2 2.6.7. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.17.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `5f92bf08`, version 1.5.5. Tested baselines are V1 1.19.6 and V2 2.6.7. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4923,6 +4923,37 @@ credential is removed. Browser and external sign-ins are covered by unit tests o
 A sandbox run on IDE 2026.2.2 with V2 2.6.7 started while the project list was
 unavailable. It listed the folder's chats, then restored the worktree chats and the
 history mode without a reload. V1 1.19.6 listed both chats and sent a message.
+
+## Varro 1.5.5 sync
+
+Reviewed Varro `096640e1..5f92bf08`. The OpenCode baselines and support floors did not
+change.
+
+| Upstream change | OpenJet |
+| --- | --- |
+| Claude Agent usage is polled about every five minutes | `ClaudeQuotaCoordinator`, shared by all projects in one IDE |
+| Claude Agent limits are kept for 24 hours and follow the account, not the token | `ClaudeQuotaCoordinator` and `QuotaCredentials.claudeAccountId` |
+| Statusline limits completed from retained ones are marked stale | `QuotaAdapters` |
+| Ctrl/Cmd+/ or Ctrl/Cmd+? opens and minimizes a side question | Vendored UI |
+| `/thinking` and `/reasoning` still work but are no longer suggested | Vendored UI |
+| Completed automatic compactions appear under Explored | Vendored UI. The adapter already reports `auto` and `status` |
+| The chat title is marked only when a background process may be stuck | Vendored UI |
+| Reading position, touch scrolling and bottom follow | Vendored UI |
+| macOS notification helper click timing | Not applicable. OpenJet uses IDE notifications |
+
+Remaining differences and verification limits:
+
+| Item | Upstream | OpenJet and user impact |
+| --- | --- | --- |
+| Limits after a restart, or shared with other apps | `provider-limits/coordinator.ts` snapshot files on macOS and Linux | `ClaudeQuotaCoordinator.kt` keeps them in memory. After an IDE restart, limits are missing until a check succeeds. VS Code and other IDEs check separately |
+| Rejected credentials | Retried every minute on macOS and Linux | Retried after five minutes, then up to an hour. A new login is checked at once |
+| Live Anthropic responses | Not covered by upstream tests | Rate limits, renewed tokens and account switches were checked with stub responses only |
+
+The published 2.6.7 adapter, managed-service and moved-session suites passed without
+skips. A sandbox run on IDE 2026.2.2 for macOS with V2 2.6.7 and a stub usage endpoint
+showed fresh and stale limits, kept them through a renewed login and hid them from another
+account. Cmd+/ and Ctrl+/ reached the chat and toggled a side question. Scrolling changes
+were not measured in the IDE.
 
 ## Verification
 

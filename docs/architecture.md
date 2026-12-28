@@ -573,6 +573,18 @@ user to `claude auth login`, which the native terminal allowlist accepts.
 Credential identity is re-read before cache reuse, including after a failed poll.
 Attach-only connections do not read local Claude credentials or start local login.
 
+`ClaudeQuotaCoordinator` shares Claude Agent polls between all projects and models in one
+IDE process, because Anthropic rate-limits frequent usage checks for hours. A successful
+poll holds for five minutes, or until a window resets, but at least 30 seconds. HTTP 429
+waits one minute and rejected credentials wait five. Both double up to an hour if repeated.
+Polling follows the token, so a renewed token is polled at once.
+
+The last quotas follow the account ID in `~/.claude.json`, so they outlive the token. They
+are kept in memory for 24 hours, marked `stale`, without windows that have since reset. They
+are stored only if the login is the same after the poll. Without a known account, including
+with `CLAUDE_CODE_OAUTH_TOKEN`, they stay with the token. Signing out or switching accounts
+hides them. Tokens and account IDs are held as hashes.
+
 V2 Console/Go providers and providers with the `opencode` integration first request
 `/api/experimental/usage/limits` with their workspace directory and a 1 MiB response limit.
 This works in attach-only mode and precedes all local credential reads. Only the exact generic
@@ -582,7 +594,7 @@ values, keeps Go windows separate from Console-wide budgets and uses the selecte
 spend for per-model budgets, including zero for an absent counter. Sign-out clears the last-good
 snapshot. Server failures may retain a bounded prior snapshot, never local-account data.
 
-Caches are model/workspace scoped and fingerprint credential identity before reuse. Concurrent requests for the same key share a poll. HTTP 429 errors use exponential backoff, and provider errors can use a last-successful snapshot for at most 15 minutes. Configuration changes retire in-flight generations so their results cannot overwrite refreshed state. Cache coordination is project-local rather than shared through upstream's cross-process snapshot files.
+Caches are model/workspace scoped and fingerprint credential identity before reuse. Concurrent requests for the same key share a poll. HTTP 429 errors use exponential backoff, and provider errors can use a last-successful snapshot for at most 15 minutes, or 24 hours for Z.ai and Claude Agent. Configuration changes retire in-flight generations so their results cannot overwrite refreshed state. Except for Claude Agent, caches are project-local. None are shared through upstream's cross-process snapshot files.
 
 Quota lookups have a 12-second total deadline, including catalog and credential reads.
 Z.ai failures expose the next retry time and mark retained quotas stale. Authentication
@@ -604,7 +616,7 @@ The V2 credential reader follows `src/extension/provider-v2-auth-store.ts` at ve
 | Strict local Claude response validation | `src/extension/provider-limits/adapters/opencode-claude.ts`, descriptor-provided loopback endpoint | `QuotaAdapters.kt` checks the envelope but does not validate every window, nullable field, or reset credit. A malformed response can reach the webview and fail its contract checks instead of producing a host error. |
 | Configured header-probe base URLs | `src/extension/util/provider-limit.ts` and `provider-limits/adapters/header-probe.ts`, configured base URL plus `/models` | `QuotaAdapters.kt` uses fixed OpenAI and xAI `/v1/models` endpoints. Custom proxy or API base URLs are not honored for header quota probes. |
 | xAI monthly fallback preserves earlier windows on non-auth HTTP failures | `src/extension/provider-limits/adapters/xai.ts`, `/v1/billing` | `QuotaAdapters.kt` rejects any failed monthly response, even if the first billing request supplied usable non-credit windows. Those limits may be hidden or replaced with an older cached snapshot. |
-| Cross-process polling and snapshot observations | `src/extension/provider-limit-service.ts`, its quota coordinator and `provider-limit/updated` events | `ProviderQuotaBackend.kt` shares in-flight polls and caches only within one project. Multiple IDE projects or hosts may duplicate quota HTTP requests and observe updates at different times. |
+| Cross-process polling and snapshot observations | `src/extension/provider-limit-service.ts`, its quota coordinator and `provider-limit/updated` events | `ProviderQuotaBackend.kt` shares in-flight polls and caches only within one project. Multiple IDE projects or hosts may duplicate quota HTTP requests and observe updates at different times. `ClaudeQuotaCoordinator.kt` covers all projects in one IDE process, but not VS Code or another IDE. Its retained limits are lost when the IDE restarts. |
 
 These differences are separate from the V2 credential-source fix and remain unported.
 

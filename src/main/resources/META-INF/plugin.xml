@@ -58,6 +58,10 @@
     <change-notes><![CDATA[
         <h3>0.19.x</h3>
         <ul>
+            <li>Keep Claude Agent limits visible for up to a day when Anthropic refuses usage checks. Varro now checks about every five minutes, because frequent checks get refused for hours.</li>
+            <li>Open or minimize a side question with Ctrl+/ or Cmd+/ on OpenCode V2.</li>
+            <li>Keep your place in a chat when older messages load or a Retry button disappears.</li>
+            <li>List automatic compactions under Explored instead of between messages.</li>
             <li>Load chats when OpenCode cannot identify the Git project, and bring worktree chats back once it can.</li>
             <li>On OpenCode V2, signing in again after a sign-in failure replaces the failed sign-in instead of adding another.</li>
             <li>Start new chats with your default agent when OpenCode is still loading a folder.</li>
