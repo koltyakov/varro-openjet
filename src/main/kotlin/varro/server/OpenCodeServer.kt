@@ -48,7 +48,8 @@ class OpenCodeServer(
 
     private val log = logger<OpenCodeServer>()
 
-    private enum class Phase { IDLE, STARTING, MAINTENANCE, RESTARTING, DISPOSING }
+    /** Requests still work in PREFLIGHT, which a restart needs to ask which chats are running. */
+    private enum class Phase { IDLE, STARTING, MAINTENANCE, PREFLIGHT, RESTARTING, DISPOSING }
 
     val cli: OpenCodeCli = OpenCodeCli(
         configuredCommand = { settings.serverCommand },
@@ -802,13 +803,17 @@ class OpenCodeServer(
             ensureStarted()
             return RestartOutcome.RESTARTED
         }
-        if (!phase.compareAndSet(Phase.IDLE, Phase.RESTARTING)) return RestartOutcome.BUSY
+        if (!phase.compareAndSet(Phase.IDLE, Phase.PREFLIGHT)) return RestartOutcome.BUSY
         var stopFailure: Throwable? = null
         try {
             if (status.get() is ServerStatus.Running) {
-                if (!force && readRestartBlockers().get("totalSessionCount").asInt > 0) return RestartOutcome.BLOCKED
+                fun isBlocked() = !force && readRestartBlockers().get("totalSessionCount").asInt > 0
+                if (isBlocked()) return RestartOutcome.BLOCKED
                 if (!process.refreshOwnership(takeover = true)) return RestartOutcome.NOT_MANAGED
+                // A chat can start while ownership is being verified.
+                if (isBlocked()) return RestartOutcome.BLOCKED
             }
+            if (!phase.compareAndSet(Phase.PREFLIGHT, Phase.RESTARTING)) return RestartOutcome.BUSY
             disposeGeneration.incrementAndGet()
             outage.set(null)
             explicitLaunch.set(true)
@@ -824,7 +829,9 @@ class OpenCodeServer(
             transport.resetProtocol()
             setStatus(ServerStatus.Stopped)
         } finally {
-            phase.set(Phase.IDLE)
+            // Leaves DISPOSING alone.
+            phase.compareAndSet(Phase.PREFLIGHT, Phase.IDLE)
+            phase.compareAndSet(Phase.RESTARTING, Phase.IDLE)
         }
 
         // Reconnects to whichever server now holds the port, including one that

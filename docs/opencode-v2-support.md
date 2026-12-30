@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.17.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `08dfac53`, version 1.7.0. Tested baselines are V1 1.19.6 and V2 2.7.0. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.17.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `0153d9e7`, version 1.7.0. Tested baselines are V1 1.19.6 and V2 2.7.0. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -5027,6 +5027,24 @@ installed chosen and inherited modes in chats created outside Varro, cycled the 
 delivered the dictation shortcut, focused a new editor tab and wrote a notification marker.
 The desktop app, sites, AI package internals and most TUI code of OpenCode 2.7.0 were not
 reviewed.
+
+### Follow-up to `0153d9e7`
+
+Reviewed Varro `379dddd1..0153d9e7`. The Varro version, the OpenCode baselines and the
+support floors did not change.
+
+| Upstream change | OpenJet |
+| --- | --- |
+| A chat without its own model opens in a new editor tab with the model shown where it was opened | `VarroProjectService` saves the model sent with `session/open-in-editor` through `VarroStore.addMissingSessionModel` before the tab opens. A saved choice is never replaced. An older gap: the host ignored this model |
+| Bottom follow while the scrollbar is held, the active chat's marker in the session list, and automatic continuation when a failed reply loads after its error | Vendored UI |
+| Windows port lookup without the NetTCPIP module, and Linux start times when finding orphaned test processes | Not applicable. Both change Varro development scripts. The port lookup in `ServerOwnership.kt` still matches Varro's extension, which did not change |
+
+This sync also fixes unforced restarts of a running server. `OpenCodeServer.restart` closed
+the connection to new requests before it asked which chats were running, so each one failed
+with "OpenCode transport disposed". The restart screen never opened by itself, and waiting
+in it did not restart the server. The check now runs first, and again after ownership is
+verified. `OpenCodeManagedServiceIntegrationTest` covers a refused and a completed restart
+on the published 2.7.0 server. The differences listed above still apply.
 
 ## Verification
 

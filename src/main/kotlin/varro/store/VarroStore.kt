@@ -15,6 +15,7 @@ import varro.protocol.asArrayOrNull
 import varro.protocol.asObjectOrNull
 import varro.protocol.strings
 import varro.protocol.str
+import varro.protocol.text
 import java.util.concurrent.CopyOnWriteArrayList
 
 /**
@@ -186,6 +187,13 @@ class VarroStore : PersistentStateComponent<VarroStore.StoreState> {
     @Synchronized
     fun updateSessionModel(sessionId: String, model: JsonElement?) {
         sessionSelectedModels = updateSelection(sessionSelectedModels, sessionId, model)
+    }
+
+    /** Each view has its own default model, so the view that opens a chat elsewhere passes on the one it shows. */
+    @Synchronized
+    fun addMissingSessionModel(sessionId: String, model: JsonObject?) {
+        if (model.text("providerID") == null || model.text("modelID") == null || sessionSelectedModels.has(sessionId)) return
+        updateSessionModel(sessionId, model)
     }
 
     @Synchronized

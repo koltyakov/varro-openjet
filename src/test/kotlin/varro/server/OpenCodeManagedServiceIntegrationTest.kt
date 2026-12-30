@@ -75,6 +75,90 @@ class OpenCodeManagedServiceIntegrationTest {
         }
     }
 
+    @Test fun `an unforced restart waits for running chats and replaces an idle server`() {
+        val binary = System.getenv("VARRO_OPENCODE_TEST_BINARY")
+        assumeTrue("Set VARRO_OPENCODE_TEST_BINARY to a released v2 CLI", !binary.isNullOrBlank())
+        val root = temporary.newFolder().toPath()
+        val workspace = Files.createDirectories(root.resolve("workspace"))
+        val release = java.util.concurrent.CountDownLatch(1)
+        val provider = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        provider.executor = java.util.concurrent.Executors.newCachedThreadPool { Thread(it, "fixture-provider").apply { isDaemon = true } }
+        provider.createContext("/") { exchange ->
+            exchange.requestBody.readAllBytes()
+            release.await(60, TimeUnit.SECONDS)
+            fun chunk(delta: Any, finish: String?) = "data: " + Json.obj("id" to "fixture", "object" to "chat.completion.chunk", "created" to 1, "model" to "fixture",
+                "choices" to listOf(Json.obj("index" to 0, "delta" to delta, "finish_reason" to finish))) + "\n\n"
+            val bytes = (chunk(Json.obj("content" to "Finished."), null) + chunk(Json.obj(), "stop") + "data: [DONE]\n\n").toByteArray()
+            runCatching {
+                exchange.responseHeaders.add("Content-Type", "text/event-stream")
+                exchange.sendResponseHeaders(200, bytes.size.toLong()); exchange.responseBody.use { it.write(bytes) }
+            }
+        }
+        provider.start()
+        val config = Files.createDirectories(root.resolve("config/opencode"))
+        Files.writeString(config.resolve("opencode.json"), Json.stringify(Json.obj("model" to "fixture/fixture", "providers" to Json.obj("fixture" to Json.obj(
+            "package" to "@opencode/ai/providers/openai-compatible",
+            "settings" to Json.obj("baseURL" to "http://127.0.0.1:${provider.address.port}/v1", "apiKey" to "fixture-only"),
+            "models" to Json.obj("fixture" to Json.obj("name" to "Fixture", "limit" to Json.obj("context" to 32000, "output" to 1000))))))))
+        val environment = System.getenv().filterKeys { it.uppercase() in setOf("PATH", "SYSTEMROOT") } + mapOf(
+            "HOME" to root.toString(), "USERPROFILE" to root.toString(), "LOCALAPPDATA" to root.resolve("local").toString(),
+            "APPDATA" to root.resolve("appdata").toString(), "TMPDIR" to root.toString(), "TEMP" to root.toString(),
+            "XDG_CONFIG_HOME" to root.resolve("config").toString(), "XDG_DATA_HOME" to root.resolve("data").toString(),
+            "XDG_STATE_HOME" to root.resolve("state").toString(), "XDG_CACHE_HOME" to root.resolve("cache").toString(),
+            "OPENCODE_DB" to root.resolve("fixture.db").toString(), "VARRO_TEST_STATE_ROOT" to root.toString(),
+            "OPENCODE_DISABLE_FREE_MODELS" to "true",
+        )
+        val settings = varro.settings.VarroSettings().apply {
+            serverCommand = binary!!; serverPort = ServerSocket(0).use { it.localPort }; serverAutoUpdate = false
+        }
+        val server = OpenCodeServer(settings, serverStateDirectory = root.resolve("servers"), cliEnvironment = environment) { workspace.toString() }
+        val listeners = mutableSetOf<ProcessHandle>()
+        fun awaitRunning(): Long {
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45)
+            while (server.currentStatus() !is ServerStatus.Running && System.nanoTime() < deadline) Thread.sleep(50)
+            assertTrue(server.currentStatus().toString(), server.currentStatus() is ServerStatus.Running)
+            return OpenCodeConnection.registration(root.resolve("servers/opencode-service/opencode/service.json"))!!.pid
+                .also { listeners.add(ProcessHandle.of(it).orElseThrow()) }
+        }
+        try {
+            server.ensureStarted()
+            val original = awaitRunning()
+            val options = RequestOptions(directory = workspace.toString())
+            val id = server.transport.request("POST", "/session", Json.obj("title" to "Running chat"), options).data.asObjectOrNull().str("id")!!
+            server.transport.request("POST", "/session/$id/prompt_async", Json.obj("parts" to listOf(Json.obj("type" to "text", "text" to "Wait"))), options)
+            fun running() = server.readRestartBlockers().int("totalSessionCount")
+            fun awaitChats(count: Int) {
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(20)
+                while (running() != count && System.nanoTime() < deadline) Thread.sleep(50)
+                assertEquals(count, running())
+            }
+            awaitChats(1)
+
+            assertEquals(OpenCodeServer.RestartOutcome.BLOCKED, server.restart(false))
+            assertTrue(server.currentStatus() is ServerStatus.Running)
+            assertEquals(original, awaitRunning())
+            assertEquals("A refused restart must leave the chat running", 1, running())
+
+            release.countDown()
+            awaitChats(0)
+            assertTrue(server.transport.request("GET", "/session/$id/message", options = options).data.toString().contains("Finished."))
+            assertEquals(OpenCodeServer.RestartOutcome.RESTARTED, server.restart(false))
+            assertNotEquals(original, awaitRunning())
+            assertFalse(ProcessHandle.of(original).map { it.isAlive }.orElse(false))
+            assertEquals(id, server.transport.request("GET", "/session/$id", options = options).data.asObjectOrNull().str("id"))
+        } finally {
+            release.countDown()
+            runCatching { awaitRunning() }
+            server.dispose()
+            provider.stop(0)
+            listeners.filter { it.isAlive }.forEach { handle ->
+                handle.destroy()
+                runCatching { handle.onExit().get(10, TimeUnit.SECONDS) }
+                if (handle.isAlive) { handle.destroyForcibly(); handle.onExit().get(5, TimeUnit.SECONDS) }
+            }
+        }
+    }
+
     @Test fun `offline maintenance reserves ownership and restores service after success and failure`() {
         val binary = System.getenv("VARRO_OPENCODE_TEST_BINARY")
         assumeTrue("Set VARRO_OPENCODE_TEST_BINARY to a released v2 CLI", !binary.isNullOrBlank())

@@ -1454,7 +1454,11 @@ class VarroProjectService(private val project: Project) : Disposable {
                         if (!explainAttachOnly("Opening a session with the local CLI")) terminal.runTrusted("opencode --session $sessionId", "OpenCode")
                     }
 
-                "session/open-in-editor" -> payload?.let { openEditor(it, inWindow = it.bool("inWindow") == true) }
+                "session/open-in-editor" -> payload?.let {
+                    // Saved first, so that the page of a new tab already starts with it.
+                    it.str("sessionId")?.let { id -> store.addMissingSessionModel(id, it.obj("model")) }
+                    openEditor(it, inWindow = it.bool("inWindow") == true)
+                }
                 "session/import-v1" -> importLegacySession(payload.str("sessionId"), payload.str("directory"))
                 "session/open-transferred" -> payload.text("sessionId")?.let(::openTransferredSession)
                 "session/open-in-sidebar" ->

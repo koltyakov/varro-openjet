@@ -24,6 +24,20 @@ class SessionSelectionPersistenceTest {
     }
 
     @Test
+    fun `opening a chat in an editor passes on the shown model only when the chat has none`() {
+        val store = VarroStore()
+        var synced = 0
+        store.addSelectionListener { synced++ }
+        store.addMissingSessionModel("new", model("sidebar"))
+        assertEquals(model("sidebar"), store.sessionSelectedModels.get("new"))
+        store.addMissingSessionModel("new", model("other"))
+        store.addMissingSessionModel("unknown", null)
+        store.addMissingSessionModel("unknown", Json.obj("providerID" to "provider"))
+        assertEquals(Json.obj("new" to model("sidebar")), store.sessionSelectedModels)
+        assertEquals("Open views hear about the one real change", 1, synced)
+    }
+
+    @Test
     fun `browser-only selections migrate before boot and do not return after removal and restart`() {
         val store = VarroStore()
         store.updateSessionModel("current", model("chosen"))

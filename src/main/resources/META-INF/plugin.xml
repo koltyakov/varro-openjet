@@ -72,6 +72,10 @@
             <li>Ask before a forced OpenCode restart interrupts running chats.</li>
             <li>Return a chat to Default access when its new permission mode could not be saved completely.</li>
             <li>Restart OpenCode when the last running chat finishes. The restart screen used to keep waiting.</li>
+            <li>Fix restarts that failed with "OpenCode transport disposed" unless they were forced.</li>
+            <li>Keep the model shown in the sessions pane when a chat without its own model opens in a new editor tab.</li>
+            <li>Keep following new output while the scrollbar is held at the bottom of a chat.</li>
+            <li>Continue an interrupted chat when its failed reply arrives after the error.</li>
             <li>Without a local database, usage reports count chats up to 256 MiB and list any they had to leave out.</li>
             <li>Session usage reports no longer warn about a usage log that OpenCode did return.</li>
             <li>Keep expired chats in the recycle bin while they have OpenCode side threads.</li>
