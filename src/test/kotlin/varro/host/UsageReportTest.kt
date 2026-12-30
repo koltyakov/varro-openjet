@@ -105,6 +105,111 @@ class UsageReportTest {
         report(2, healthy = true).let { assertFalse(it.contains("incomplete")); assertFalse(it.contains("Warnings")) }
     }
 
+    /** Sends generated histories over HTTP, so a chat of the largest size is never held in memory. */
+    private fun <T> histories(answer: (path: String) -> Triple<String, Long, String>, use: (varro.server.OpenCodeTransport) -> T): T {
+        val server = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
+        val filler = ByteArray(1024 * 1024) { 'x'.code.toByte() }
+        server.createContext("/") { exchange ->
+            val (before, padding, after) = answer(exchange.requestURI.toString())
+            // A client that stops at its limit closes the connection early.
+            runCatching {
+                if (exchange.requestURI.path.endsWith("/log")) exchange.responseHeaders.add("Content-Type", "text/event-stream")
+                exchange.sendResponseHeaders(200, before.length + padding + after.length)
+                exchange.responseBody.use { body ->
+                    body.write(before.toByteArray())
+                    var left = padding
+                    while (left > 0) { val count = minOf(left, filler.size.toLong()); body.write(filler, 0, count.toInt()); left -= count }
+                    body.write(after.toByteArray())
+                }
+            }
+        }
+        server.start()
+        val url = "http://127.0.0.1:${server.address.port}"
+        val transport = varro.server.OpenCodeTransport({ url }, { "/fixture" }, { varro.server.ServerStatus.Running(url) }, { false }, {}, {})
+        try { return use(transport) } finally { transport.dispose(); server.stop(0) }
+    }
+
+    private fun tooLarge(limit: Long) = "OpenCode response exceeded the $limit-byte safety limit"
+
+    @Test fun `v1 usage counts chats of up to 256 MiB and names larger ones`() {
+        val limit = UsageReport.HISTORY_MAX_BYTES
+        assertEquals(256L * 1024 * 1024, limit)
+        val before = "[{\"info\":${message()},\"parts\":[{\"type\":\"text\",\"text\":\""
+        val after = "\"}]}]"
+        val sizes = mapOf("small" to 1000L, "former" to 16L * 1024 * 1024 + 1, "largest" to limit, "oversized" to limit + 1)
+        histories({ path -> Triple(before, sizes.getValue(path.split('/')[2]) - before.length - after.length, after) }) { transport ->
+            val report = UsageReport(temporary.root.toPath().resolve("missing.db")) { path, options ->
+                if (path.startsWith("/experimental")) OpenCodeResponse(Json.array(sizes.keys.map { Json.obj("id" to it, "title" to it) }))
+                else transport.request("GET", path, options = options)
+            }.build(true, now)
+            assertTrue(report, report.contains("| provider | model | 3 | 504 |"))
+            assertTrue(report, report.contains("**Totals are incomplete.** 1 of 4 sessions could not be read in full."))
+            assertEquals("- oversized: Could not read messages for session oversized: ${tooLarge(limit)}", report.substringAfter("## Warnings").trim())
+        }
+    }
+
+    @Test fun `v2 usage counts chats of up to 256 MiB across all pages`() {
+        val limit = UsageReport.HISTORY_MAX_BYTES
+        val inbox = "{\"data\":[]}"
+        fun page(id: String, next: String?) = Json.obj("data" to listOf(Json.obj("type" to "assistant", "id" to id, "model" to Json.obj("providerID" to "provider", "id" to "model"),
+            "tokens" to message().get("tokens"), "time" to message().get("time"), "content" to listOf(Json.obj("type" to "text", "text" to "@")))) +
+            listOf(Json.obj("type" to "user", "id" to "prompt", "text" to "Hello", "time" to message().get("time"))).filter { next == null },
+            "cursor" to Json.obj("next" to next)).toString().split('@').let { it[0] to it[1] }
+        for (extra in listOf(0L, 1L)) histories({ path ->
+            if (path.contains("/log?")) Triple("data: ${Json.obj("type" to "log.synced", "aggregateID" to "ses_large")}\n\n", 0, "")
+            else if (path.contains("/inbox")) Triple(inbox, 0, "") else {
+                val older = path.contains("cursor=older")
+                val (before, after) = page(if (older) "first" else "second", if (older) null else "older")
+                val size = if (older) limit / 2 + extra else limit / 2 - inbox.length
+                Triple(before, size - before.length - after.length, after)
+            }
+        }) { transport ->
+            val adapter = varro.server.OpenCodeV2Adapter({ method, path, body, options -> transport.request(method, path, body, options) },
+                varro.server.OpenCodeV2SessionState(temporary.newFolder().toPath()))
+            val report = UsageReport(attachOnly = true, apiVersion = { 2 }) { path, options -> when {
+                // Without the session's own totals, an unreadable usage log would also make the report incomplete.
+                path.startsWith("/experimental") -> OpenCodeResponse(Json.array(listOf(Json.obj("id" to "ses_large", "title" to "Large"))))
+                else -> adapter.request("GET", path, null, options)
+            } }.build(true, now)
+            assertEquals(report, extra == 0L, report.contains("| provider | model | 1 | 336 |"))
+            assertEquals(report, extra == 1L, report.contains("**Totals are incomplete.** 1 of 1 sessions could not be read in full."))
+            // Later pages get what earlier ones left, so the message names a smaller remainder.
+            assertEquals(report, extra == 1L, report.contains("- Large: Could not read messages for session ses_large: OpenCode response exceeded the "))
+        }
+    }
+
+    @Test fun `usage records above 16 MiB and malformed histories are reported as missing`() {
+        val report = histories({ path -> when (path.split('/')[2]) {
+            "records" -> Triple("[{\"info\":${message().toString().dropLast(1)},\"n\":[" , 0, "1,".repeat(9 * 1024 * 1024) + "1]}}]")
+            "broken" -> Triple("[{\"info\":", 0, "")
+            "object" -> Triple("{\"unexpected\":true}", 0, "")
+            else -> Triple(Json.array(listOf(Json.obj("info" to message()))).toString(), 0, "")
+        } }) { transport ->
+            UsageReport(temporary.root.toPath().resolve("missing.db")) { path, options ->
+                if (path.startsWith("/experimental")) OpenCodeResponse(Json.array(listOf("records", "broken", "object", "fine").map { Json.obj("id" to it, "title" to it) }))
+                else transport.request("GET", path, options = options)
+            }.build(true, now)
+        }
+        assertTrue(report, report.contains("**Totals are incomplete.** 3 of 4 sessions could not be read in full."))
+        assertTrue(report, report.contains("| provider | model | 1 | 168 |"))
+        val warnings = report.substringAfter("## Warnings")
+        assertTrue(warnings, warnings.contains("- records: Could not read messages for session records: ${tooLarge(UsageReport.USAGE_MAX_BYTES)}"))
+        assertTrue(warnings, warnings.contains("- broken: ") && warnings.contains("- object: ") && !warnings.contains("fine"))
+    }
+
+    @Test fun `cancelling during a large history stops the report`() {
+        val cancelled = java.util.concurrent.atomic.AtomicBoolean()
+        assertThrows(com.intellij.openapi.progress.ProcessCanceledException::class.java) {
+            UsageReport(temporary.root.toPath().resolve("missing.db")) { path, options ->
+                if (path.startsWith("/experimental")) return@UsageReport OpenCodeResponse(Json.array(listOf(Json.obj("id" to "only"))))
+                assertFalse(options.isCancelled())
+                cancelled.set(true)
+                options.checkCancelled()
+                error("The read must stop")
+            }.build(true, now) { if (cancelled.get()) throw com.intellij.openapi.progress.ProcessCanceledException() }
+        }
+    }
+
     @Test fun `session report covers the root and nested sessions depth first`() {
         val requests = mutableListOf<String>()
         fun session(id: String, parent: String? = null, created: Long = 0, title: String = id) = Json.obj(

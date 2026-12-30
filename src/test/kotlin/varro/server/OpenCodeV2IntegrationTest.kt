@@ -751,6 +751,7 @@ class OpenCodeV2IntegrationTest {
             if (OpenCodeCli.compareVersions(version, "2.4.3") >= 0) verifyPrimaryModelRouting(transport, root, providerInputs)
             verifyAskAgent(transport, workspace, providerInputs, version)
             verifySideThreadExpiry(transport, version)
+            verifyLargeUsage(transport)
         } finally {
             streamGate.getAndSet(null)?.countDown()
             transport.dispose()
@@ -1416,6 +1417,29 @@ class OpenCodeV2IntegrationTest {
             assertEquals("Expiry must keep a chat with side threads", 1, trash.list().size())
             assertEquals(id, transport.request("GET", "/session/$id").data.asObjectOrNull().str("id"))
             assertEquals(side, transport.request("GET", "/session/$side").data.asObjectOrNull().str("id"))
+        } finally { transport.request("DELETE", "/session/$id") }
+    }
+
+    /** A chat above the default response limit still counts when its usage is read through the API. */
+    private fun verifyLargeUsage(transport: OpenCodeTransport) {
+        val model = Json.obj("providerID" to "fixture", "modelID" to "fixture")
+        val id = transport.request("POST", "/session", Json.obj("title" to "Large usage fixture")).data.asObjectOrNull().str("id")!!
+        try {
+            transport.request("POST", "/session/$id/prompt_async", Json.obj("model" to model, "parts" to listOf(Json.obj("type" to "text", "text" to "Reply once."))))
+            waitFor("Fixture chat did not answer") { transport.request("GET", "/session/$id/message").data.toString().contains("OpenJet stream verified.") }
+            val tokens = transport.request("GET", "/session/$id/message").data!!.asJsonArray.map { it.asObjectOrNull().obj("info") }
+                .filter { it.str("role") == "assistant" }.sumOf { info -> info.obj("tokens").let { it.long("input")!! + it.long("output")!! + it.long("reasoning")!! +
+                    it.obj("cache").long("read")!! + it.obj("cache").long("write")!! } }
+            assertTrue(tokens > 0)
+            // Pending prompts reach no provider, but belong to the history that the report has to read.
+            val text = "x".repeat(6 * 1024 * 1024)
+            repeat(3) { transport.request("POST", "/session/$id/prompt_async", Json.obj("noReply" to true, "parts" to listOf(Json.obj("type" to "text", "text" to text)))) }
+            assertThrows(OpenCodeResponseTooLargeException::class.java) { transport.request("GET", "/session/$id/message") }
+            val report = varro.host.UsageReport(attachOnly = true, apiVersion = { 2 }) { path, options -> transport.request("GET", path, options = options) }
+                .buildSession(id, null).content
+            assertFalse(report, report.contains("## Warnings"))
+            val total = report.substringAfter("## By model").lines().first { it.startsWith("| **Total**") }.split('|')[4].trim()
+            assertEquals(report, tokens.toString(), total)
         } finally { transport.request("DELETE", "/session/$id") }
     }
 

@@ -1308,10 +1308,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 // --- Server -----------------------------------------------------
                 "server/setup" -> setupServer(payload.str("action"), isCancelled)
                 "server/restart" -> restartServer(payload.bool("force") == true)
-                "server/restart/check" -> if (server.isAttachOnly()) restartServer(false) else broadcast(
-                    "server/restart-blocked",
-                    server.readRestartBlockers().apply { addProperty("checkId", payload.int("checkId") ?: 0) },
-                )
+                "server/restart/check" -> restartCheck.check(payload.int("checkId") ?: 0)
 
                 // --- Persisted state --------------------------------------------
                 "permission-mode/update" -> payload.str("sessionId")?.let {
@@ -1689,17 +1686,23 @@ class VarroProjectService(private val project: Project) : Disposable {
         }
     }
 
-    fun restartServer(force: Boolean) {
+    private val restartCheck = RestartCheck(server::isAttachOnly, server::readRestartBlockers, { restartServer(false) },
+        showBlockers = { broadcast("server/restart-blocked", it) },
+        // The page closes the screen when it learns that the server is running.
+        closeScreen = { broadcast("server/status", lastStatus.get().toJson()) })
+
+    /** Returns false when the server was not restarted and no running chat prevented it. */
+    fun restartServer(force: Boolean): Boolean {
         if (server.isAttachOnly() && server.currentStatus() is ServerStatus.Running) {
             explainAttachOnly("Restarting OpenCode")
-            return
+            return false
         }
         val outcome = try {
             server.restart(force)
         } catch (failure: Exception) {
             log.warn("OpenCode restart failed", failure)
             notify("OpenCode could not be restarted: ${failure.message ?: "unknown error"}", NotificationType.WARNING)
-            return
+            return false
         }
         when (outcome) {
             OpenCodeServer.RestartOutcome.BLOCKED -> broadcast("server/restart-blocked", server.readRestartBlockers())
@@ -1713,6 +1716,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             )
             OpenCodeServer.RestartOutcome.RESTARTED -> Unit
         }
+        return outcome == OpenCodeServer.RestartOutcome.RESTARTED || outcome == OpenCodeServer.RestartOutcome.BLOCKED
     }
 
     fun newSession() {

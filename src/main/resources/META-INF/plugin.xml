@@ -71,7 +71,9 @@
             <li>Keep web access in the Ask agent with OpenCode 2.7.0. Its setting now says that web requests can change remote data.</li>
             <li>Ask before a forced OpenCode restart interrupts running chats.</li>
             <li>Return a chat to Default access when its new permission mode could not be saved completely.</li>
-            <li>List chats that a usage report had to leave out.</li>
+            <li>Restart OpenCode when the last running chat finishes. The restart screen used to keep waiting.</li>
+            <li>Without a local database, usage reports count chats up to 256 MiB and list any they had to leave out.</li>
+            <li>Session usage reports no longer warn about a usage log that OpenCode did return.</li>
             <li>Keep expired chats in the recycle bin while they have OpenCode side threads.</li>
         </ul>
         <h3>0.19.x</h3>

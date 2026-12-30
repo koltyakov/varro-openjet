@@ -1,4 +1,5 @@
 import { fileURLToPath } from 'node:url';
+import solid from '@solidjs/vite-plugin';
 import { defineConfig } from 'vitest/config';
 
 export default defineConfig({
@@ -11,5 +12,10 @@ export default defineConfig({
       replacement: fileURLToPath(new URL('./node_modules/solid-js/dist/solid.dev.js', import.meta.url)),
     }],
   },
-  test: { include: ['src/*.test.ts'], environment: 'node' },
+  test: {
+    projects: [
+      { extends: true, test: { name: 'host', include: ['src/*.test.ts'], environment: 'node' } },
+      { extends: true, plugins: [solid()], test: { name: 'ui', include: ['src/*.test.tsx'], environment: 'jsdom' } },
+    ],
+  },
 });

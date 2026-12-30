@@ -160,7 +160,7 @@ Keep the project open and connected. Varro checks for overdue requests after rec
 
 Open usage reports from the tool-window menu to see prompt counts, tokens, cache usage and assistant duration by provider and model. Duration leaves out paused time and time spent only waiting for you to answer a question. For a single conversation, open the report from the chat context popup. It covers the root session and all nested sessions, grouped by model and session.
 
-If OpenCode's local database can't be read, the report uses the API, which can't return very large chats. The report then says that totals are incomplete and lists those chats under **Warnings**.
+If OpenCode's local database can't be read, the report uses the API and reads up to 256 MiB for each chat. If a chat is larger or can't be read, the report says that totals are incomplete and lists the chat under **Warnings**.
 
 - **Yesterday** covers the previous local calendar day, including daylight-saving transitions.
 - **Input** includes cache writes. Enable **Usage and Limits > Show cache write tokens in usage reports** for a separate column.

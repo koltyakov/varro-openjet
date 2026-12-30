@@ -63,7 +63,7 @@ npm run typecheck
 npm run build
 ```
 
-Host tests cover project storage, editor context, session permission modes, quota events, and native bridge batching. Gradle's `check` also runs TypeScript checking and vendor integrity. Packaging verifies vendor integrity before bundling.
+Host tests cover project storage, editor context, session permission modes, quota events, native bridge batching, and the restart screen. Tests in `.tsx` files render vendored components in jsdom. Gradle's `check` also runs TypeScript checking and vendor integrity. Packaging verifies vendor integrity before bundling.
 
 For Docker build-script changes, run `python3 scripts/test-build.py`. It checks cleanup scope, builder selection, argument forwarding and failure handling with a fake Docker executable. Also run `./scripts/build.sh clean` to verify the image build and Gradle cache-cleanup configuration against Docker.
 

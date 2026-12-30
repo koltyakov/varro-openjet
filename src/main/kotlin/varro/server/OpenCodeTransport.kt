@@ -42,6 +42,8 @@ data class RequestOptions(
     val maxResponseBytes: Long = OpenCodeTransport.RESPONSE_MAX_BYTES,
     /** For message histories: drop attachments and file bodies while reading, and limit what is kept. */
     val maxProjectedHistoryBytes: Long? = null,
+    /** With [maxProjectedHistoryBytes], keep only what usage reports count: no text, and tools only as question times. */
+    val historyUsageOnly: Boolean = false,
     /** Skip directory scoping entirely (global endpoints). */
     val unscoped: Boolean = false,
     /** Override the directory this request is scoped to. */
@@ -534,7 +536,8 @@ class OpenCodeTransport(
                 val read = CompletableFuture.supplyAsync({
                     if (options.maxProjectedHistoryBytes == null || response.statusCode() !in 200..299)
                         readBounded(stream, options.maxResponseBytes, options.onResponseBytes)
-                    else HistoryProjection.read(BoundedStream(stream, options.maxResponseBytes, options.onResponseBytes), options.maxProjectedHistoryBytes)
+                    else HistoryProjection.read(BoundedStream(stream, options.maxResponseBytes, options.onResponseBytes),
+                        options.maxProjectedHistoryBytes, options.historyUsageOnly)
                 }, bodyExecutor)
                 inFlight.add(read)
                 try {
@@ -556,7 +559,11 @@ class OpenCodeTransport(
         checkActive()
         // Loaded locations are keyed by OpenCode's spelling; merging two would hide one.
         val rawPaths = options.nativePaths || path.substringBefore('?') == LOADED_LOCATIONS_PATH
-        val data = Json.parseOrNull(text).let { if (rawPaths) it else pathAliases.fromServer(it) }
+        // A finished event log, such as a session's usage log, is text that the caller parses.
+        val isEventLog = response.statusCode() in 200..299 &&
+            response.headers().firstValue("content-type").orElse("").startsWith("text/event-stream")
+        val data = if (isEventLog) com.google.gson.JsonPrimitive(text)
+            else Json.parseOrNull(text).let { if (rawPaths) it else pathAliases.fromServer(it) }
 
         if (response.statusCode() !in 200..299) {
             throw OpenCodeRequestException(

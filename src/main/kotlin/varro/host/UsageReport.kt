@@ -111,11 +111,16 @@ class UsageReport(
     ) {
         checkCancelled()
         val messages = try {
-            val data = request("/session/${encode(id)}/message", RequestOptions(directory = session.str("directory"), keepCompactionUsage = apiVersion() == 2)).data
+            val data = request("/session/${encode(id)}/message", RequestOptions(directory = session.str("directory"),
+                keepCompactionUsage = apiVersion() == 2, maxResponseBytes = HISTORY_MAX_BYTES, maxProjectedHistoryBytes = USAGE_MAX_BYTES,
+                historyUsageOnly = true, timeoutMs = HISTORY_TIMEOUT_MS, isCancelled = {
+                    try { checkCancelled(); false } catch (_: com.intellij.openapi.progress.ProcessCanceledException) { true }
+                })).data
             data.asArrayOrNull() ?: data.asObjectOrNull().arr("data") ?: error("Malformed message history")
         } catch (failure: com.intellij.openapi.progress.ProcessCanceledException) {
             throw failure
         } catch (failure: Exception) {
+            checkCancelled()
             warn("Could not read messages for session $id", failure, true)
             return
         }
@@ -416,6 +421,11 @@ class UsageReport(
             }
         }
         private const val DAY = 86_400_000L
+        /** What one chat may send in total, and what stays in memory once message bodies are dropped. */
+        internal const val HISTORY_MAX_BYTES = 256L * 1024 * 1024
+        internal const val USAGE_MAX_BYTES = 16L * 1024 * 1024
+        /** Covers every page of a chat, so the default of a single request is too short. */
+        private const val HISTORY_TIMEOUT_MS = 120_000L
         private const val MAX_API_SESSIONS = 250
         private const val SESSION_TREE_MAX_DEPTH = 64
         private fun encode(value: String) = URLEncoder.encode(value, Charsets.UTF_8)
