@@ -794,6 +794,21 @@ class OpenCodeV2Test {
         assertThrows(OpenCodeResponseTooLargeException::class.java) { native.request("GET", "/session/ses_test/message", null, RequestOptions(maxResponseBytes = 8)) }
     }
 
+    @Test fun `projected histories share one wire limit across pages and limit what is kept`() {
+        val limits = mutableListOf<Long>()
+        val native = OpenCodeV2Adapter({ _, path, _, options ->
+            limits.add(options.maxResponseBytes)
+            options.onResponseBytes?.invoke(100)
+            OpenCodeResponse(if (path.endsWith("inbox")) Json.obj("data" to emptyList<Any>()) else Json.obj("data" to listOf(Json.obj("id" to "msg_${limits.size}",
+                "type" to "user", "text" to "hi")), "cursor" to Json.obj("next" to "page-${limits.size}".takeIf { limits.size < 3 })))
+        }, OpenCodeV2SessionState(temporary.newFolder().toPath()))
+        fun read(kept: Long) = native.request("GET", "/session/ses_test/message", null, RequestOptions(maxResponseBytes = 1000, maxProjectedHistoryBytes = kept))
+        assertEquals(2, read(1000).data.asArrayOrNull()!!.size())
+        assertEquals(listOf(1000L, 900L, 800L), limits)
+        limits.clear()
+        assertThrows(OpenCodeResponseTooLargeException::class.java) { read(80) }
+    }
+
     @Test fun `interruption events record cancellation before idle without duplicating durable sequence`() {
         val projected = OpenCodeV2Events.project(Json.obj("id" to "evt_interrupted", "type" to "session.execution.interrupted",
             "created" to 10, "durable" to Json.obj("seq" to 7), "data" to Json.obj("sessionID" to "ses_test")), Json.obj())

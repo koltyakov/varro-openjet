@@ -35,7 +35,9 @@ import editPencilIcon from 'iconoir/icons/edit-pencil.svg';
 import emptyPageIcon from 'iconoir/icons/empty-page.svg';
 import expandIcon from 'iconoir/icons/expand.svg';
 import eyeIcon from 'iconoir/icons/eye.svg';
+import fastArrowUpIcon from 'iconoir/icons/fast-arrow-up.svg';
 import fingerprintCircleIcon from 'iconoir/icons/fingerprint-circle.svg';
+import flashIcon from 'iconoir/icons/flash.svg';
 import flashSolidIcon from 'iconoir/icons/flash-solid.svg';
 import folderIcon from 'iconoir/icons/folder.svg';
 import folderPlusIcon from 'iconoir/icons/folder-plus.svg';
@@ -58,6 +60,7 @@ import messageTextIcon from 'iconoir/icons/message-text.svg';
 import microphoneIcon from 'iconoir/icons/microphone.svg';
 import microphoneSpeakingSolidIcon from 'iconoir/icons/microphone-speaking-solid.svg';
 import minusIcon from 'iconoir/icons/minus.svg';
+import multiplePagesEmptyIcon from 'iconoir/icons/multiple-pages-empty.svg';
 import navArrowDownIcon from 'iconoir/icons/nav-arrow-down.svg';
 import navArrowLeftIcon from 'iconoir/icons/nav-arrow-left.svg';
 import navArrowRightIcon from 'iconoir/icons/nav-arrow-right.svg';
@@ -87,7 +90,9 @@ import transitionUpIcon from 'iconoir/icons/transition-up.svg';
 import transitionUpSolidIcon from 'iconoir/icons/transition-up-solid.svg';
 import trashIcon from 'iconoir/icons/trash.svg';
 import triangleFlagIcon from 'iconoir/icons/triangle-flag.svg';
+import triangleIcon from 'iconoir/icons/triangle.svg';
 import redoIcon from 'iconoir/icons/redo.svg';
+import refreshIcon from 'iconoir/icons/refresh.svg';
 import undoIcon from 'iconoir/icons/undo.svg';
 import warningCircleIcon from 'iconoir/icons/warning-circle.svg';
 import warningCircleSolidIcon from 'iconoir/icons/warning-circle-solid.svg';
@@ -110,6 +115,7 @@ export {
   dollarIcon,
   infoCircleIcon,
   fingerprintCircleIcon,
+  flashIcon,
   flashSolidIcon,
   archiveIcon,
   appNotificationIcon,
@@ -144,6 +150,7 @@ export {
   emptyPageIcon,
   expandIcon,
   eyeIcon,
+  fastArrowUpIcon,
   folderIcon,
   folderPlusIcon,
   folderSettingsIcon,
@@ -164,6 +171,7 @@ export {
   microphoneIcon,
   microphoneSpeakingSolidIcon,
   minusIcon,
+  multiplePagesEmptyIcon,
   navArrowDownIcon,
   navArrowLeftIcon,
   navArrowRightIcon,
@@ -193,7 +201,9 @@ export {
   transitionUpSolidIcon,
   trashIcon,
   triangleFlagIcon,
+  triangleIcon,
   redoIcon,
+  refreshIcon,
   undoIcon,
   warningCircleIcon,
   warningCircleSolidIcon,

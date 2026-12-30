@@ -1,11 +1,13 @@
 package varro.actions
 
+import com.intellij.openapi.actionSystem.ActionPlaces
 import com.intellij.openapi.actionSystem.ActionUpdateThread
 import com.intellij.openapi.actionSystem.AnAction
 import com.intellij.openapi.actionSystem.AnActionEvent
 import com.intellij.openapi.actionSystem.CommonDataKeys
 import com.intellij.openapi.actionSystem.IdeActions
 import com.intellij.openapi.actionSystem.KeyboardShortcut
+import com.intellij.openapi.actionSystem.PlatformCoreDataKeys
 import com.intellij.openapi.actionSystem.Shortcut
 import com.intellij.openapi.actionSystem.ShortcutSet
 import com.intellij.openapi.keymap.KeymapManager
@@ -42,6 +44,23 @@ abstract class VarroAction : AnAction(), DumbAware {
 class FocusChatAction : VarroAction() {
     override fun perform(project: Project, service: VarroProjectService, event: AnActionEvent) =
         service.focusInput()
+}
+
+/**
+ * `varro.chat.toggleDictation`. The IDE uses the same keys for Extract Method on Windows and Linux, so
+ * the shortcut applies only while a chat has focus. Menus and Find Action always offer it.
+ */
+class ToggleDictationAction : VarroAction() {
+    override fun perform(project: Project, service: VarroProjectService, event: AnActionEvent) = service.toggleDictation()
+
+    override fun update(event: AnActionEvent) {
+        event.presentation.isEnabled = event.project != null &&
+            (event.place != ActionPlaces.KEYBOARD_SHORTCUT || event.project
+                ?.getServiceIfCreated(VarroProjectService::class.java)
+                ?.isChatComponent(event.getData(PlatformCoreDataKeys.CONTEXT_COMPONENT)) == true)
+    }
+
+    override fun getActionUpdateThread() = ActionUpdateThread.EDT
 }
 
 /** `varro.chat.newSession` */

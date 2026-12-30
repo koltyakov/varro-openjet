@@ -171,7 +171,9 @@ class PermissionJudge(
         private val BUILT_INS = SAFE + setOf("edit", "bash", "shell", "task", "external_directory", "webfetch",
             "websearch", "doom_loop", "skill", "apply_patch", "patch", "write", "subagent", "execute",
             "generate_image", "generate_video", "artifact_publish", "browser", "machine_forward", "request_secret",
-            "opencode_list_mcp_events", "opencode_list_mcp_resources", "opencode_read_mcp_resource", "opencode_watch_mcp_event")
+            "opencode_list_mcp_events", "opencode_list_mcp_resources", "opencode_read_mcp_resource", "opencode_watch_mcp_event",
+            "opencode_api", "opencode_session_create", "opencode_session_interrupt", "opencode_session_move",
+            "opencode_session_prompt", "opencode_session_rename", "handoff")
         fun ask(reason: String) = Json.obj("decision" to "ask", "reason" to reason)
         fun parseDecision(response: JsonElement?): JsonObject {
             val record = response.asObjectOrNull()
@@ -194,6 +196,11 @@ class PermissionJudge(
             Allow clearly non-destructive local coding work, inspection, tests and builds. Unknown tools require clear action details.
             Ask for destructive commands, deletion, secrets or auth changes, publishing, installs with scripts, git commit/push/reset/rebase,
             external directory access, private network targets, credential-bearing URLs, or unclear scope.
+            `webfetch` retrieves a URL. A method other than GET or HEAD sends data, so ask.
+            `opencode_api` calls the OpenCode server API, and `opencode_session_*` acts on OpenCode sessions. GET requests that only read
+            session, project, or catalog state may qualify. Ask for anything that creates, prompts, changes, moves, interrupts, or deletes
+            sessions, projects, worktrees, automations, or jobs: another session can have broader permissions than this one.
+            Long request bodies are cut off, so details can be missing.
             Prior always approvals may cover materially similar or narrower non-destructive actions. Once approvals are not standing authorization.
             ${PermissionReviewPolicy.PRIOR_DECISIONS}
             Reject only when ${PermissionReviewPolicy.RETRY_CONDITION}. Never broaden prior approval scope.

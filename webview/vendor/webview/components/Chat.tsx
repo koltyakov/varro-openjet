@@ -7,12 +7,18 @@ import {
   createMemo,
   untrack,
 } from 'solid-js';
+import { Portal } from '@solidjs/web';
+import { createSlowApiRequests, reportConnection } from '../lib/connection-report';
+import { hasExpandedDiffOverlay } from '../lib/diff-overlay-state';
+import { hasOpenModal, modalFocus } from '../lib/modal-focus';
 import { preparingPrompt } from '../lib/prompt-admission';
 import {
   connectionInitialized,
   currentDraftKey,
+  readLatestDraftText,
   getVisibleProviders,
   desktopSessionPaneSide,
+  setDesktopSessionPaneSide,
   state,
   showSessionPicker,
   setPersistentShowSessionPicker as setShowSessionPicker,
@@ -43,6 +49,8 @@ import { closeSettingsPanels, leaveSettingsPanel } from '../lib/settings-panels'
 import { selectSession, deleteSessionImmediately, refreshRoutingState } from '../hooks/useOpenCode';
 import { normalizeSessionTitle } from '../../shared/session-title';
 import { ChatWorkspace } from './chat/ChatWorkspace';
+import { openSessionAsEditor, openSessionInSidebar } from './chat/SessionActionsMenu';
+import { hasComposerAttachments } from './chat-input/interrupted-sends';
 import { ConnectionSetup, type ConnectionChoice } from './ConnectionSetup';
 import { createProviderSetupPrompt } from './chat/provider-setup-prompt';
 import { ralphStore } from '../lib/stores/ralph-store';
@@ -72,6 +80,13 @@ import {
   shouldShowSessionHeaderBadge,
 } from './chat/SessionListView';
 import {
+  compactSlowRequests,
+  NO_CONNECTION_REPORT,
+  type ConnectionNoticeKind,
+  type ConnectionReport,
+  type SlowRequest,
+} from '../../shared/connection-notices';
+import {
   type SessionListFilter,
   EMPTY_SESSION_HISTORY,
   canNavigateSessionHistory,
@@ -82,12 +97,7 @@ import {
   type SessionHistoryState,
   type SessionHistoryView,
 } from '../lib/session-history';
-import {
-  onMessage,
-  onSlowApiRequestsChange,
-  postMessage,
-  type SlowApiRequest,
-} from '../lib/bridge';
+import { onMessage, postMessage } from '../lib/bridge';
 import { compareSessionsForDisplay } from '../lib/session-order';
 import {
   consumeProviderConnectionRequest,
@@ -106,7 +116,11 @@ import { isFunction } from '../lib/runtime-values';
 import { asRecord, isString } from '../../shared/type-utils';
 import { ProviderConnectionDialog } from './ProviderConnectionDialog';
 import { BackgroundProcessDialog } from './BackgroundProcessDialog';
-import { discardSideQuestions, staleSideQuestions, toggleSideQuestion } from './chat/side-question';
+import {
+  discardSideQuestions,
+  sideQuestionChanges,
+  toggleSideQuestion,
+} from './chat/side-question';
 import { backgroundProcessView, closeBackgroundProcessView } from '../lib/background-process-view';
 import {
   clearSubagentSessionsRequest,
@@ -135,14 +149,11 @@ type PublishedUnreadState = {
 };
 
 const DESKTOP_SESSION_LAYOUT_MEDIA_QUERY = '(min-width: 1400px)';
+const NEXT_SESSION_PANE_SIDE = { right: 'left', left: 'hidden', hidden: 'right' } as const;
 const RECONNECT_BANNER_SHOW_DELAY_MS = 10_000;
 const RECONNECT_BANNER_MIN_VISIBLE_MS = 2000;
 const EMPTY_SESSION_DELETE_DELAY_MS = 0;
 const SESSION_LIST_CLOCK_INTERVAL_MS = 60_000;
-
-function isDesktopSessionPaneRight() {
-  return desktopSessionPaneSide() === 'right';
-}
 
 function isDirectlyRunningSession(session: Session, compactingSessionIds: ReadonlySet<string>) {
   return (
@@ -213,13 +224,16 @@ export function Chat(props: { firstConnection?: boolean } = {}) {
     }
   );
   onCleanup(closeBackgroundProcessView);
-  createEffect(staleSideQuestions, (stale) => {
+  createEffect(sideQuestionChanges, ({ stale, reconnected, url }) => {
+    if (url) for (const view of reconnected) view.serverURL = url;
     if (stale.length) discardSideQuestions((view) => stale.includes(view));
   });
   onCleanup(() => discardSideQuestions());
   const [subagentParentId, setSubagentParentId] = createSignal<string | null>(null);
   const [sidebarSubagentParentId, setSidebarSubagentParentId] = createSignal<string | null>(null);
-  const [isDesktopSessionLayout, setIsDesktopSessionLayout] = createSignal(false);
+  const [isWideLayout, setIsWideLayout] = createSignal(false);
+  const showDesktopSessionPane = () => !isEditorSurface && desktopSessionPaneSide() !== 'hidden';
+  const isDesktopSessionLayout = () => isWideLayout() && showDesktopSessionPane();
   const [showReconnectBanner, setShowReconnectBanner] = createSignal(false);
   const hasModel = (provider: Provider) =>
     Object.values(provider.models).some((model) => model.enabled !== false);
@@ -270,10 +284,32 @@ export function Chat(props: { firstConnection?: boolean } = {}) {
     if (value === 'chatgpt') requestProviderConnection('openai', 'chatgpt-browser');
     else requestProviderConnection();
   };
-  // Child cleanups that abort a slow request update this list synchronously.
-  const [slowApiRequests, setSlowApiRequests] = createSignal<readonly SlowApiRequest[]>([], {
-    ownedWrite: true,
-  });
+  const slowApiRequests = createSlowApiRequests();
+  // A visible sidebar shows connection trouble for every view, so editor tabs do not repeat it.
+  const isNoticeShownInSidebar = () => isEditorSurface && state.connectionNotices.shownInSidebar;
+  const canShowNotice = (kind: ConnectionNoticeKind) =>
+    !isNoticeShownInSidebar() && !state.connectionNotices.dismissed.includes(kind);
+  const visibleSlowRequests = createMemo((): readonly SlowRequest[] =>
+    canShowNotice('slow') ? [...slowApiRequests(), ...state.connectionNotices.slowRequests] : []
+  );
+  // Connection setup replaces the chat. Settings panels, modals and expanded diffs cover notices.
+  const canShowNotices = () =>
+    !showSetup() &&
+    !showModels() &&
+    !showPermissionSettings() &&
+    !showSkillSettings() &&
+    !showMcpSettings() &&
+    !hasOpenModal() &&
+    !hasExpandedDiffOverlay();
+  createEffect(
+    (): ConnectionReport => ({
+      canShow: canShowNotices(),
+      reconnecting: showReconnectBanner(),
+      slowRequests: compactSlowRequests(slowApiRequests()),
+    }),
+    reportConnection
+  );
+  onCleanup(() => reportConnection(NO_CONNECTION_REPORT));
   const [sessionListNow, setSessionListNow] = createSignal(Date.now());
   const pendingBackgroundIds = createPendingBackgroundSessionIds(() => state.sessionStatus);
   const rawSessionIndicators = createMemo(() =>
@@ -428,6 +464,11 @@ export function Chat(props: { firstConnection?: boolean } = {}) {
     const sessionId = state.activeSessionId;
     return sessionId ? sessionsById().get(sessionId) || null : null;
   });
+  const [confirmReturnId, setConfirmReturnId] = createSignal<string | null>(null);
+  const cancelReturn = () => {
+    setConfirmReturnId(null);
+  };
+  createEffect(() => state.pendingSessionSelectionId ?? state.activeSessionId, cancelReturn);
   const [sessionHistory, setSessionHistory] =
     createSignal<SessionHistoryState>(EMPTY_SESSION_HISTORY);
   const forgetSessionHistoryEntries = (sessionIds: Iterable<string>) => {
@@ -452,11 +493,12 @@ export function Chat(props: { firstConnection?: boolean } = {}) {
   const isEventStreamDegraded = createMemo(
     () => state.serverStatus.state === 'running' && state.serverStatus.eventStream === 'degraded'
   );
-  const shouldRenderWorkspace = () =>
-    isEditorSurface || !showSessionPicker() || isDesktopSessionLayout();
+  // With the pane hidden, Back to sessions opens the same standalone list as a narrow view.
+  const canShowSessionListView = () => !isEditorSurface && !isDesktopSessionLayout();
+  const shouldRenderWorkspace = () => !showSessionPicker() || !canShowSessionListView();
   // An open list here only filters the sidebar, so sends still target the visible chat.
   createEffect(
-    () => isEditorSurface || isDesktopSessionLayout(),
+    () => !canShowSessionListView(),
     (covered) => setSessionListCovered(covered)
   );
   // A resize covers the list composer without closing it. Keep its pick local to this draft.
@@ -483,8 +525,6 @@ export function Chat(props: { firstConnection?: boolean } = {}) {
       }),
     { defer: true }
   );
-  // Only the narrow sidebar shows the session list in place of the chat.
-  const canShowSessionListView = () => !isEditorSurface && !isDesktopSessionLayout();
   const sessionHistoryView = createMemo((): SessionHistoryView => {
     if (!shouldRenderWorkspace()) {
       return { type: 'list', filter: sessionFilter(), subagentParentId: subagentParentId() };
@@ -633,23 +673,12 @@ export function Chat(props: { firstConnection?: boolean } = {}) {
 
     const mediaQuery = window.matchMedia(DESKTOP_SESSION_LAYOUT_MEDIA_QUERY);
     const handleChange = (event: MediaQueryListEvent) => {
-      setIsDesktopSessionLayout(event.matches);
+      setIsWideLayout(event.matches);
     };
 
-    setIsDesktopSessionLayout(mediaQuery.matches);
+    setIsWideLayout(mediaQuery.matches);
     mediaQuery.addEventListener('change', handleChange);
     cleanups.push(() => mediaQuery.removeEventListener('change', handleChange));
-
-    return () => {
-      for (const cleanup of cleanups.toReversed()) cleanup();
-    };
-  });
-
-  onSettled(() => {
-    const cleanups: Array<() => void> = [];
-
-    const unsubscribe = onSlowApiRequestsChange(setSlowApiRequests);
-    cleanups.push(unsubscribe);
 
     return () => {
       for (const cleanup of cleanups.toReversed()) cleanup();
@@ -667,16 +696,18 @@ export function Chat(props: { firstConnection?: boolean } = {}) {
     };
   });
 
+  const showReconnectBannerNow = () => {
+    clearReconnectBannerShowTimer();
+    reconnectBannerVisibleSince = Date.now();
+    setShowReconnectBanner(true);
+  };
+
   createEffect(isEventStreamDegraded, (isDegraded) => {
     if (isDegraded) {
       clearReconnectBannerHideTimer();
       if (untrack(showReconnectBanner) || reconnectBannerShowTimer != null) return;
 
-      reconnectBannerShowTimer = setTimeout(() => {
-        reconnectBannerShowTimer = undefined;
-        reconnectBannerVisibleSince = Date.now();
-        setShowReconnectBanner(true);
-      }, RECONNECT_BANNER_SHOW_DELAY_MS);
+      reconnectBannerShowTimer = setTimeout(showReconnectBannerNow, RECONNECT_BANNER_SHOW_DELAY_MS);
       return;
     }
 
@@ -698,6 +729,15 @@ export function Chat(props: { firstConnection?: boolean } = {}) {
       if (!isEventStreamDegraded()) setShowReconnectBanner(false);
     }, remainingVisibleMs);
   });
+
+  // Another view already waited out the delay. Keep the notice here until the stream recovers,
+  // even if that view closes first.
+  createEffect(
+    () => isEventStreamDegraded() && state.connectionNotices.reconnecting,
+    (isTakenOver) => {
+      if (isTakenOver && !untrack(showReconnectBanner)) showReconnectBannerNow();
+    }
+  );
 
   createEffect(
     () => state.activeSessionId,
@@ -1023,26 +1063,64 @@ export function Chat(props: { firstConnection?: boolean } = {}) {
       event.preventDefault();
       navigateHistory(direction);
     };
-    const escapeFrames = new Set<number>();
-    const handleKeydown = (event: KeyboardEvent) => {
-      if (event.defaultPrevented || event.altKey) return;
-      if (event.ctrlKey !== event.metaKey && (event.key === '/' || event.key === '?')) {
-        if (
-          event.isComposing ||
-          event.repeat ||
-          !shouldRenderWorkspace() ||
-          showSetup() ||
-          showModels() ||
-          showPermissionSettings() ||
-          showSkillSettings() ||
-          showMcpSettings() ||
-          document.querySelector('[aria-modal="true"]') ||
-          (event.target instanceof Element && event.target.closest('.chat-session-sidebar'))
-        )
-          return;
+    const isMac = /Macintosh|Mac OS X/.test(navigator.userAgent);
+    const handleChatShortcut = (event: KeyboardEvent) => {
+      const key = event.key.toLowerCase();
+      const sideQuestion = key === '/' || key === '?';
+      if (!sideQuestion && key !== 'l' && key !== 'e') return;
+      if (
+        event.isComposing ||
+        event.repeat ||
+        (key !== 'l' && !shouldRenderWorkspace()) ||
+        showSetup() ||
+        showModels() ||
+        showPermissionSettings() ||
+        showSkillSettings() ||
+        showMcpSettings() ||
+        document.querySelector('[aria-modal="true"]')
+      )
+        return;
+      const target = event.target instanceof Element ? event.target : null;
+      if (key !== 'l' && target?.closest('.chat-session-sidebar')) return;
+      if (sideQuestion) {
         if (toggleSideQuestion()) event.preventDefault();
         return;
       }
+      // Keep macOS Ctrl+E available for moving the caret to the end of the line.
+      if (
+        event.shiftKey ||
+        event.metaKey !== isMac ||
+        target?.closest('input, textarea, select, [role="dialog"], [role="menu"]')
+      )
+        return;
+      if (key === 'l') {
+        if (isEditorSurface || !isWideLayout()) return;
+        event.preventDefault();
+        const side = NEXT_SESSION_PANE_SIDE[desktopSessionPaneSide()];
+        // A picker filtering the embedded list must not replace the chat when the pane disappears.
+        if (side === 'hidden' && showSessionPicker()) setShowSessionPicker(false);
+        setDesktopSessionPaneSide(side);
+        postMessage({ type: 'config/update', payload: { desktopSessionPaneSide: side } });
+        return;
+      }
+      const session = activeSession();
+      if (!session || state.pendingSessionSelectionId) return;
+      if (isEditorSurface) {
+        // Closing the tab drops its draft. The sidebar has a separate composer.
+        if (readLatestDraftText() || hasComposerAttachments()) {
+          event.preventDefault();
+          setConfirmReturnId(session.id);
+        } else if (openSessionInSidebar(session)) event.preventDefault();
+        return;
+      }
+      if (!openSessionAsEditor(session)) return;
+      event.preventDefault();
+      setShowSessionPicker(true);
+    };
+    const escapeFrames = new Set<number>();
+    const handleKeydown = (event: KeyboardEvent) => {
+      if (event.defaultPrevented || event.altKey) return;
+      if (event.ctrlKey !== event.metaKey) return handleChatShortcut(event);
       if (event.key !== 'Escape' || event.ctrlKey || event.metaKey || event.shiftKey) return;
 
       // Native key dispatch can run microtasks between window listeners. Wait
@@ -1288,18 +1366,18 @@ export function Chat(props: { firstConnection?: boolean } = {}) {
         <ChatWorkspace
           rawSessionIndicators={rawSessionIndicators()}
           shouldRenderWorkspace={shouldRenderWorkspace()}
-          isDesktopSessionPaneRight={isDesktopSessionPaneRight()}
-          showDesktopSessionPane={!isEditorSurface}
+          isDesktopSessionPaneRight={desktopSessionPaneSide() === 'right'}
+          showDesktopSessionPane={showDesktopSessionPane()}
           showSessionHeader={!isEditorSurface}
           showSessionPicker={isEditorSurface ? false : showSessionPicker()}
           showModels={showModels()}
           showPermissionSettings={showPermissionSettings()}
           showSkillSettings={showSkillSettings()}
           showMcpSettings={showMcpSettings()}
-          showReconnectBanner={showReconnectBanner()}
+          showReconnectBanner={showReconnectBanner() && canShowNotice('reconnecting')}
           showProviderSetupBanner={showProviderSetupBanner()}
           onConnectProvider={openProviderSetup}
-          slowApiRequests={slowApiRequests()}
+          slowRequests={visibleSlowRequests()}
           sessionFilter={sessionFilter()}
           subagentParentId={subagentParentId()}
           sidebarSubagentParentId={sidebarSubagentParentId()}
@@ -1331,8 +1409,10 @@ export function Chat(props: { firstConnection?: boolean } = {}) {
           activeTitle={activeTitle()}
           activeBackTitle={activeBackTitle()}
           showDesktopBackButton={
-            isDesktopSessionLayout() &&
-            (!!activeSession()?.parentID || !!getDirectSessionReturnId(state.activeSessionId))
+            isWideLayout() &&
+            (!showDesktopSessionPane() ||
+              !!activeSession()?.parentID ||
+              !!getDirectSessionReturnId(state.activeSessionId))
           }
           activeSubagentRootId={activeSubagentCount() > 0 ? activeSubagentRootId() : null}
           activeSubagentCount={activeSubagentCount()}
@@ -1358,6 +1438,61 @@ export function Chat(props: { firstConnection?: boolean } = {}) {
           onCommandFromPicker={() => setShowSessionPicker(false)}
           onCreateSession={startNewChatDraft}
         />
+      </Show>
+      <Show when={confirmReturnId()}>
+        <Portal>
+          <div
+            class="provider-connect-overlay"
+            onKeyDown={(event) => {
+              if (event.key !== 'Escape') return;
+              event.preventDefault();
+              event.stopPropagation();
+              cancelReturn();
+            }}
+          >
+            <div
+              ref={modalFocus()}
+              class="provider-connect-dialog editor-draft-dialog"
+              role="alertdialog"
+              aria-modal="true"
+              aria-labelledby="editor-draft-title"
+              aria-describedby="editor-draft-message"
+            >
+              <div class="provider-connect-header">
+                <div id="editor-draft-title" class="provider-connect-title">
+                  Move chat to sidebar?
+                </div>
+              </div>
+              <div class="provider-connect-body">
+                <p id="editor-draft-message">
+                  Closing this tab will discard its unsent draft and attachments. Your sidebar draft
+                  will stay intact.
+                </p>
+                <div class="provider-connect-actions">
+                  <button type="button" class="provider-connect-primary" onClick={cancelReturn}>
+                    Keep editing
+                  </button>
+                  <button
+                    type="button"
+                    class="provider-connect-secondary"
+                    onClick={() => {
+                      const session = activeSession();
+                      if (
+                        session &&
+                        session.id === confirmReturnId() &&
+                        !state.pendingSessionSelectionId
+                      )
+                        openSessionInSidebar(session);
+                      cancelReturn();
+                    }}
+                  >
+                    Discard draft and move
+                  </button>
+                </div>
+              </div>
+            </div>
+          </div>
+        </Portal>
       </Show>
       <Show when={backgroundProcessView()} keyed>
         {(view) => (

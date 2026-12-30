@@ -98,6 +98,20 @@ class SessionTransfers(
         }.mapNotNull { project(it, scope, verify = false) }
     }
 
+    data class OriginLink(val directory: String, val hidden: Boolean)
+
+    /** Where a chat that left [origin] is now. A child follows the nearest retained move in its [lineage]. */
+    @Synchronized fun findOriginLink(origin: String, lineage: List<String>): OriginLink? {
+        for (id in lineage) {
+            val entry = entries[key(serverUrl(), id)] ?: continue
+            if (entry.arr("origins")?.strings().orEmpty().none { WorkspacePaths.isSame(it, origin) }) continue
+            val directory = entry.obj("session").str("directory") ?: return null
+            if (WorkspacePaths.isSame(directory, origin)) return null
+            return OriginLink(directory, entry.arr("hiddenOrigins")?.strings().orEmpty().any { WorkspacePaths.isSame(it, origin) })
+        }
+        return null
+    }
+
     /**
      * Verification may read the server, so it runs outside the monitor: event routing and
      * notifications read [list] without waiting on it. Entries are replaced, never mutated.

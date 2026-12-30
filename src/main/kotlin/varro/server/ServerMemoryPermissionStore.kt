@@ -37,6 +37,19 @@ internal class ServerMemoryPermissionStore(
         if (rules.any { !legacy(it) }) save()
     }
 
+    /** Follows approvals that the server now lists under [projectID]. OpenCode can give a repository a new project ID. */
+    @Synchronized fun move(server: String, ids: Set<String>, projectID: String) {
+        val moved = entries.filterValues { it.str("server") == server && it.obj("rule").str("projectID") != projectID &&
+            !legacy(it.obj("rule")!!) && it.obj("rule").str("id") in ids }
+        if (moved.isEmpty()) return
+        moved.forEach { (key, entry) ->
+            entries.remove(key)
+            val rule = entry.obj("rule")!!.deepCopy().apply { addProperty("projectID", projectID) }
+            entries[key(server, rule)] = Json.obj("server" to server, "rule" to rule)
+        }
+        save()
+    }
+
     @Synchronized fun forget(server: String, rule: JsonObject) {
         if (entries.remove(key(server, rule)) != null && !legacy(rule)) save()
     }

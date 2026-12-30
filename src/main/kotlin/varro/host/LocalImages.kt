@@ -16,7 +16,7 @@ import java.util.Base64
 import java.util.concurrent.CancellationException
 
 /**
- * Workspace-authorized raster images, plus the user's own files in temporary folders where agents
+ * Workspace-authorized images, plus the user's own files in temporary folders where agents
  * save screenshots and scratch output. No browser file URLs or ambient network requests.
  */
 internal class LocalImages(
@@ -65,7 +65,10 @@ internal class LocalImages(
         check()
         val bytes = readFile(path, ::check)
         check()
-        val format = format(bytes) ?: error("Only raster images are supported")
+        val format = format(bytes) ?: return Json.obj(
+            "url" to (SvgImages.dataUrl(bytes) ?: error("Local file is not a supported image")),
+            "path" to path.toString(), "mime" to "image/svg+xml",
+        )
         val original = "data:image/$format;base64," + Base64.getEncoder().encodeToString(bytes)
         val url = if (record.bool("original") == true) original else {
             val key = "local:" + Base64.getEncoder().encodeToString(MessageDigest.getInstance("SHA-256").digest(bytes))

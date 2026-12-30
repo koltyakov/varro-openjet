@@ -135,6 +135,50 @@ class UsageReportTest {
         assertTrue(report(true).contains("| provider | model | 1 | 168 | 1s |"))
     }
 
+    @Test fun `v2 session report attributes completed compactions once with or without retained events`() {
+        fun tokens(scale: Int = 1, input: Int = 10 * scale) = Json.obj("input" to input, "output" to 5 * scale, "reasoning" to 2 * scale,
+            "cache" to Json.obj("read" to 3 * scale, "write" to scale))
+        val model = Json.obj("providerID" to "provider", "id" to "chat")
+        fun summary(id: String, vararg changes: Pair<String, Any?>) = Json.obj("type" to "compaction", "id" to id, "reason" to "auto", "status" to "completed",
+            "time" to Json.obj("created" to now), "summary" to "Private summary", "model" to model, "tokens" to tokens(), *changes)
+        val history = listOf(
+            Json.obj("id" to "prompt", "type" to "user", "text" to "Hello", "time" to Json.obj("created" to now - 2000)),
+            Json.obj("type" to "assistant", "id" to "reply", "agent" to "build", "model" to model, "tokens" to tokens(), "content" to emptyList<Any>(),
+                "time" to Json.obj("created" to now - 2000, "completed" to now)),
+            Json.obj("id" to "switch", "type" to "model-switched", "model" to Json.obj("providerID" to "other", "id" to "current"), "time" to Json.obj("created" to now)),
+            summary("msg_summary"), summary("msg_summary"),
+            summary("manual", "reason" to "manual", "model" to Json.obj("providerID" to "other", "id" to "summary"), "tokens" to tokens(2)),
+            summary("missing", "model" to null), summary("running", "status" to "running"),
+            summary("failed", "status" to "failed", "error" to Json.obj("message" to "failed")),
+            summary("msg_fork_42"), summary("stale", "tokens" to tokens(input = 11)),
+        )
+        val adapter = varro.server.OpenCodeV2Adapter({ _, path, _, _ ->
+            OpenCodeResponse(Json.obj("data" to if (path.endsWith("/inbox")) emptyList() else history.asReversed()))
+        }, varro.server.OpenCodeV2SessionState(temporary.newFolder().toPath()))
+        for (retained in listOf(false, true)) {
+            val content = UsageReport(attachOnly = true, apiVersion = { 2 }) { path, options -> when {
+                path.endsWith("/children") -> OpenCodeResponse(Json.array(emptyList<Any>()))
+                path.endsWith("/message") -> { assertTrue(options.keepCompactionUsage); adapter.request("GET", path, null, options) }
+                path.contains("/log?") -> OpenCodeResponse(Json.toElement((listOfNotNull(Json.obj("id" to "evt_summary", "type" to "session.usage.recorded",
+                    "created" to now, "durable" to Json.obj("aggregateID" to "root", "seq" to 1),
+                    "data" to Json.obj("sessionID" to "root", "source" to "compaction", "tokens" to tokens())).takeIf { retained }) +
+                    Json.obj("type" to "log.synced", "aggregateID" to "root")).joinToString("") { "data: $it\n\n" }))
+                else -> OpenCodeResponse(Json.obj("id" to "root", "directory" to "/repo", "title" to "Main task", "tokens" to tokens(5)))
+            } }.buildSession("root", "/repo", now).content
+            val models = content.substringAfter("## By model").substringBefore("## By session")
+            assertTrue(models, models.contains("| provider | chat | 1 | 42 | 2s | 22 | 10 | 4 | 6 |"))
+            assertTrue(models, models.contains("| other | summary | 0 | 42 | - | 22 | 10 | 4 | 6 |"))
+            assertTrue(models, models.contains("| Unattributed | Other session usage | 0 | 21 | - | 11 | 5 | 2 | 3 |"))
+            assertTrue(models, models.contains("| **Total** |  | 1 | 105 | 2s | 55 | 25 | 10 | 15 |"))
+            assertFalse(models, models.contains("| Unattributed | Compaction |"))
+            assertTrue(content, content.contains("| Main task | provider/chat, other/summary | 1 | 105 | 2s |"))
+            assertFalse(content, content.contains("## Warnings"))
+        }
+        // The webview reads the same endpoint and must not receive the extra field.
+        val plain = adapter.request("GET", "/session/root/message", null, varro.server.RequestOptions()).data.toString()
+        assertFalse(plain.contains("compactionUsage"))
+    }
+
     @Test fun `session report warns about unreadable nested sessions and rejects cycles`() {
         val report = UsageReport(temporary.root.toPath().resolve("missing.db")) { path, _ ->
             OpenCodeResponse(when {

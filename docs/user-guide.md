@@ -43,13 +43,18 @@ To share model preferences across JetBrains IDEs, open **Shared OpenJet settings
 
 - Hold **Ctrl**, or **Cmd** on macOS, and scroll over an answer to jump to its start or end. Turn this gesture off under **Chat** if you use it for zoom.
 - To fold finished file edits into **Explored** while a turn runs, enable **Chat > Group finished edits in Explored during the running turn**.
+- On wide layouts, press **Ctrl+L**, or **Cmd+L** on macOS, to move the sessions pane between right, left and hidden.
 - Follow a local HTML link such as `report.html#results` to preview that section in the IDE.
 
 ### Dictation
 
-Start Hex with control CLI support or [Handy](https://github.com/cjpais/Handy). Click the microphone in chat to start or stop dictation. Right-click to cancel. Disable Handy's **Auto Submit** to review text before sending.
+Open [Hex](https://github.com/anomalyco/hex), [Handy](https://github.com/cjpais/Handy) or, on macOS, Wispr Flow. Click the microphone in chat to start or finish dictation, or press **Ctrl+Alt+M** (**Control+Option+M** on macOS). To change the shortcut, search for **Toggle Varro Dictation** in **Settings > Keymap**.
 
-Varro looks in standard installation locations and on `PATH`. If both apps are running, Varro uses Hex. Dictation is unavailable on remote IDE hosts.
+- **Hex with a local model:** each phrase appears in your draft after a short pause, and the microphone stays on until you finish. Hiding the chat stops recording and keeps the text already added. Recordings stop after 10 minutes. Varro keeps audio in memory and doesn't download models.
+- **Handy, or Hex without phrase support:** the app inserts the text when you finish. Disable Handy's **Auto Submit** to review it before sending.
+- **Wispr Flow:** the first time, allow Varro's link when Flow asks, then click the microphone again. To cancel, use Flow.
+
+Right-click the microphone to cancel in Hex or Handy. Varro looks in standard installation locations and on `PATH`. It prefers a running app, in the order Hex, Handy, Wispr Flow. Dictation is unavailable on remote IDE hosts.
 
 ## Files and database context
 
@@ -88,7 +93,7 @@ Use the group menu to archive all chats in a folder or worktree. On OpenCode V2,
 
 ## Background processes and schedules
 
-**Stop** in chat leaves persistent shells running. Choose **Wait for completion** to make the chat wait for a process, even after a reload. **Stop process** stops only the selected process, including a service. On OpenCode V2 2.4.0 or later, OpenJet cancels the running job so the agent can tell a manual stop from a shell failure.
+On OpenCode V2, **Stop** in chat ends the agent, its subagents and their background commands. Services keep running. If something could not be stopped, Varro names it. Choose **Wait for completion** to make the chat wait for a process, even after a reload. **Stop process** stops only the selected process, including a service. On OpenCode V2 2.4.0 or later, OpenJet cancels the running job so the agent can tell a manual stop from a shell failure.
 
 Under **Notifications**, enable desktop alerts or a sound when a process the chat is waiting for may be stuck. Alerts are off by default and leave the process running.
 
@@ -103,6 +108,8 @@ Open **Tools > Varro > Show OpenCode Schedules** or click the schedule count in 
 ## Permissions
 
 Set rules for a session or project in **Permissions**. Varro starts in `auto` mode. Choose `default` to follow OpenCode's rules or `full` to allow actions without confirmation.
+
+Chats started by another OpenCode client, such as the CLI, copy the mode of the chat open in this project. **This can grant full access.** Without an open chat, they use your default mode. To always use one mode, change **Permissions > Permission mode for chats started elsewhere**. This applies once to new chats started while a Varro chat is open. Subagents and chats with their own rules keep theirs.
 
 Deny rules that you add to a session stay in force when you change its mode, including in `full`. A mode change resets the session's approvals.
 
@@ -153,7 +160,7 @@ Open usage reports from the tool-window menu to see prompt counts, tokens, cache
 
 - **Yesterday** covers the previous local calendar day, including daylight-saving transitions.
 - **Input** includes cache writes. Enable **Usage and Limits > Show cache write tokens in usage reports** for a separate column.
-- **Unattributed usage** includes V2 auxiliary generation, titles and compaction.
+- **Unattributed usage** includes V2 auxiliary generation, titles and compactions without a recorded model. Other compactions count toward the model that ran them, without adding prompts or duration.
 - **Undated usage** covers totals without a retained dated record. These do not count as extra user prompts.
 
 V2 subagent task cards show recorded usage for each delivered follow-up. Prompts delivered together share an interval. Missing usage and truncated history are marked unavailable or incomplete, not counted as zero; compaction stays in session totals.

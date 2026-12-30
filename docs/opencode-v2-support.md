@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.17.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `5f92bf08`, version 1.5.5. Tested baselines are V1 1.19.6 and V2 2.6.7. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.17.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `08dfac53`, version 1.7.0. Tested baselines are V1 1.19.6 and V2 2.7.0. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -4974,6 +4974,52 @@ showed fresh and stale limits, kept them through a renewed login and hid them fr
 account. Cmd+/ and Ctrl+/ reached the chat and toggled a side question. Scrolling changes
 were not measured in the IDE.
 
+## Varro 1.7.0 sync
+
+Reviewed Varro `5f92bf08..08dfac53` and OpenCode `v2.6.7..v2.7.0`. The tested V2
+baseline is now 2.7.0. The V1 baseline and the support floors did not change.
+
+| Upstream change | OpenJet |
+| --- | --- |
+| Stops and automatic retries are coordinated across hosts | `ContinuationPool.kt`, `QuotaContinuations.kt`, `PromptAdmissions.kt` and the V2 adapter, ported in the previous commit and compared again |
+| Phrase dictation with local Hex models, Wispr Flow, dictation shortcut | `HexLocalApi.kt`, `HexPhrases.kt`, `HexRecording.kt`, `WisprIntegration.kt` and **Toggle Varro Dictation** |
+| Permission mode for sessions of other clients | `ExternalPermissionModes.kt`. Applies to live `session.created` events only |
+| Connection warnings appear once across views | `ConnectionNotices.kt` |
+| The window with a moved chat's folder announces it | `NotificationWindows.kt` |
+| Editor tab states, focus and the hidden sessions pane | `VarroProjectService.editorTabsState`, `openEditor` and `VarroSettings` |
+| Oversized histories and subagent edits in summaries | `SessionSummaryService.kt`, `HistoryProjection.kt` and `SessionSummaryCooldowns.kt` |
+| Compaction usage goes to the recorded model | `AuxiliaryUsage.kt`, `LocalUsageDatabase.kt`, `UsageReport.kt` and `UsageArchive.kt` |
+| SVG images | `SvgImages.kt` for local and remote images |
+| Removed folders are not polled for a minute | `MissingDirectories.kt` |
+| Ask agent web access on 2.7.0 | `AskAgentConfig.kt` allows `execute`. Commands, edits and the OpenCode API stay denied |
+| `varro.session.stop` for Varro Remote, workspace-level pane side, VS Code test windows | Not applicable |
+
+OpenCode `v2.7.0` changes no operation that OpenJet calls. The `webfetch` tool moved into
+Code Mode's `fetch()`, which still asks as `webfetch`. Repositories whose GitHub, GitLab,
+Bitbucket or Azure DevOps path has capitals get a new project ID. OpenJet therefore checks a
+binned chat by creation time and folder when the project ID differs, and moves remembered
+approvals to the new ID. Side threads are off by default in release builds and are missing
+from the session list. **Delete old sessions** refuses to run while the database has any,
+because OpenCode would delete them with their chat before their usage is archived.
+
+Remaining differences and verification limits:
+
+| Item | Upstream | OpenJet and user impact |
+| --- | --- | --- |
+| Ctrl/Cmd+E moves a chat between the sidebar and an editor tab | Handled in the chat | The IDE opens **Recent Files** instead on macOS. Use the chat menu. Ctrl+E on Windows and Linux was not checked |
+| Notification windows | Markers in VS Code's global storage | JetBrains IDEs share markers with each other. A chat open in both VS Code and a JetBrains IDE can notify in both |
+| Archives written by earlier OpenJet versions | Missing models are stored as null | They contain the word `unknown`, which Varro may show as a model name. New archives use null |
+| Remote session summaries | Same totals | No context breakdown for subagents, and hidden sessions are not filtered from the subagent list. Both predate this sync |
+| Side threads started in the OpenCode TUI | Not handled | They can look like ordinary chats in notifications when the experiment is on |
+| Dictation | Not covered by upstream end-to-end tests | Checked with stub servers and processes only, not with real Hex, Handy, Wispr Flow or a microphone |
+
+The published 2.7.0 adapter, managed-service and moved-session suites passed without skips.
+A sandbox run on IDE 2026.2.2 for macOS with V2 2.7.0 answered a chat, drew a local SVG,
+installed chosen and inherited modes in chats created outside Varro, cycled the sessions pane,
+delivered the dictation shortcut, focused a new editor tab and wrote a notification marker.
+The desktop app, sites, AI package internals and most TUI code of OpenCode 2.7.0 were not
+reviewed.
+
 ## Verification
 
 The opt-in integration test launches a released CLI with isolated HOME, XDG directories and database. Its provider is a local deterministic HTTP fixture. It checks authenticated health and SSE, catalogs, pending input, prompt streaming, reopened history, helper and stateless generation, archive/restore, saved-permission editing when supported, permission and form acknowledgement, fork, tail deletion, session deletion, and read-only V1 import. Steering checks interrupt a stalled turn, resume pending steering, and verify after completion and 0, 75 and 250 ms sampling delays that queued input stays parked. It has been run against OpenCode 2.0.6, 2.0.25, 2.0.26, 2.0.28, 2.0.29, 2.0.32, 2.1.1, 2.1.2, 2.1.3, 2.1.4, 2.2.0, 2.2.1 and 2.2.3; the steering regression has been run against 2.0.26, 2.0.28, 2.0.29, 2.0.32, 2.1.1, 2.1.2, 2.1.3, 2.1.4, 2.2.0, 2.2.1 and 2.2.3. From 2.1.2, the fixture also verifies that native free-model exclusions survive both projected provider catalogs. From 2.2.0, it verifies decision endpoint discovery, signed-out server-owned limits, non-chat model filtering and the renamed text-generation route and selected-model admission error. From 2.2.3, it verifies confirmed cleanup with usage and parent-transcript preservation.
@@ -4983,14 +5029,14 @@ VARRO_OPENCODE_TEST_BINARY=/absolute/path/to/opencode2 \
   ./gradlew test --tests 'varro.server.OpenCodeV2IntegrationTest'
 ```
 
-The adapter, steering and managed-service checks also passed on published 2.2.5, 2.2.6, 2.2.7, 2.3.0, 2.3.2, 2.4.1, 2.4.2, 2.4.3, 2.4.4, 2.4.5, 2.4.6, 2.5.1, 2.6.1, 2.6.3, 2.6.4 and 2.6.7,
+The adapter, steering and managed-service checks also passed on published 2.2.5, 2.2.6, 2.2.7, 2.3.0, 2.3.2, 2.4.1, 2.4.2, 2.4.3, 2.4.4, 2.4.5, 2.4.6, 2.5.1, 2.6.1, 2.6.3, 2.6.4, 2.6.7 and 2.7.0,
 including the offline-maintenance restoration case, as recorded in the latest
 sync review above.
 
 For a sync or version bump, use the pinned-release helper instead:
 
 ```sh
-python3 scripts/check-opencode-compatibility.py --version 2.6.7
+python3 scripts/check-opencode-compatibility.py --version 2.7.0
 ```
 
 `OpenCodeV2MovedSubagentIntegrationTest` is the third released suite (three cases). It moves a
@@ -5036,7 +5082,7 @@ publication ordering and cancellation. Ownership fixtures cover retired-process 
 recovery, unknown and foreign accounts, credential and HTTP PID mismatches, conflicting claims,
 changed records and listener reinspection. These are not released V1 or V2-floor CLI runs, nor
 Windows/Linux or real-IDE verification. Status update hints track upstream's tested SDK/client
-baselines, V1 1.19.6 and V2 2.6.7; that does not claim every Kotlin flow was tested on both releases.
+baselines, V1 1.19.6 and V2 2.7.0; that does not claim every Kotlin flow was tested on both releases.
 
 ```sh
 VARRO_OPENCODE_TEST_BINARY=/absolute/path/to/opencode2 \

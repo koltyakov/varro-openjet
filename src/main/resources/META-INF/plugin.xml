@@ -49,13 +49,27 @@
                 supported OAuth refresh. The webview receives quota counters and statuses, not credentials.</li>
             <li>Remote Markdown images load only after a click by default. Optional automatic loading
                 is an IDE-level setting. Downloads expose the host IP and requested URL, send no
-                cookies or credentials, and accept only bounded public-network HTTPS raster images.</li>
+                cookies or credentials, and accept only bounded public-network HTTPS images.</li>
             <li>Terminal commands the chat can request are restricted to a fixed allowlist of
                 OpenCode authentication, install and upgrade commands.</li>
         </ul>
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.20.x</h3>
+        <ul>
+            <li>Dictate phrase by phrase with a local Hex model. Each phrase appears after a short pause while the microphone stays on.</li>
+            <li>Start or finish dictation with Ctrl+Alt+M (Control+Option+M on macOS), and dictate with Wispr Flow on macOS.</li>
+            <li>Stop also ends background commands and subagents, and names any that are still running. Automatic retries and Stop are coordinated between JetBrains IDEs and VS Code.</li>
+            <li>Choose the permission mode for chats started by other OpenCode clients. By default they copy the current chat's mode, which can be Full access.</li>
+            <li>Show SVG images in chat.</li>
+            <li>See which chats are open in editor tabs, and hide the sessions pane on wide layouts.</li>
+            <li>Show slow requests and reconnecting once, instead of in every open chat.</li>
+            <li>Open session summaries for very long chats, and count file edits made by subagents.</li>
+            <li>Usage reports credit compactions to the model that ran them.</li>
+            <li>Notify once when a chat moved to a folder that is open in another window.</li>
+            <li>Keep web access in the Ask agent with OpenCode 2.7.0.</li>
+        </ul>
         <h3>0.19.x</h3>
         <ul>
             <li>Keep Claude Agent limits visible for up to a day when Anthropic refuses usage checks. Varro now checks about every five minutes, because frequent checks get refused for hours.</li>
@@ -332,6 +346,15 @@
                 <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt V"/>
                 <keyboard-shortcut keymap="Mac OS X" first-keystroke="meta alt V"/>
                 <keyboard-shortcut keymap="macOS" first-keystroke="meta alt V"/>
+            </action>
+
+            <action id="Varro.ToggleDictation"
+                    class="varro.actions.ToggleDictationAction"
+                    text="Toggle Varro Dictation"
+                    description="Start or finish dictation in the focused Varro chat">
+                <keyboard-shortcut keymap="$default" first-keystroke="ctrl alt M"/>
+                <keyboard-shortcut keymap="Mac OS X" first-keystroke="ctrl alt M" replace-all="true"/>
+                <keyboard-shortcut keymap="Mac OS X 10.5+" first-keystroke="ctrl alt M" replace-all="true"/>
             </action>
 
             <action id="Varro.NewSession"

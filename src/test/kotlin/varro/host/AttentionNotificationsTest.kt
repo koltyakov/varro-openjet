@@ -151,6 +151,21 @@ class AttentionNotificationsTest {
         fun finish(id: String = "root") { status("busy", id); status("idle", id) }
     }
 
+    @Test fun `chats that another window announces are left out of the batch`() {
+        val f = Fixture()
+        f.session(); f.session("moved")
+        f.ask(id = "a", session = "moved"); f.ask(id = "b")
+        assertTrue(f.state.dueSessions().isEmpty())
+        f.time += 300
+        assertEquals(setOf("moved", "root"), f.state.dueSessions())
+        val delivery = f.state.deliver { it != "moved" }!!
+        assertEquals("root", delivery.sessionId)
+        assertFalse(delivery.message.contains("other"))
+        f.ask(id = "c", session = "moved")
+        f.time += 300
+        assertNull(f.state.deliver { it != "moved" })
+    }
+
     @Test fun `system notifications wait briefly for a missing title and take late events along`() {
         val f = Fixture()
         f.holdTitles = true

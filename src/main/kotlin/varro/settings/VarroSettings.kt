@@ -64,11 +64,17 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
     /** Automatic file/selection context only. Explicit attachments and database context are unaffected. */
     var chatAutoAttachActiveFile: Boolean = true
 
-    /** `left` or `right`; which side the sessions pane takes on wide layouts. */
+    /** `left`, `right` or `hidden`; which side the sessions pane takes on wide layouts, if any. */
     var chatDesktopSessionPaneSide: String = "right"
 
     /** `default`, `auto` or `full`. */
     var chatDefaultPermissionMode: String = "auto"
+
+    /**
+     * Mirrors `varro.permissions.externalMode`, for new chats that the OpenCode CLI, an agent or
+     * another client starts: `inherit`, `default`, `auto` or `full`. Application settings only.
+     */
+    var permissionsExternalMode: String = EXTERNAL_MODE_INHERIT
 
     /** `providerID/modelID` for the auto-approve judge; empty lets Varro pick. */
     var chatAutoApproveModel: String = ""
@@ -173,16 +179,25 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
     fun permissionMode(): String =
         chatDefaultPermissionMode.takeIf { it in PERMISSION_MODES } ?: "default"
 
+    /** The mode for another client's new chat, or `inherit` to follow the current chat. */
+    fun externalPermissionMode(): String =
+        permissionsExternalMode.takeIf { it in PERMISSION_MODES } ?: EXTERNAL_MODE_INHERIT
+
     fun promptCacheWarningTokens(): Int = chatPromptCacheWarningTokens.takeIf { it >= 0 } ?: DEFAULT_PROMPT_CACHE_WARNING_TOKENS
 
     fun sessionPaneSide(): String =
-        chatDesktopSessionPaneSide.takeIf { it == "left" || it == "right" } ?: "right"
+        chatDesktopSessionPaneSide.takeIf { it in SESSION_PANE_SIDES } ?: "right"
 
     companion object {
         const val DEFAULT_SERVER_PORT = 4096
         /** `package.json` default for `varro.chat.cacheWarningTokens`. */
         const val DEFAULT_PROMPT_CACHE_WARNING_TOKENS = 300_000
+        const val EXTERNAL_MODE_INHERIT = "inherit"
         private val PERMISSION_MODES = setOf("default", "auto", "full")
+        private val SESSION_PANE_SIDES = setOf("left", "right", "hidden")
+
+        fun isSessionPaneSide(value: String?): Boolean = value in SESSION_PANE_SIDES
+        fun isPermissionMode(value: String?): Boolean = value in PERMISSION_MODES
 
         /** Fires after any settings change so open tool windows can re-push config. */
         @JvmField

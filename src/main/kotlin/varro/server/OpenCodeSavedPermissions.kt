@@ -115,7 +115,7 @@ internal class OpenCodeSavedPermissions(
     private fun list(projectID: String, options: RequestOptions): JsonObject {
         val expected = connection()
         val version = apiVersion()
-        val legacy = observed.get(expected.first, projectID)
+        var legacy = observed.get(expected.first, projectID)
         return try {
             val response = request("GET", "/api/permission/saved?projectID=${encode(projectID)}", null, options).data
             val values = response.asArrayOrNull() ?: response.asObjectOrNull().arr("data")
@@ -137,6 +137,10 @@ internal class OpenCodeSavedPermissions(
             }.filter { it.str("projectID") == projectID }
             options.checkCancelled()
             assertCurrent(expected)
+            if (version == 2) {
+                observed.move(expected.first, native.mapNotNull { it.str("id") }.toSet(), projectID)
+                legacy = observed.get(expected.first, projectID)
+            }
             val saved = native.filter { rule -> legacy.any { it.str("id") == rule.str("id") ||
                 (it.str("id").orEmpty().startsWith("legacy:") && scope(it) == scope(rule)) } }
             if (editable) saved.forEach { it.addProperty("editable", true) }

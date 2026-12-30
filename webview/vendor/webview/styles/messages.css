@@ -665,19 +665,18 @@
   padding-left: 0.28em;
 }
 
+/* A positioned wrapper can keep the last icon hidden after Chromium removes an ellipsis on resize. */
 .assistant-activity-kind-icon {
-  position: relative;
   display: inline-flex;
   flex: 0 0 auto;
   align-items: center;
   justify-content: flex-end;
-  width: 1.38em;
+  width: max(1.1em, 1.38em - var(--activity-icon-trim, 0px));
   height: 1.1em;
   align-self: center;
 }
 
 .assistant-activity-kind-icon > .ui-icon {
-  position: relative;
   width: 0.86em;
   height: 0.86em;
   margin: 0.12em;
@@ -844,14 +843,10 @@
   opacity: 1;
 }
 
-body:is(.vscode-high-contrast, .vscode-high-contrast-light) .assistant-activity-details {
-  --assistant-activity-contrast-border: var(--color-vscode-contrast-border);
-}
-
 .assistant-activity-details
   .assistant-activity-detail
   :is(.chat-tool-invocation-part, .chat-thinking-box) {
-  border-color: var(--assistant-activity-contrast-border, transparent);
+  border-color: transparent;
   border-radius: var(--radius-control);
   background: transparent;
 }
@@ -867,7 +862,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .assistant-activity-
   :is(.chat-tool-invocation-part, .chat-thinking-box):has(
     :is(.tool-invocation-chevron, .thinking-chevron).expanded
   ) {
-  border-color: var(--assistant-activity-contrast-border, var(--color-vscode-border-soft));
+  border-color: var(--color-vscode-border-soft);
   background: var(--color-vscode-surface-subtle-alt);
 }
 
@@ -2531,6 +2526,12 @@ body:is(.vscode-light, .vscode-high-contrast-light) .chat-empty-logo {
   left: 0;
 }
 
+/* The wrapper paints the selection. An image's own highlight follows its baseline
+   transform and can extend below the selected text. */
+.rendered-markdown .link-leading-content > img::selection {
+  background-color: transparent;
+}
+
 .rendered-markdown .link-icon-annotated > .link-leading-label::before {
   right: 100%;
 }
@@ -2728,6 +2729,11 @@ body:is(.vscode-light, .vscode-high-contrast-light) .chat-empty-logo {
   overflow: hidden;
 }
 
+/* Table columns size to their content. Hold them open at the same width before and after loading. */
+.rendered-markdown.remote-images-enabled :is(td, th) [data-remote-image] {
+  min-width: 192px;
+}
+
 /* Unavailable local images drop their reserved frame instead of showing an empty box. */
 .rendered-markdown [data-local-image][hidden] {
   display: none;
@@ -2751,7 +2757,7 @@ body:is(.vscode-light, .vscode-high-contrast-light) .chat-empty-logo {
   display: grid;
   grid-template-rows: auto minmax(0, 1fr) auto;
   align-items: stretch;
-  gap: 8px;
+  gap: 4px;
   width: 100%;
   min-width: 0;
   min-height: 0;
@@ -2827,6 +2833,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .remote-markdown-ima
 }
 
 .remote-markdown-image {
+  container: remote-image / size;
   display: flex;
   width: 100%;
   height: 100%;
@@ -2859,12 +2866,11 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .remote-markdown-ima
 }
 
 .rendered-markdown .remote-markdown-image-url {
-  display: -webkit-box;
-  -webkit-box-orient: vertical;
-  -webkit-line-clamp: 2;
+  display: block;
   min-width: 0;
   overflow: hidden;
-  overflow-wrap: anywhere;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 11px;
   line-height: 1.45;
   color: var(--color-vscode-muted);
@@ -2882,7 +2888,7 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .remote-markdown-ima
   align-items: center;
   justify-content: center;
   width: 22px;
-  height: 22px;
+  height: 16px;
   padding: 0;
   border: none;
   border-radius: 4px;
@@ -2894,6 +2900,25 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .remote-markdown-ima
 .remote-markdown-image-copy-url:hover {
   color: var(--color-vscode-fg);
   background: color-mix(in srgb, var(--color-vscode-fg) 8%, transparent);
+}
+
+/* Fit a whole URL line in the shortest frames. */
+@container remote-image (height < 121px) {
+  .remote-markdown-image-placeholder {
+    padding-block: 8px;
+  }
+
+  .remote-markdown-image-alt {
+    -webkit-line-clamp: 1;
+  }
+}
+
+/* An error needs the URL's space. Hide the row instead of showing a clipped line. */
+@container remote-image (height < 154px) {
+  .remote-markdown-image-placeholder:has(.remote-markdown-image-error)
+    .remote-markdown-image-url-row {
+    visibility: hidden;
+  }
 }
 
 .remote-markdown-image-footer {
@@ -3427,10 +3452,12 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .remote-markdown-ima
      the webview is busy. Children stay inside the padding, and the focus ring is an inset
      shadow painted below them. */
   --chat-input-focus-ring-color: transparent;
+  --chat-input-outer-shadow: 0 4px 16px
+    color-mix(in srgb, var(--color-vscode-widget-shadow) 34%, transparent);
   box-shadow:
     inset 0 0 0 1px var(--chat-input-focus-ring-color),
     var(--chat-shadow-card),
-    0 4px 16px color-mix(in srgb, var(--color-vscode-widget-shadow) 34%, transparent);
+    var(--chat-input-outer-shadow);
   transition:
     background-color 0.15s,
     border-color 0.15s,
@@ -3444,7 +3471,22 @@ body:is(.vscode-high-contrast, .vscode-high-contrast-light) .remote-markdown-ima
 body:is(.vscode-light, .vscode-high-contrast-light) .interactive-session .chat-input-container {
   box-shadow:
     inset 0 0 0 1px var(--chat-input-focus-ring-color),
-    0 4px 16px color-mix(in srgb, var(--color-vscode-widget-shadow) 34%, transparent);
+    var(--chat-input-outer-shadow);
+}
+
+body.vscode-dark .interactive-input-part .chat-input-container {
+  --chat-input-outer-shadow:
+    0 1px 2px rgb(0 0 0 / 48%), 0 2px 6px -2px rgb(0 0 0 / 52%), 0 2px 11px -3px rgb(0 0 0 / 43%);
+}
+
+body.vscode-light .interactive-input-part .chat-input-container {
+  --color-vscode-surface-inset: color-mix(
+    in srgb,
+    var(--color-vscode-bg) 50%,
+    var(--color-vscode-input-bg)
+  );
+  --chat-input-outer-shadow:
+    0 1px 2px rgb(0 0 0 / 16%), 0 2px 6px -2px rgb(0 0 0 / 17%), 0 2px 11px -3px rgb(0 0 0 / 12%);
 }
 
 body.vscode-dark .interactive-session .chat-input-container {

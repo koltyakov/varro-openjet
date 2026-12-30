@@ -74,6 +74,13 @@ class VarroProjectService(private val project: Project) : Disposable {
         private set
     private val chatProviders = java.util.concurrent.ConcurrentHashMap<WebviewHost, String>()
     private val commandHistory = java.util.concurrent.ConcurrentHashMap<WebviewHost, CommandHistoryState>()
+    /** The chat each view shows, as it last reported. */
+    private val openChats = java.util.concurrent.ConcurrentHashMap<WebviewHost, String>()
+    private val connectionNotices = ConnectionNotices<WebviewHost>()
+    /** Editor chats that were just opened and take focus once their composer exists. */
+    private val focusWhenMounted = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** The active editor tab's chat view. Kept up to date on the EDT. */
+    @Volatile private var activeEditorViewId: String? = null
 
     /**
      * The one surface that runs Full/Auto permission automation. Without an owner
@@ -216,7 +223,7 @@ class VarroProjectService(private val project: Project) : Disposable {
     private val notifications = ProjectNotifications(project, server, settings, store,
         pendingSnapshot = { path, cancelled -> projectProxyDelegate.value.pendingSnapshot(path, cancelled) }, isGranted = { id ->
         (sessionGrants.grant(id) != null || sessionCatalog.ownsSession(id)) && !sessionGrants.isHiddenLineage(listOf(id), ::isHiddenOrRecycled)
-    }) { sessionId ->
+    }, movedTo = ::movedTo) { sessionId ->
         revealSession(sessionId, null) { directory ->
             sessionGrants.isGranted(sessionId, directory) ||
                 WorkspacePaths.isSame(sessionCatalog.ownedDirectory(sessionId), directory)
@@ -224,6 +231,16 @@ class VarroProjectService(private val project: Project) : Disposable {
             if (!project.isDisposed) notify("Could not open notification chat: ${failure.cause?.message ?: failure.message}", NotificationType.WARNING)
             null
         }
+    }
+
+    /** The retained link of a chat that moved out of this project, including for its subagents. */
+    private fun movedTo(id: String): SessionTransfers.OriginLink? {
+        val origin = project.basePath ?: return null
+        val directory = server.transport.observedSessionDirectory(id)
+        if (directory != null && WorkspacePaths.isSame(directory, origin)) return null
+        // A move recorded for an ancestor in a different directory doesn't own this chat.
+        return transfers.findOriginLink(origin, sessionGrants.lineage(id))
+            ?.takeIf { directory == null || WorkspacePaths.isSame(directory, it.directory) }
     }
 
     private val sessionRules = SessionRules(
@@ -250,6 +267,31 @@ class VarroProjectService(private val project: Project) : Disposable {
         },
         request = ::requestSessionUpdate,
     )
+
+    private val missingDirectories = MissingDirectories()
+    private val creations = SessionCreations()
+    private val externalModes = ExternalPermissionModes(
+        setting = settings::externalPermissionMode,
+        inherited = ::currentChatPermissionMode,
+        known = { store.sessionPermissionModes.str(it) },
+        owner = { permissionOwner?.let { listOf(it, permissionLease, server.requestGeneration(), server.url()) } },
+        isHidden = ::isHiddenOrRecycled,
+        creations = creations,
+        executor = com.intellij.util.concurrency.AppExecutorUtil.getAppExecutorService(),
+        install = { id, mode, directory, verify -> selections.installExternalMode(id, mode, directory, verify) },
+    )
+
+    /** The open chat's mode, or the default for new chats without one. */
+    private fun currentChatPermissionMode(): String {
+        val view = focusedHost?.takeIf { it.isReady && it.component.isShowing } ?: permissionOwner
+        val active = view?.let(openChats::get) ?: return settings.permissionMode()
+        for (id in sessionGrants.lineage(active)) {
+            // A mode that is being changed is not confirmed yet.
+            if (sessionRules.locks.isBusy(id)) return "default"
+            store.sessionPermissionModes.str(id)?.let { return it }
+        }
+        return "default"
+    }
 
     private fun requestSessionUpdate(method: String, path: String, body: JsonElement?, directory: String?): JsonElement? {
         if (method != "GET") path.substringAfter("/session/", "").substringBefore('/').takeIf { it.isNotEmpty() }?.let(transfers::checkWritable)
@@ -327,7 +369,8 @@ class VarroProjectService(private val project: Project) : Disposable {
     private val projectProxyDelegate: Lazy<RestProxy> = lazy {
         RestProxy(project, server, store, context, hostServices, marks, {}, selections = selections,
             transfers = transfers, grants = sessionGrants, catalog = sessionCatalog, continuations = continuations,
-            titleFallback = titleFallback, setupGuides = setupGuides, promptAdmissions = promptAdmissions)
+            titleFallback = titleFallback, setupGuides = setupGuides, promptAdmissions = promptAdmissions,
+            missingDirectories = missingDirectories, creations = creations)
     }
     private val quotaContinuations: QuotaContinuations = QuotaContinuations(
         pool = continuations,
@@ -507,6 +550,11 @@ class VarroProjectService(private val project: Project) : Disposable {
         Disposer.register(this, server)
         Disposer.register(this, context)
 
+        project.messageBus.connect(this).subscribe(com.intellij.openapi.fileEditor.FileEditorManagerListener.FILE_EDITOR_MANAGER,
+            object : com.intellij.openapi.fileEditor.FileEditorManagerListener {
+                override fun selectionChanged(event: com.intellij.openapi.fileEditor.FileEditorManagerEvent) = refreshActiveEditor()
+            })
+
         // Every callback into this service is wired here, after all properties
         // exist. Passing these to a collaborator's constructor instead would let
         // it fire while this object was still half-built.
@@ -527,6 +575,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 hostServices.clearProviderQuotaCache()
             }
             broadcast("server/status", status.toJson())
+            notifications.statusChanged()
             auxiliaryExecutor.execute { quotaContinuations.wake() }
             if (previous::class != status::class ||
                 (previous is ServerStatus.Running && status is ServerStatus.Running &&
@@ -596,7 +645,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             initialStateProvider = { buildInitialState(surface, viewId) },
             viewStateProvider = { store.viewState(viewId) },
             onMessage = { message -> handleMessage(host, message) },
-            onReadinessChanged = ::reconcilePermissionOwner,
+            onReadinessChanged = { viewChanged(host) },
             draftImages = { key -> draftImages.list(viewId, key) },
         )
         proxies[host] = RestProxy(project, server, store, context, hostServices, marks, host::post, titleFallback = titleFallback, setupGuides = setupGuides,
@@ -624,12 +673,19 @@ class VarroProjectService(private val project: Project) : Disposable {
             historyChanged = ::historyChanged,
             folders = sessionFolders,
             promptAdmissions = promptAdmissions,
+            missingDirectories = missingDirectories,
+            creations = creations,
         )
         panels.add(host)
         Disposer.register(host) {
             panels.remove(host)
             chatProviders.remove(host)
             commandHistory.remove(host)
+            openChats.remove(host)
+            focusWhenMounted.remove(viewId)
+            dictationIntegration.release(dictationViewId(host))
+            connectionNotices.documentGone(host)
+            postConnectionNotices()
             proxies.remove(host)?.dispose()
             if (focusedHost === host) focusedHost = null
             queue.detach(viewId)
@@ -642,6 +698,23 @@ class VarroProjectService(private val project: Project) : Disposable {
         host.reload()
         return host
     }
+
+    /** A view became ready, reloaded, or was shown or hidden. */
+    private fun viewChanged(host: WebviewHost) {
+        if (!host.isReady) connectionNotices.documentGone(host)
+        // Nobody can see or stop a recording in a hidden or reloading view.
+        if (!host.isReady || !host.component.isShowing) dictationIntegration.release(dictationViewId(host))
+        reconcilePermissionOwner()
+        postConnectionNotices()
+        // Only a visible editor chat counts as on screen.
+        if (host.surface == WebviewHost.Surface.EDITOR) broadcastEditorTabs()
+    }
+
+    /** While the tool window can display notices it shows connection trouble for every view. */
+    private fun postConnectionNotices() = connectionNotices.publish(
+        panels.filter { it.isReady && it.component.isShowing }
+            .map { ConnectionNotices.OnScreen(it, it.surface == WebviewHost.Surface.SIDEBAR) },
+    ) { host, payload -> host.post("connection-notices/update", payload) }
 
     private fun refreshOpenProjectWorktrees(host: WebviewHost) {
         val proxy = proxies[host] ?: return
@@ -783,9 +856,11 @@ class VarroProjectService(private val project: Project) : Disposable {
             add("recycleBinEntries", store.recycleBin)
             add("interruptedSessionIds", Json.array(interruptedSessionIds.get()))
 
-            addProperty("editorTabsOpen", panels.any { it.surface == WebviewHost.Surface.EDITOR })
-            add("editorSessionIds", Json.array(editorSessionIds()))
-            add("openEditorSessionIds", Json.array(editorSessionIds()))
+            val tabs = editorTabsState()
+            add("editorTabsOpen", tabs.get("open"))
+            add("editorSessionIds", tabs.get("sessionIds"))
+            add("openEditorSessionIds", tabs.get("openSessionIds"))
+            tabs.get("activeSessionId")?.let { add("activeEditorSessionId", it) }
         }
     }
 
@@ -912,6 +987,8 @@ class VarroProjectService(private val project: Project) : Disposable {
         if (parsed.type in setOf("session.created", "session.updated")) {
             (parsed.properties.obj("info") ?: parsed.properties)?.let(selections::observe)
         }
+        if (parsed.type == "session.created" && !parsed.sequenceOnly && info != null)
+            externalModes.created(info, info.text("directory") ?: eventDirectory)
         val sessionId = parsed.properties.str("sessionID")
         if (sessionId != null && parsed.type == "permission.asked") {
             val model = ralph.permissionModel(sessionId)
@@ -989,6 +1066,9 @@ class VarroProjectService(private val project: Project) : Disposable {
         notification.notify(project)
     }
 
+    /** Every project shares the integration, and view IDs such as "sidebar" repeat across projects. */
+    private fun dictationViewId(host: WebviewHost) = "${project.locationHash}/${host.viewId}"
+
     private fun isToolWindowVisible(): Boolean = runCatching {
         ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID)?.isVisible == true
     }.getOrDefault(false)
@@ -1025,7 +1105,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 }
                 "dictation/request" -> {
                     val target = host ?: return
-                    dictationIntegration.handleRequest(payload, target::post)
+                    dictationIntegration.handleRequest(dictationViewId(target), payload, target::post)
                 }
 
                 "ready" -> {
@@ -1368,10 +1448,14 @@ class VarroProjectService(private val project: Project) : Disposable {
                     broadcastEditorTabs()
                     schedulesChanged(schedules.state)
                 }
+                "connection-notices/report" -> if (host != null && connectionNotices.report(host, payload)) postConnectionNotices()
+                "connection-notices/dismiss" -> if (connectionNotices.dismiss(payload.str("kind"))) postConnectionNotices()
                 "composer/draft-select" -> host?.drafts?.select(payload)
                 "webview/focus" -> {
                     val focused = payload.bool("focused") == true
                     if (focused) focusedHost = host
+                    // Moving between splits does not always change the selected file of the project.
+                    if (focused && host?.surface == WebviewHost.Surface.EDITOR) refreshActiveEditor()
                     host?.setChatFocused(focused)
                 }
                 "commands/state" -> host?.let {
@@ -1379,6 +1463,10 @@ class VarroProjectService(private val project: Project) : Disposable {
                     if (payload.bool("canAbort") == null || payload.bool("canSwitchSessions") == null || history == null ||
                         (payload?.has("modelVisible") == true && payload.bool("modelVisible") == null)) return
                     commandHistory[it] = history
+                    if (focusWhenMounted.remove(it.viewId)) focusComposer(it)
+                    if (payload?.has("sessionId") == true) payload.text("sessionId").let { id ->
+                        if (id == null) openChats.remove(it) else openChats[it] = id
+                    }
                     it.markCommandsReady()
                     val provider = payload.obj("model").text("providerID")?.takeIf { payload.bool("modelVisible") != false }
                     if (provider == null) chatProviders.remove(it) else chatProviders[it] = provider
@@ -1459,8 +1547,9 @@ class VarroProjectService(private val project: Project) : Disposable {
     }
 
     private fun applyWebviewConfig(payload: JsonObject?) {
-        payload.str("desktopSessionPaneSide")?.let { settings.chatDesktopSessionPaneSide = it }
-        payload.str("defaultPermissionMode")?.let { settings.chatDefaultPermissionMode = it }
+        payload.str("desktopSessionPaneSide")?.takeIf(VarroSettings::isSessionPaneSide)?.let { settings.chatDesktopSessionPaneSide = it }
+        // Changing the layout alone leaves the mode out, so it cannot overwrite a newer choice.
+        payload.str("defaultPermissionMode")?.takeIf(VarroSettings::isPermissionMode)?.let { settings.chatDefaultPermissionMode = it }
         payload.bool("showFileDiffs")?.let { settings.chatShowFileDiffs = it }
         payload.bool("expandThinking")?.let { settings.chatExpandThinking = it }
         payload.bool("groupActiveEdits")?.let { settings.chatGroupActiveEdits = it }
@@ -1609,6 +1698,27 @@ class VarroProjectService(private val project: Project) : Disposable {
     fun focusInput() {
         sidebarCommand("command/focus-input")
     }
+
+    /** Clicks the mic for the chat that has focus, or that last had it when run from elsewhere. */
+    fun toggleDictation() {
+        val target = focusedHost?.takeIf { it in panels }
+        when {
+            // Revealing a chat that already has focus would briefly take it from the composer.
+            target?.isChatFocused == true -> target.post("command/toggle-dictation")
+            target?.surface == WebviewHost.Surface.EDITOR -> ApplicationManager.getApplication().invokeLater({
+                val manager = com.intellij.openapi.fileEditor.FileEditorManager.getInstance(project)
+                manager.openFiles.filterIsInstance<VarroChatFile>().firstOrNull { it.viewId == target.viewId }
+                    ?.let { manager.openFile(it, true, true) }
+                target.requestFocus()
+                target.post("command/toggle-dictation")
+            }, project.disposed)
+            else -> sidebarCommand("command/toggle-dictation")
+        }
+    }
+
+    /** Whether [component] belongs to a chat, so a shortcut there is meant for Varro. */
+    fun isChatComponent(component: java.awt.Component?): Boolean =
+        component != null && panels.any { javax.swing.SwingUtilities.isDescendingFrom(component, it.component) }
 
     fun serverVersion(): String? = server.version()
 
@@ -2027,6 +2137,9 @@ class VarroProjectService(private val project: Project) : Disposable {
         val file = existing ?: com.intellij.openapi.vfs.VirtualFileManager.getInstance()
             .getFileSystem(VarroChatFileSystem.PROTOCOL).findFileByPath("/${project.locationHash}/$viewId")
             ?: return@invokeLater
+        // The composer of a new tab cannot take focus before its page has mounted.
+        if (sessionId != null) panels.firstOrNull { it.viewId == viewIdOf(file) && it.isReady && commandHistory.containsKey(it) }
+            ?.let(::focusComposer) ?: focusWhenMounted.add(viewIdOf(file))
         if (!inWindow || !ChatEditorCompatibility.openDetached(manager, file)) {
             manager.openFile(file, true, true)
             if (inWindow) notify(
@@ -2036,8 +2149,32 @@ class VarroProjectService(private val project: Project) : Disposable {
         }
     }
 
-    private fun editorSessionIds(): List<String> = panels.filter { it.surface == WebviewHost.Surface.EDITOR }
-        .mapNotNull { routes[it.viewId].str("sessionId") }.distinct()
+    private fun viewIdOf(file: com.intellij.openapi.vfs.VirtualFile) = (file as VarroChatFile).viewId
+
+    private fun focusComposer(host: WebviewHost) = ApplicationManager.getApplication().invokeLater({
+        host.requestFocus()
+        host.post("command/focus-input")
+    }, project.disposed)
+
+    private fun editorTabsState(): JsonObject {
+        val editors = panels.filter { it.surface == WebviewHost.Surface.EDITOR }
+        fun root(host: WebviewHost) = routes[host.viewId]?.takeIf { it.str("type") == "session" }
+            ?.let { it.text("rootSessionId") ?: it.text("sessionId") }
+        val visible = editors.filter { it.component.isShowing }
+        return Json.obj(
+            "open" to editors.isNotEmpty(),
+            "sessionIds" to Json.array(visible.mapNotNull(::root).distinct()),
+            "openSessionIds" to Json.array(editors.mapNotNull(::root).distinct()),
+        ).apply { visible.firstOrNull { it.viewId == activeEditorViewId }?.let(::root)?.let { addProperty("activeSessionId", it) } }
+    }
+
+    private fun refreshActiveEditor() = ApplicationManager.getApplication().invokeLater({
+        val active = (com.intellij.openapi.fileEditor.FileEditorManager.getInstance(project).selectedEditor?.file as? VarroChatFile)?.viewId
+        if (active != activeEditorViewId) {
+            activeEditorViewId = active
+            broadcastEditorTabs()
+        }
+    }, project.disposed)
 
     private fun rememberRoute(viewId: String, route: JsonObject) {
         routes[viewId] = route
@@ -2079,11 +2216,7 @@ class VarroProjectService(private val project: Project) : Disposable {
     private fun isPermissionAutomationLeaseCurrent(host: WebviewHost, lease: Long): Boolean =
         !project.isDisposed && host.isAutomationReady && host in panels && host === permissionOwner && lease == permissionLease
 
-    private fun broadcastEditorTabs() = broadcast("editor-tabs/state", Json.obj(
-        "open" to panels.any { it.surface == WebviewHost.Surface.EDITOR },
-        "sessionIds" to Json.array(editorSessionIds()),
-        "openSessionIds" to Json.array(editorSessionIds()),
-    ))
+    private fun broadcastEditorTabs() = broadcast("editor-tabs/state", editorTabsState())
 
     private fun hideToolWindow() = ApplicationManager.getApplication().invokeLater {
         ToolWindowManager.getInstance(project).getToolWindow(TOOL_WINDOW_ID)?.hide(null)

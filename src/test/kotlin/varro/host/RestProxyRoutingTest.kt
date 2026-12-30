@@ -915,6 +915,20 @@ class RestProxyRoutingTest {
         assertTrue(f.marks.pins().isEmpty() && f.marks.isTrashed("ses_other"))
     }
 
+    @Test fun `a binned chat is still deleted after OpenCode renames its project`() {
+        val f = Fixture()
+        f.binned("ses_one", "/origin", projectID = "prj_old")
+        f.responder = { method, path, _ ->
+            if (method == "DELETE") Json.toElement(true) else f.records.getValue(path.removePrefix("/session/").substringBefore('?'))
+        }
+        fun delete() = f.send("DELETE", "${ApiRoutes.Endpoints.SESSION_TRASH}/ses_one/delete", Json.obj("deletedAt" to 1_000))
+        f.records["ses_one"] = f.session("ses_one", "/elsewhere", projectID = "prj_new")
+        assertThrows(IllegalStateException::class.java) { delete() }
+        f.records["ses_one"] = f.session("ses_one", "/origin", projectID = "prj_new")
+        assertEquals(Json.toElement(true), delete())
+        assertFalse(f.marks.isTrashed("ses_one"))
+    }
+
     @Test fun `emptying the bin finishes every entry before it reports a failure`() {
         val f = Fixture()
         f.binned("ses_broken", "/origin", 3_000)
@@ -1235,7 +1249,7 @@ class RestProxyRoutingTest {
         f.catalog.observe(f.session("ses_hidden", "/tree"))
         f.store.hideSession("ses_hidden")
         val local = Json.obj("id" to "req", "sessionID" to "ses_local")
-        var failure = "404 Location not found"
+        val failure = "404 Location not found"
         f.responder = { _, path, dir ->
             when {
                 dir in listOf("/tree", "/dest") -> error(failure)
@@ -1250,10 +1264,17 @@ class RestProxyRoutingTest {
             assertEquals(setOf("ses_conv", "ses_child", "ses_tree"), response.arr("unavailableSessionIDs")!!.strings().toSet())
         }
         assertTrue(f.send("GET", "/session/status")!!.asJsonObject.has("ses_local"))
-        failure = "404 Unknown endpoint"
-        assertThrows(IllegalStateException::class.java) { f.send("GET", "/permission") }
+        // Later polls of every kind leave the removed folders alone.
+        assertEquals(setOf("/tree", "/dest"), f.calls.mapNotNull { it.directory }.filter { it != "/origin" }.toSet())
+        assertEquals(2, f.calls.count { it.directory == "/tree" || it.directory == "/dest" })
         f.responder = { _, _, _ -> error("404 Location not found") }
         assertThrows(IllegalStateException::class.java) { f.send("GET", "/question") }
+
+        val other = Fixture(scope = "project")
+        other.moved()
+        other.responder = { _, path, dir -> if (dir == "/dest") error("404 Unknown endpoint")
+            else if (path == "/api/session/active") Json.obj("data" to Json.obj()) else JsonArray() }
+        assertThrows(IllegalStateException::class.java) { other.send("GET", "/permission") }
     }
 
     @Test fun `an active session that cannot be located rejects the pending snapshot`() {

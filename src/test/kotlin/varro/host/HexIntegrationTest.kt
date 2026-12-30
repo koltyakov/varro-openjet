@@ -107,7 +107,7 @@ class HexIntegrationTest {
         val runtime = Runtime()
         integration(runtime).use { hex ->
             val idle = CountDownLatch(1)
-            assertEquals("recording", hex.request(Action.START) { if (it.state == "idle") idle.countDown() }.join().state)
+            assertEquals("recording", hex.request(Action.START, { if (it.state == "idle") idle.countDown() }).join().state)
             runtime.state = "idle"
             assertTrue(idle.await(2, TimeUnit.SECONDS))
         }
@@ -123,6 +123,48 @@ class HexIntegrationTest {
         catch (expected: IllegalStateException) { assertTrue(expected.message!!.contains("timed out")) }
         try { runtime.run(listOf("/usr/bin/head", "-c", "1048577", "/dev/zero"), 2_000); fail("Expected output bound") }
         catch (expected: java.util.concurrent.ExecutionException) { assertTrue(expected.cause!!.message!!.contains("safety limit")) }
+    }
+
+    @Test fun `explains why an open Hex cannot dictate and recovers when the listener starts`() {
+        val permissions = { field: String, value: Any -> Json.obj(field to value) }
+        val cases = listOf(
+            Triple("Waiting for setup", permissions("accessibility", "needs-settings"), "Turn on Hex in System Settings → Privacy & Security → Accessibility."),
+            Triple("Waiting for setup", permissions("microphone", "needs-settings"), "Turn on Hex in System Settings → Privacy & Security → Microphone."),
+            Triple("Waiting for setup", permissions("accessibility", "needs-request"), "Grant Accessibility access in Hex setup."),
+            Triple("Waiting for setup", permissions("microphone", "needs-request"), "Allow microphone access in Hex setup."),
+            Triple("Waiting for setup", permissions("accessibility", "needs-restart"), "Quit and reopen Hex to apply permission changes."),
+            Triple("Waiting for setup", permissions("transcription_model", false), "Set up a transcription model in Hex."),
+            Triple("Waiting for setup", null, "Finish dictation setup in Hex."),
+            Triple("No microphone", null, "Connect a microphone or select one in Hex."),
+            Triple(null, null, "Hex is open. Check its dictation settings."),
+        )
+        for ((listener, permission, reason) in cases) {
+            val runtime = Runtime().apply { execute = { reply("status", "listener" to Json.obj("running" to false, "status" to listener),
+                "capture" to Json.obj("state" to "unknown"), "permissions" to permission) } }
+            integration(runtime).use { hex ->
+                hex.request(Action.STATUS).join().let { assertTrue(it.available); assertFalse(it.running); assertEquals(reason, it.disabledReason); assertNull(it.error) }
+                assertEquals(reason, hex.request(Action.START).join().error)
+                assertTrue(runtime.commands.all { it.first[1] == "status" })
+                runtime.execute = null
+                hex.request(Action.STATUS).join().let { assertTrue(it.running); assertNull(it.disabledReason) }
+            }
+        }
+    }
+
+    @Test fun `does not take ownership when another window wins the race to start Hex`() {
+        val runtime = Runtime()
+        runtime.execute = { command ->
+            if (command[1] == "status") reply("status", "listener" to Json.obj("running" to true), "capture" to Json.obj("state" to runtime.state))
+            else { runtime.state = "recording"; reply("done", "changed" to false) }
+        }
+        integration(runtime).use { hex ->
+            hex.request(Action.START).join().let {
+                assertFalse(it.running); assertEquals("idle", it.state); assertEquals("Hex is recording elsewhere.", it.disabledReason)
+            }
+            assertNull(hex.recordingViewId)
+            hex.request(Action.CANCEL).join()
+            assertEquals(1, runtime.commands.count { it.first[1] == "dictation" })
+        }
     }
 
     companion object {

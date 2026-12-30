@@ -20,10 +20,18 @@ internal class HandyIntegration(
 ) : com.intellij.openapi.Disposable {
     enum class Action(val wireName: String) { STATUS("status"), START("start"), STOP("stop"), CANCEL("cancel") }
     data class Request(val requestId: String, val action: Action)
-    data class Status(val available: Boolean, val running: Boolean, val error: String? = null, val state: String = "idle", val revision: Long = 0, val provider: String? = null) {
+    data class Status(val available: Boolean, val running: Boolean, val error: String? = null, val state: String = "idle",
+                      /** Null for a reply that observed nothing. The webview then applies it regardless of order. */
+                      val revision: Long? = null, val provider: String? = null, val disabledReason: String? = null, val recordingId: String? = null) {
         fun payload(requestId: String): JsonObject = Json.obj(
-            "requestId" to requestId, "available" to available, "running" to running, "state" to state, "revision" to revision,
-        ).apply { error?.let { addProperty("error", it) }; provider?.let { addProperty("provider", it) } }
+            "requestId" to requestId, "available" to available, "running" to running, "state" to state,
+        ).apply {
+            revision?.let { addProperty("revision", it) }
+            error?.let { addProperty("error", it) }
+            provider?.let { addProperty("provider", it) }
+            disabledReason?.let { addProperty("disabledReason", it) }
+            recordingId?.let { addProperty("recordingId", it) }
+        }
     }
 
     private val lock = Any()

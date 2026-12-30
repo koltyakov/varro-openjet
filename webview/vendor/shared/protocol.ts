@@ -1,4 +1,9 @@
 import type { OpenCodeInstallMethod } from './opencode-install';
+import type {
+  ConnectionNoticeKind,
+  ConnectionNotices,
+  ConnectionReport,
+} from './connection-notices';
 import type { DroppedContentDirectory } from './dropped-content-policy';
 import type { ExtensionContext } from './extension-context';
 import type { FileReference } from './file-reference';
@@ -334,10 +339,14 @@ export type SessionLookup = {
   external: boolean;
 };
 
+export const SESSION_SUMMARY_LIMIT_COOLDOWN_MS = 5 * 60_000;
+
 export type SessionDiffSummary = {
   files: number;
   filesTruncated?: boolean;
   historyStatsUnavailable?: boolean;
+  /** A size limit prevented a full read. Subagent totals include available usage snapshots. */
+  historyLimit?: 'session' | 'subagent';
   additions: number;
   deletions: number;
   tokens: number;
@@ -612,6 +621,15 @@ export type QuotaContinuationUpdate =
   | QuotaContinuation
   | { sessionId: string; messageId: string; resetAt: null };
 
+/** What the retry budget shared by all Varro hosts allows after one failure. */
+export type RetryReservation =
+  /** `messageId` is the failed message, which the claim must name again. */
+  | { state: 'scheduled'; messageId: string; attempt: number; at: number }
+  /** Another view or host continues this chat. */
+  | { state: 'claimed' }
+  | { state: 'exhausted' }
+  | { state: 'stopped' };
+
 export type ServerStatus =
   | {
       state: 'starting';
@@ -748,6 +766,7 @@ export type VarroSessionEndpointAction =
   | 'pin'
   | 'reorder-pin'
   | 'todo'
+  | 'retry'
   | 'rename-if-untitled';
 
 export function buildVarroSessionEndpoint(
@@ -1021,7 +1040,12 @@ export type WindowChatTheme = {
   counterpart: { name: string; kind: WebviewThemeKind; colors: Record<string, string> } | null;
 };
 
-export type DesktopSessionPaneSide = 'left' | 'right';
+export type DesktopSessionPaneSide = 'left' | 'right' | 'hidden';
+
+export function isDesktopSessionPaneSide<T>(value: T): value is T & DesktopSessionPaneSide {
+  return value === 'left' || value === 'right' || value === 'hidden';
+}
+
 /** How plain Enter delivers a message while the session is busy; Cmd/Ctrl+Enter uses the other. */
 export type BusySendMode = 'queue' | 'steer';
 export type DraftScope = 'shared' | 'perSession';
@@ -1114,6 +1138,8 @@ export type QueuedMessageSnapshot = {
   followupTitle?: string;
   agent?: string;
   paused?: boolean;
+  /** The Stop that paused it. A view that resumes the message has seen that Stop. */
+  heldAt?: number;
   droppedFiles: DroppedFile[];
   clipboardImages: ClipboardImageSnapshot[];
   nativePdfs?: NativePdfAttachment[];
@@ -1142,6 +1168,15 @@ export type HostCapabilities = {
    * more has arrived while the page was hidden or disconnected, instead of moving to the new end.
    */
   holdsTextOnReturn?: boolean;
+};
+
+export type EditorTabsState = {
+  open: boolean;
+  /** Visible root sessions across all editor groups. */
+  sessionIds: string[];
+  openSessionIds: string[];
+  /** Only the active group's active tab, absent for files and drafts. */
+  activeSessionId?: string;
 };
 
 export type InitialWebviewState = {
@@ -1192,6 +1227,7 @@ export type InitialWebviewState = {
   editorSessionIds?: string[];
   /** Root session ids open in editor tabs, including hidden tabs. */
   openEditorSessionIds?: string[];
+  activeEditorSessionId?: string;
   siblingWorkspaceAlerts?: SiblingWorkspaceAlert[];
   permissionAutomation?: { owner: boolean; lease: number };
   interruptedSessionIds?: string[];
@@ -1221,12 +1257,17 @@ export type RalphStatePayload = {
   activeIds: string[];
 };
 
-export type DictationProvider = 'handy' | 'hex';
+export type DictationProvider = 'handy' | 'hex' | 'wispr';
 export type DictationAction = 'status' | 'start' | 'stop' | 'cancel';
 export type DictationRecordingState = 'idle' | 'recording' | 'processing' | 'unknown';
 export type DictationStatus = {
   available: boolean;
+  /** The provider's dictation listener is running. The app alone may be open during setup. */
   running: boolean;
+  /** Guidance for a disabled mic after a successful status check. */
+  disabledReason?: string;
+  /** Start request that owns continuous dictation in this composer. */
+  recordingId?: string;
   state: DictationRecordingState;
   provider?: DictationProvider;
   /** Orders state observations and unsolicited updates within this host. */
@@ -1235,6 +1276,7 @@ export type DictationStatus = {
 };
 
 export type ExtensionMessage =
+  | { type: 'dictation/phrase'; payload: { recordingId: string; text: string } }
   | {
       type: 'dictation/result';
       payload: DictationStatus & { requestId: string };
@@ -1355,8 +1397,9 @@ export type ExtensionMessage =
   | { type: 'model-preferences/sync'; payload: ModelPreferences }
   | {
       type: 'editor-tabs/state';
-      payload: { open: boolean; sessionIds: string[]; openSessionIds: string[] };
+      payload: EditorTabsState;
     }
+  | { type: 'connection-notices/update'; payload: ConnectionNotices }
   | { type: 'sibling-workspace-alerts/update'; payload: SiblingWorkspaceAlert[] }
   /** Unfinished OpenCode V2 schedules in the view's folder; null hides the composer count. */
   | { type: 'schedules/summary'; payload: SchedulesSummary | null }
@@ -1375,6 +1418,7 @@ export type ExtensionMessage =
     }
   | { type: 'command/highlight-session' }
   | { type: 'command/focus-input' }
+  | { type: 'command/toggle-dictation' }
   | { type: 'command/attach-problems'; payload: { diagnostics: EditorDiagnostic[] } }
   | { type: 'command/search-sessions' }
   | { type: 'command/open-attention-sessions' }
@@ -1404,7 +1448,12 @@ export type PromptCacheHistorySample = {
 export type WebviewMessage =
   | {
       type: 'dictation/request';
-      payload: { requestId: string; action: DictationAction; provider?: DictationProvider };
+      payload: {
+        requestId: string;
+        action: DictationAction;
+        provider?: DictationProvider;
+        recordingId?: string;
+      };
     }
   | { type: 'context/request' }
   | { type: 'workspace/select'; payload: { path: string; requestId: number } }
@@ -1452,6 +1501,8 @@ export type WebviewMessage =
   | { type: 'chat/new-window' }
   | { type: 'window-chat-theme/set-reversed'; payload: { reversed: boolean } }
   | { type: 'editor/route-changed'; payload: { route: WebviewRoute } }
+  | { type: 'connection-notices/report'; payload: ConnectionReport }
+  | { type: 'connection-notices/dismiss'; payload: { kind: ConnectionNoticeKind } }
   | {
       type: 'session-model/update';
       payload: { sessionId: string; model: ChatModelSelection | null; selectionId?: string };

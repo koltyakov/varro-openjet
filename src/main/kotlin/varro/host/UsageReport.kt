@@ -105,7 +105,7 @@ class UsageReport(
     ) {
         checkCancelled()
         val messages = try {
-            val data = request("/session/${encode(id)}/message", RequestOptions(directory = session.str("directory"))).data
+            val data = request("/session/${encode(id)}/message", RequestOptions(directory = session.str("directory"), keepCompactionUsage = apiVersion() == 2)).data
             data.asArrayOrNull() ?: data.asObjectOrNull().arr("data") ?: error("Malformed message history")
         } catch (failure: com.intellij.openapi.progress.ProcessCanceledException) {
             throw failure
@@ -114,6 +114,7 @@ class UsageReport(
             return
         }
         val seen = mutableSetOf<String>()
+        val compactions = AuxiliaryUsage.Compactions()
         val remainder = if (apiVersion() == 2) session.obj("tokens")?.let { tokens ->
             runCatching { AuxiliaryUsage.validate(Json.obj("source" to "unrecorded", "tokens" to tokens)); AuxiliaryUsage.Remainder(tokens) }.getOrNull()
         } else null
@@ -121,6 +122,11 @@ class UsageReport(
         val identity = session.obj("metadata").obj("varroLegacyImport").str("sourceSessionID") ?: id
         messages.forEach { value ->
             var info = value.asObjectOrNull().obj("info") ?: value.asObjectOrNull() ?: return@forEach
+            info.obj("compactionUsage")?.let { recorded ->
+                AuxiliaryUsage.compaction(Json.obj("id" to info.get("id"), "time" to info.get("time"), "model" to recorded.get("model"), "tokens" to recorded.get("tokens")))
+                    ?.takeIf { seen.add(it.str("id")!!) }?.let(compactions::add)
+                return@forEach
+            }
             if (info.str("role") != "assistant") return@forEach
             val messageId = info.str("id") ?: return@forEach
             if (!seen.add(messageId)) return@forEach
@@ -141,7 +147,8 @@ class UsageReport(
                 warn("Could not read auxiliary usage for session $id", failure)
                 emptyList()
             }
-            auxiliary.forEach { checkCancelled(); remainder?.subtract(it); addUsage(id, it) }
+            auxiliary.forEach { checkCancelled(); remainder?.subtract(it); addUsage(id, compactions.attribute(it)) }
+            remainder?.let { compactions.recover(it) { info -> checkCancelled(); addUsage(id, info) } }
             remainder?.info()?.let { addUsage(id, it) }
         }
     }
@@ -244,7 +251,7 @@ class UsageReport(
 
     private fun route(info: JsonObject) =
         "${info.str("providerID") ?: info.obj("model").str("providerID") ?: "unknown"}\u0000${info.str("modelID") ?: info.obj("model").str("id") ?: info.obj("model").str("modelID") ?: "unknown"}" +
-            (info.str("source")?.let { "\u0000$it" } ?: "")
+            (AuxiliaryUsage.unattributedSource(info)?.let { "\u0000$it" } ?: "")
 
     private fun render(
         now: Long,

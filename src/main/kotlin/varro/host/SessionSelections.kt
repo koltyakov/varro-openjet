@@ -95,6 +95,18 @@ class SessionSelections(
         confirmed
     }
 
+    /** Installs [mode] in another client's session that passes [verify], and confirms its rules and mode together. */
+    fun installExternalMode(id: String, mode: String, directory: String, verify: (JsonObject) -> Boolean): Boolean = write(id) {
+        val session = request("GET", "/session/$id", null, directory).asObjectOrNull()
+        if (session.str("id") != id || !verify(session!!)) return@write false
+        val confirmed = rules.installMode(id, mode, null, directory)
+        check(confirmed.str("id") == id && confirmed.obj("metadata").obj("varro").str("permissionMode") == mode &&
+            SessionPermissionRules.split(confirmed).mode == mode) { "OpenCode did not confirm the external session permission mode" }
+        orders[id] = ReadOrder.next()
+        restore(id, confirmed.obj("metadata"))
+        true
+    }
+
     private fun update(id: String, selection: JsonObject, directory: String?, selectionId: String? = null) {
         require(id.matches(Regex("[A-Za-z0-9_-]+"))) { "Invalid session id" }
         val path = "/session/$id"

@@ -127,6 +127,7 @@ import {
 } from './SessionActionsMenu';
 import { SharedSessionIcon } from './SharedSessionIcon';
 import { isNumber, isString, type UnknownRecord, isObject } from '../../lib/runtime-values';
+import { Notice } from '../Notice';
 import { UiIcon } from '../UiIcon';
 import { PlusIcon } from '../PlusIcon';
 import {
@@ -345,7 +346,7 @@ function SessionHistoryScopePicker(props: {
   const retryLoadScope = () => {
     if (loadFailure() !== 'failed') return;
     // Clearing the error removes the banner, so its focused Retry hands over to the inline one.
-    if (document.activeElement?.closest('.session-action-feedback')) retryElement?.focus();
+    if (document.activeElement?.closest('.chat-transport-notice')) retryElement?.focus();
     clearLoadError();
     setLoadFailure('retrying');
     void loadScope(props.directory);
@@ -679,10 +680,12 @@ function activateSessionRow(
   if (revealSessionEditor(session, diffSummary)) return;
   if (props.embedded && state.activeSessionId === session.id) {
     props.onActiveSessionReselect?.();
-    return;
+  } else {
+    openSessionWithDisplayedModel(session, diffSummary);
+    if (!props.embedded) setShowSessionPicker(false);
   }
-  openSessionWithDisplayedModel(session, diffSummary);
-  if (!props.embedded) setShowSessionPicker(false);
+  // Mouse activation cancels the browser's default focus change on pointer down.
+  requestComposerFocus();
 }
 
 function openSessionInEditor(session: Session, diffSummary: SessionDiffSummary | null) {
@@ -1430,12 +1433,16 @@ function SessionListSkeleton(props: { empty: boolean; label: string; debounce?: 
 
 function SessionListPageError(props: { message: string; onRetry: () => void }) {
   return (
-    <div class="session-list-continuation-error" role="alert">
-      <span>{props.message}</span>
-      <button type="button" onClick={props.onRetry}>
-        Retry
-      </button>
-    </div>
+    <Notice
+      tone="error"
+      class="session-list-continuation-error"
+      message={props.message}
+      action={
+        <button type="button" onClick={props.onRetry}>
+          Retry
+        </button>
+      }
+    />
   );
 }
 
@@ -1598,6 +1605,15 @@ export function SessionListView(props: {
   class?: string;
 }) {
   const diffSummaryOwner = Symbol('session-list');
+  const editorTabs = createMemo(() => {
+    const tabs = new Map<string, 'background' | 'visible' | 'active'>();
+    if (props.embedded || !supportsEditors()) return tabs;
+    for (const id of state.openEditorSessionIds) tabs.set(id, 'background');
+    for (const id of state.editorSessionIds) {
+      tabs.set(id, state.activeEditorSessionId === id ? 'active' : 'visible');
+    }
+    return tabs;
+  });
   const [visible, setVisible] = createSignal(!document.hidden);
   onSettled(() => {
     const cleanups: Array<() => void> = [];
@@ -2922,6 +2938,7 @@ export function SessionListView(props: {
               isSummaryLoading={
                 diffSummary()?.status === 'loading' && diffSummary()?.stats === null
               }
+              summaryFailed={diffSummary()?.status === 'error'}
               tokens={
                 diffSummary()?.stats?.historyStatsUnavailable
                   ? null
@@ -3061,6 +3078,7 @@ export function SessionListView(props: {
               }}
               onOpenSubagents={props.onOpenSubagents}
               onActiveSessionReselect={props.onActiveSessionReselect}
+              editorTab={editorTabs().get(sessionId)}
               embedded={props.embedded}
             />
           );
@@ -3455,17 +3473,20 @@ export function SessionListView(props: {
           </Match>
           <Match when={loadErrorMessage()}>
             {(message) => (
-              <div class="session-empty session-load-error" role="alert">
-                <span>{message()}</span>
-                <button
-                  type="button"
-                  class="session-load-error-retry"
-                  disabled={isRetryingLoad()}
-                  onClick={() => void retryLoadSessions()}
-                >
-                  {isRetryingLoad() ? 'Retrying…' : 'Retry'}
-                </button>
-              </div>
+              <Notice
+                tone="error"
+                class="session-load-error"
+                message={message()}
+                action={
+                  <button
+                    type="button"
+                    disabled={isRetryingLoad()}
+                    onClick={() => void retryLoadSessions()}
+                  >
+                    {isRetryingLoad() ? 'Retrying…' : 'Retry'}
+                  </button>
+                }
+              />
             )}
           </Match>
           <Match when={isSearchingAllSessions()}>
@@ -4048,12 +4069,19 @@ function RecycleBinListItem(props: {
   );
 }
 
+const EDITOR_TAB_LABELS = {
+  background: 'Open in a background tab',
+  visible: 'Visible in another editor group',
+  active: 'Active editor',
+};
+
 function SessionListItem(props: {
   observe: (element: HTMLElement) => void;
   session: (typeof state.sessions)[number];
   summaryUpdated: number;
   diffSummary: SessionDiffSummary | null;
   isSummaryLoading: boolean;
+  summaryFailed: boolean;
   tokens: number | null;
   durationMs: number | null;
   activeStartedAt: number | null;
@@ -4097,6 +4125,7 @@ function SessionListItem(props: {
   onReorderPinned: (direction: -1 | 1) => void;
   onOpenSubagents?: (parentSessionId: string) => void;
   onActiveSessionReselect?: () => void;
+  editorTab?: keyof typeof EDITOR_TAB_LABELS;
   embedded?: boolean;
 }) {
   let rowRef: HTMLDivElement | undefined;
@@ -4106,7 +4135,8 @@ function SessionListItem(props: {
   let pointerClickTimer: ReturnType<typeof setTimeout> | undefined;
   const [shouldLoadSummary, setShouldLoadSummary] = createSignal(false);
   const isFocused = () => props.focusedIndex() === props.itemIndex();
-  const isActive = () => !!props.embedded && state.activeSessionId === props.session.id;
+  const isActive = () =>
+    props.embedded ? state.activeSessionId === props.session.id : props.editorTab === 'active';
   const showActions = () => props.actions.sessionId() === props.session.id;
   const status = () => state.sessionStatus[props.session.id];
   const backgroundServices = createMemo(() => {
@@ -4140,7 +4170,13 @@ function SessionListItem(props: {
     }
     return { files: unique.size, iterations: run.iterations.length };
   };
-  const summaryStats = () => props.diffSummary ?? getSessionSummaryStats(props.session);
+  const summaryStats = () => {
+    const summary = props.diffSummary;
+    if (summary?.historyLimit === 'session' && summary.filesTruncated) {
+      return getSessionSummaryStats(props.session, summary);
+    }
+    return summary ?? getSessionSummaryStats(props.session);
+  };
   const sessionCost = () => {
     const summary = props.diffSummary;
     if (summary?.historyStatsUnavailable) return '';
@@ -4386,6 +4422,7 @@ function SessionListItem(props: {
       }}
       class={`session-item ${isActive() ? 'active' : ''} ${props.isPinned ? 'is-pinned' : ''} ${props.isDraggingPinned ? 'is-dragging-pinned' : ''} ${props.isDragOverPinned ? 'is-drag-over-pinned' : ''} ${props.startsUnpinnedGroup ? 'starts-unpinned-group' : ''} ${showActions() ? 'is-context-selected' : ''} ${props.actions.sessionId() && !showActions() ? 'is-context-obscured' : ''} ${isFocused() ? 'keyboard-focus' : ''} ${modelDetails() ? 'has-model-details' : ''}`}
       data-session-id={props.session.id}
+      data-editor-tab={props.editorTab}
       data-selection={props.selection}
       data-tree-depth={props.treeGuides.length > 0 ? props.treeGuides.length : undefined}
       inert={props.actions.sessionId() ? true : undefined}
@@ -4571,18 +4608,36 @@ function SessionListItem(props: {
                     />
                   }
                 >
-                  <Show when={summaryStats()}>
+                  <Show
+                    when={summaryStats()}
+                    fallback={props.summaryFailed ? 'Statistics unavailable' : null}
+                  >
                     {(summary) => (
-                      <Show when={!summary().filesTruncated} fallback={<>Large change set</>}>
+                      <Show
+                        when={!summary().filesTruncated}
+                        fallback={
+                          props.diffSummary?.historyLimit === 'session'
+                            ? 'Session too large to summarize'
+                            : 'Large change set'
+                        }
+                      >
+                        <Show when={props.diffSummary?.historyLimit === 'subagent'}>
+                          <span title="Some subagent histories were too large to include in file and token totals">
+                            Partial
+                          </span>
+                          {' · '}
+                        </Show>
                         {summary().files} file
                         {summary().files !== 1 ? 's' : ''}
-                        {' · '}
-                        <span class="diff-lines-added">
-                          +{formatEditCount(summary().additions)}
-                        </span>{' '}
-                        <span class="diff-lines-removed">
-                          -{formatEditCount(summary().deletions)}
-                        </span>
+                        <Show when={summary().additions > 0 || summary().deletions > 0}>
+                          {' · '}
+                          <span class="diff-lines-added">
+                            +{formatEditCount(summary().additions)}
+                          </span>{' '}
+                          <span class="diff-lines-removed">
+                            -{formatEditCount(summary().deletions)}
+                          </span>
+                        </Show>
                       </Show>
                     )}
                   </Show>
@@ -4711,11 +4766,37 @@ function SessionListItem(props: {
             <span class="session-item-subagents-count">{props.subagentCount}</span>
           </button>
         </Show>
-        <span
-          class="session-item-age"
-          title={new Date(props.session.time.updated).toLocaleString()}
-        >
-          {formatRelativeAge(props.session.time.updated, props.ageNow())}
+        <span class="session-item-stamp">
+          <Show when={props.editorTab}>
+            {(tab) => (
+              <span
+                class="session-item-editor-tab"
+                role="img"
+                aria-label={EDITOR_TAB_LABELS[tab()]}
+                title={EDITOR_TAB_LABELS[tab()]}
+              >
+                <svg width="16" height="16" viewBox="0 0 16 16" aria-hidden="true">
+                  <path
+                    d="M1.5 3.5a1 1 0 0 1 1-1h11a1 1 0 0 1 1 1v9a1 1 0 0 1-1 1h-11a1 1 0 0 1-1-1zM8 2.5v3h6.5"
+                    fill="none"
+                    stroke="currentColor"
+                    stroke-width="1.2"
+                    stroke-linejoin="round"
+                  />
+                  <path
+                    d="M2 3h6v3h6v7H2z"
+                    fill={tab() === 'background' ? 'none' : 'currentColor'}
+                  />
+                </svg>
+              </span>
+            )}
+          </Show>
+          <span
+            class="session-item-age"
+            title={new Date(props.session.time.updated).toLocaleString()}
+          >
+            {formatRelativeAge(props.session.time.updated, props.ageNow())}
+          </span>
         </span>
       </div>
       <Show when={showActions()}>

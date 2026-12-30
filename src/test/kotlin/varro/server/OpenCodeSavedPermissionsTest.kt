@@ -165,6 +165,24 @@ class OpenCodeSavedPermissionsTest {
         assertEquals(listOf("/api/permission/saved/saved", "/api/permission/saved/saved"), mutations)
     }
 
+    @Test fun `approvals stay editable when OpenCode gives the repository a new project ID`() {
+        var stored = Json.array(emptyList<Any>())
+        var project = "old"
+        val service = OpenCodeSavedPermissions({ 2 }, persist = { stored = it }) { _, path, _, _ -> OpenCodeResponse(when {
+            path == "/project/current" -> Json.obj("id" to project)
+            path == "/openapi.json" -> spec()
+            path.startsWith("/api/permission/saved?") -> Json.obj("data" to listOf(
+                Json.obj("id" to "saved", "projectID" to project, "action" to "shell", "resource" to "git *")))
+            else -> error("Unexpected $path")
+        }) }
+        service.approved(listOf(observed().apply { addProperty("projectID", "old") }), RequestOptions())
+        project = "new"
+        val listed = service.handle("GET", null, null, RequestOptions())
+        assertEquals(true, listed.arr("rules")!!.single().asJsonObject.bool("editable"))
+        assertFalse(listed.has("untrackedRules"))
+        assertEquals("new", stored.single().asJsonObject.obj("rule").str("projectID"))
+    }
+
     @Test fun `removed native ID cannot adopt an unobserved replacement with the same scope`() {
         var stored = Json.array(emptyList<Any>())
         var id = "saved"

@@ -1,11 +1,13 @@
 package varro.host
 
 import com.google.gson.JsonElement
+import com.google.gson.JsonNull
 import com.google.gson.JsonObject
 import varro.protocol.Json
 import varro.protocol.arr
 import varro.protocol.asObjectOrNull
 import varro.protocol.bool
+import varro.protocol.hasNonNull
 import varro.protocol.long
 import varro.protocol.num
 import varro.protocol.obj
@@ -15,23 +17,23 @@ import varro.protocol.strings
 /** Port of Varro's session-summary.ts. Token totals exclude cache reads. */
 internal object SessionSummary {
     data class History(val messages: List<JsonObject>, val descendants: List<Descendant> = emptyList(),
-        val contextCharacters: JsonObject? = null, val contextInputTokens: Double? = null)
+        val contextCharacters: JsonObject? = null, val contextInputTokens: Double? = null,
+        /** A size limit dropped at least one subagent's messages. Its token snapshot is still counted. */
+        val subagentHistoryLimited: Boolean = false)
     data class Descendant(val tokens: JsonObject?, val messages: List<JsonObject>,
         val contextCharacters: JsonObject? = null, val contextInputTokens: Double? = null)
 
-    private val fileKeys = listOf("relativePath", "file", "path", "filePath", "filepath", "filename")
+    val fileKeys = listOf("relativePath", "file", "path", "filePath", "filepath", "filename")
     private val changeTools = setOf(
-        "apply_patch", "edit", "write", "create", "file_edit", "file_write", "file_create",
+        "patch", "apply_patch", "edit", "write", "create", "file_edit", "file_write", "file_create",
         "update_file", "replace", "insert", "apply_edit", "apply_diff", "delete", "remove",
         "unlink", "rm", "file_delete", "file_remove", "move", "mv", "rename", "file_move", "file_rename",
     )
     private val generated = Regex("(?:^|/)(?:node_modules|\\.venv|venv|\\.tox|__pycache__)(?:/|$)")
+    private val drive = Regex("^[A-Za-z]:/")
 
     fun summarize(history: History, diffs: JsonElement? = null, metadata: JsonObject? = null): JsonObject {
-        val remoteEdits = summarizeDiffs(diffRecords(diffs))
-        val edits = if (listOf("files", "additions", "deletions").any { remoteEdits.long(it) != 0L }) {
-            remoteEdits
-        } else messageEdits(history.messages)
+        val edits = edits(history.messages, history.descendants.map { it.messages }, diffs)
         val session = messageTokens(history.messages)
         val subagents = emptyUsage()
         history.descendants.forEach { descendant ->
@@ -39,7 +41,8 @@ internal object SessionSummary {
             addUsage(subagents, if (snapshot.getValue("total") > 0) snapshot else messageTokens(descendant.messages))
         }
         edits.addProperty("tokens", spent(session) + spent(subagents))
-        edits.add("tokenBreakdown", Json.obj(
+        if (history.subagentHistoryLimited) edits.addProperty("historyLimit", "subagent")
+        else edits.add("tokenBreakdown", Json.obj(
             "session" to usageWithCost(session, messageCost(history.messages)),
             "subagents" to usageWithCost(subagents, history.descendants.sumOf { messageCost(it.messages) }),
             "subagentCount" to history.descendants.size,
@@ -59,11 +62,21 @@ internal object SessionSummary {
             edits.addProperty("historyStatsUnavailable", true)
             edits.remove("tokenBreakdown")
         }
+        if (history.subagentHistoryLimited) return edits
         val contexts = listOf(history.contextCharacters to history.contextInputTokens) +
             history.descendants.map { it.contextCharacters to it.contextInputTokens }
         val breakdown = contextBreakdown(contexts)
         if (breakdown.isNotEmpty()) edits.add("nestedContextBreakdown", Json.array(breakdown))
         return edits
+    }
+
+    /** Descendant usage cannot complete a missing root, but file counts from the diff are independent of it. */
+    fun rootLimited(diffs: JsonElement?): JsonObject = edits(null, emptyList(), diffs).apply {
+        addProperty("historyLimit", "session")
+        addProperty("historyStatsUnavailable", true)
+        addProperty("tokens", 0)
+        addProperty("durationMs", 0)
+        add("activeStartedAt", JsonNull.INSTANCE)
     }
 
     /** Distinct models with recorded usage in the session and its nested sessions. */
@@ -118,37 +131,65 @@ internal object SessionSummary {
     private fun isDiff(record: JsonObject) = record.str("file") != null ||
         listOf("additions", "deletions", "added", "removed").any { count(record, it) != null }
 
-    private fun summarizeDiffs(diffs: List<JsonObject>): JsonObject {
-        val relative = mutableSetOf<String>()
-        val absolute = mutableSetOf<String>()
-        val suffixes = mutableSetOf<String>()
-        var files = 0
+    private class Totals {
+        private val relative = mutableSetOf<String>()
+        private val absolute = mutableSetOf<String>()
+        private val suffixes = mutableSetOf<String>()
+        private var files = 0
+        private var additions = 0L
+        private var deletions = 0L
         var valid = 0
-        var additions = 0L
-        var deletions = 0L
-        for (diff in diffs) {
-            if (!isDiff(diff)) continue
-            val file = diff.str("file")?.replace('\\', '/')?.removePrefix("./")
-            if (file != null && generated.containsMatchIn(file)) continue
+            private set
+
+        fun hasFile(file: String) = if (isAbsolute(file)) file in absolute || suffixes(file).any { it in relative }
+            else file in relative || file in suffixes
+
+        fun add(diff: JsonObject) {
+            if (!isDiff(diff)) return
+            val file = diff.str("file")?.let(::normalizeFile)
+            if (file != null && generated.containsMatchIn(file)) return
             valid++
-            if (!file.isNullOrEmpty()) {
-                val isAbsolute = file.startsWith('/') || Regex("^[A-Za-z]:/").containsMatchIn(file)
-                val fileSuffixes = file.indices.filter { file[it] == '/' }.map { file.substring(it + 1) }.filter { it.isNotEmpty() }
-                val duplicate = if (isAbsolute) file in absolute || fileSuffixes.any { it in relative }
-                    else file in relative || file in suffixes
-                if (!duplicate) {
-                    files++
-                    if (isAbsolute) { absolute.add(file); suffixes.addAll(fileSuffixes) } else relative.add(file)
-                }
+            if (!file.isNullOrEmpty() && !hasFile(file)) {
+                files++
+                if (isAbsolute(file)) { absolute.add(file); suffixes.addAll(suffixes(file)) } else relative.add(file)
             }
             additions += count(diff, "additions") ?: count(diff, "added") ?: 0
             deletions += count(diff, "deletions") ?: count(diff, "removed") ?: 0
         }
-        return Json.obj("files" to (if (files > 0) files else valid), "additions" to additions, "deletions" to deletions)
+
+        fun result() = Json.obj("files" to (if (files > 0) files else valid), "additions" to additions, "deletions" to deletions)
     }
 
-    private fun messageEdits(messages: List<JsonObject>): JsonObject {
-        val diffs = mutableListOf<JsonObject>()
+    private fun normalizeFile(file: String) = file.replace('\\', '/').removePrefix("./")
+    private fun isAbsolute(file: String) = file.startsWith('/') || drive.containsMatchIn(file)
+    private fun suffixes(file: String) = file.indices.filter { file[it] == '/' }.map { file.substring(it + 1) }.filter { it.isNotEmpty() }
+
+    /** [messages] is null when the root history was too large to read. */
+    private fun edits(messages: List<JsonObject>?, descendants: List<List<JsonObject>>, snapshot: JsonElement?): JsonObject {
+        val totals = Totals()
+        diffRecords(snapshot).forEach(totals::add)
+        // A root snapshot can include subagent changes. Exclude its paths before adding
+        // any history edits so repeated edits to a new path still contribute line counts.
+        val hasSnapshot = totals.valid > 0
+        val edits = mutableListOf<JsonObject>()
+        var truncated = messages == null
+        if (!hasSnapshot && messages != null && collectEdits(messages, edits)) truncated = true
+        for (history in descendants) if (collectEdits(history, edits)) truncated = true
+        val additional = if (hasSnapshot) edits.filter { edit -> edit.str("file")?.let { !totals.hasFile(normalizeFile(it)) } ?: true } else edits
+        additional.forEach(totals::add)
+        return totals.result().apply { if (truncated && totals.valid == 0) addProperty("filesTruncated", true) }
+    }
+
+    /** Whether a projected part can contribute edits, so readers can drop the rest. */
+    fun canEdit(part: JsonObject): Boolean = part.str("type") == "patch" || part.str("type") == "tool" &&
+        (part.obj("state").obj("metadata").arr("files") != null || isChangeTool(part.str("tool")))
+
+    private fun isChangeTool(tool: String?) = tool != null && tool.trim().lowercase().substringAfterLast('.') in changeTools
+
+    private fun firstCount(source: JsonObject, vararg keys: String) = keys.firstNotNullOfOrNull { key -> source.get(key)?.takeUnless { it.isJsonNull } }
+
+    /** Returns whether the server left out some of the edits. */
+    private fun collectEdits(messages: List<JsonObject>, diffs: MutableList<JsonObject>): Boolean {
         var truncated = false
         for (message in messages) {
             val summary = message.obj("info").obj("summary")
@@ -161,26 +202,28 @@ internal object SessionSummary {
                 }
                 if (part.str("type") != "tool" || part.str("tool") == null) continue
                 val state = part.obj("state")
+                if (state.hasNonNull("status") && state.str("status") != "completed") continue
                 val metadata = state.obj("metadata")
                 val metadataFiles = metadata.arr("files")
                 if (metadataFiles != null) {
                     metadataFiles.mapNotNull { it.asObjectOrNull() }.forEach { diff ->
                         fileKeys.take(4).firstNotNullOfOrNull { diff.str(it)?.takeIf(String::isNotEmpty) }?.let {
-                            diffs.add(diff.deepCopy().apply { addProperty("file", it) })
+                            diffs.add(Json.obj("file" to it, "additions" to firstCount(diff, "additions", "linesAdded", "added"),
+                                "deletions" to firstCount(diff, "deletions", "linesRemoved", "removed")))
                         }
                     }
                     continue
                 }
-                if (part.str("tool")!!.trim().lowercase().substringAfterLast('.') !in changeTools) continue
+                if (!isChangeTool(part.str("tool"))) continue
                 val source = metadata?.deepCopy() ?: JsonObject()
-                state.obj("input")?.entrySet()?.forEach { (key, value) -> source.add(key, value) }
+                // Local projections write absent input fields as null, which must not hide the metadata.
+                state.obj("input")?.entrySet()?.forEach { (key, value) -> if (!value.isJsonNull) source.add(key, value) }
                 val file = fileKeys.firstNotNullOfOrNull { source.str(it)?.takeIf(String::isNotEmpty) } ?: continue
-                diffs.add(Json.obj("file" to file,
-                    "additions" to (source.get("additions")?.takeUnless { it.isJsonNull } ?: source.get("linesAdded")),
-                    "deletions" to (source.get("deletions")?.takeUnless { it.isJsonNull } ?: source.get("linesRemoved"))))
+                diffs.add(Json.obj("file" to file, "additions" to firstCount(source, "additions", "linesAdded"),
+                    "deletions" to firstCount(source, "deletions", "linesRemoved")))
             }
         }
-        return summarizeDiffs(diffs).apply { if (truncated && long("files") == 0L) addProperty("filesTruncated", true) }
+        return truncated
     }
 
     private fun emptyUsage() = linkedMapOf("total" to 0L, "input" to 0L, "output" to 0L,

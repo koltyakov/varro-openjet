@@ -40,6 +40,8 @@ class OpenCodeResponseTooLargeException(maxBytes: Long) :
 data class RequestOptions(
     val captureNextCursor: Boolean = false,
     val maxResponseBytes: Long = OpenCodeTransport.RESPONSE_MAX_BYTES,
+    /** For message histories: drop attachments and file bodies while reading, and limit what is kept. */
+    val maxProjectedHistoryBytes: Long? = null,
     /** Skip directory scoping entirely (global endpoints). */
     val unscoped: Boolean = false,
     /** Override the directory this request is scoped to. */
@@ -63,6 +65,8 @@ data class RequestOptions(
     val sessionDirectoryFilter: ((String, String?) -> Boolean)? = null,
     /** Optional work that logs its own outcome. Failures are recorded at info, not warn. */
     val quietFailures: Boolean = false,
+    /** Include the recorded model and tokens of completed V2 compactions in message history. */
+    val keepCompactionUsage: Boolean = false,
     /** V2 calls this at the native admission POST, after session setup and before `/wait`. */
     val admitPrompt: ((post: () -> Any?) -> Any?)? = null,
     /** Final check on the thread that will actually post, after both admission barriers. */
@@ -527,7 +531,11 @@ class OpenCodeTransport(
 
         val text = response.body().use { stream ->
             run {
-                val read = CompletableFuture.supplyAsync({ readBounded(stream, options.maxResponseBytes, options.onResponseBytes) }, bodyExecutor)
+                val read = CompletableFuture.supplyAsync({
+                    if (options.maxProjectedHistoryBytes == null || response.statusCode() !in 200..299)
+                        readBounded(stream, options.maxResponseBytes, options.onResponseBytes)
+                    else HistoryProjection.read(BoundedStream(stream, options.maxResponseBytes, options.onResponseBytes), options.maxProjectedHistoryBytes)
+                }, bodyExecutor)
                 inFlight.add(read)
                 try {
                     var text: String? = null
@@ -984,18 +992,20 @@ class OpenCodeTransport(
     }
 
     private fun readBounded(stream: InputStream, maxBytes: Long, onBytes: ((Int) -> Unit)? = null): String {
-        val buffer = ByteArray(16 * 1024)
         val out = java.io.ByteArrayOutputStream()
-        var total = 0L
-        while (true) {
-            val read = stream.read(buffer)
-            if (read < 0) break
-            onBytes?.invoke(read)
-            total += read
-            if (total > maxBytes) throw OpenCodeResponseTooLargeException(maxBytes)
-            out.write(buffer, 0, read)
-        }
+        BoundedStream(stream, maxBytes, onBytes).copyTo(out, 16 * 1024)
         return out.toString(Charsets.UTF_8)
+    }
+
+    private class BoundedStream(stream: InputStream, private val maxBytes: Long, private val onBytes: ((Int) -> Unit)?) : java.io.FilterInputStream(stream) {
+        private var total = 0L
+        override fun read(): Int = super.read().also { if (it >= 0) received(1) }
+        override fun read(bytes: ByteArray, offset: Int, length: Int): Int = super.read(bytes, offset, length).also { if (it >= 0) received(it) }
+        private fun received(count: Int) {
+            onBytes?.invoke(count)
+            total += count
+            if (total > maxBytes) throw OpenCodeResponseTooLargeException(maxBytes)
+        }
     }
 
     private fun errorMessage(data: JsonElement?, fallback: String): String {

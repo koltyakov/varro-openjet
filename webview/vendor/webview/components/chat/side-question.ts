@@ -20,7 +20,7 @@ import { getSkillReferences } from '../../../shared/skill-reference';
 import { EXTENSION_CONTEXT_MARKER } from '../../../shared/extension-context';
 import { buildSessionSendBody } from '../../hooks/session/session-send';
 import type { SessionSendBody } from '../../hooks/session/session-send';
-import { showSessionActionFeedback } from './SessionActionFeedback';
+import { showComposerNotice } from '../chat-input/ComposerNotice';
 import { getCurrentDocumentEnabled, inputText, requestComposerFocus, state } from '../../lib/state';
 import { PROBLEMS_REFERENCE, problemReferenceMarker } from '../../lib/editor-problems';
 import { stripClipboardImagePlaceholders } from '../../lib/clipboard-images';
@@ -90,17 +90,26 @@ export const [sideQuestionParkedKey, setSideQuestionParkedKey] = createSignal(0,
   ownedWrite: true,
 });
 
-/** Threads that can no longer be continued, whether or not their conversation is active. */
-export function staleSideQuestions(): SideQuestionView[] {
+// A managed OpenCode process can get a new port when it restarts.
+const LOCAL_SERVER = /^http:\/\/(127\.0\.0\.1|localhost):\d+\/?$/;
+
+/** Check every thread, including minimized ones and those in background conversations. */
+export function sideQuestionChanges() {
   const status = state.serverStatus;
-  return sideQuestionViews().filter((view) => {
-    if (status.state !== 'running' || status.apiVersion !== 2 || status.url !== view.serverURL) {
-      return true;
-    }
+  const reconnected: SideQuestionView[] = [];
+  const stale = sideQuestionViews().filter((view) => {
     // A missing record only means that the conversation is not loaded, not that it was deleted.
     const session = state.sessions.find((entry) => entry.id === view.sessionID);
-    return !!session && session.directory !== view.directory;
+    if (session && session.directory !== view.directory) return true;
+    if (status.state === 'starting' && state.serverReconnecting) return false;
+    if (status.state !== 'running' || status.apiVersion !== 2) return true;
+    if (status.url === view.serverURL) return false;
+    const host = state.serverReconnecting && status.url.match(LOCAL_SERVER)?.[1];
+    if (!host || view.serverURL.match(LOCAL_SERVER)?.[1] !== host) return true;
+    reconnected.push(view);
+    return false;
   });
+  return { stale, reconnected, url: status.state === 'running' ? status.url : undefined };
 }
 
 /** Already sent, but its largest item still explains why a conversation is full. */
@@ -109,7 +118,8 @@ function withoutContext({ largestContext }: CapturedContext): CapturedContext {
 }
 
 function serverUnavailableReason(): string | null {
-  if (state.serverStatus.state !== 'running') return 'Connect to OpenCode';
+  if (state.serverReconnecting || state.serverStatus.state !== 'running')
+    return 'Connect to OpenCode';
   if (state.serverStatus.apiVersion !== 2) return 'Requires OpenCode V2';
   return null;
 }
@@ -400,7 +410,7 @@ export function createSideQuestionThread(source: SideQuestionSource) {
     // Waits behind the running question.
     const draft = [question(), text].filter((part) => part.trim()).join('\n');
     if (text && isRunning && draft.length > MAX_SIDE_QUESTION_LENGTH) {
-      return `The side question already has an unsent draft, and both together exceed ${MAX_SIDE_QUESTION_LENGTH.toLocaleString('en-US')} characters. Send or shorten that draft first.`;
+      return `The side question draft would get too long. Both together exceed ${MAX_SIDE_QUESTION_LENGTH.toLocaleString('en-US')} characters. Send or shorten that draft first.`;
     }
     const reason = text && !isRunning ? limitError(text, next) : null;
     if (reason) return reason;
@@ -596,17 +606,17 @@ export function openSideQuestion(question = '', draft = inputText()): boolean {
       captured.largestContext
     );
     if (limitError) {
-      showSessionActionFeedback(limitError, 'warning', undefined, true);
+      showComposerNotice(`Side question is too large: ${limitError}`);
       return false;
     }
   } catch (cause) {
-    showSessionActionFeedback(cause instanceof Error ? cause.message : String(cause), 'warning');
+    showComposerNotice(cause instanceof Error ? cause.message : String(cause));
     return false;
   }
   const current = untrack(sideQuestionView);
   if (current && untrack(current.thread.undoSeconds) === null) {
     const refusal = untrack(() => current.thread.continueWith(prompt, captured));
-    if (refusal) showSessionActionFeedback(refusal, 'warning', undefined, true);
+    if (refusal) showComposerNotice(refusal);
     return !refusal;
   }
   const source: SideQuestionSource = {

@@ -101,7 +101,12 @@ internal class RemoteImages(
                     ?: error("Image redirect is not an allowed HTTPS URL")
                 is Download.Image -> {
                     entry.check()
-                    require(result.bytes.size <= MAX_BYTES && result.format in FORMATS) { "Image response exceeds the download policy" }
+                    require(result.bytes.size <= MAX_BYTES && (result.format in FORMATS || result.format == SVG)) { "Image response exceeds the download policy" }
+                    if (result.format == SVG) {
+                        val image = SvgImages.dataUrl(result.bytes) ?: error("SVG is invalid or larger than 256 KB")
+                        thumbnails.remember(key, image)
+                        return Json.obj("url" to image, "hostname" to url.host)
+                    }
                     val preview = thumbnails.get(key, {
                         "data:image/${result.format};base64," + Base64.getEncoder().encodeToString(result.bytes)
                     }, { entry.cancelled.get() || System.nanoTime() >= entry.deadline })
@@ -128,6 +133,7 @@ internal class RemoteImages(
     companion object {
         internal const val MAX_BYTES = 8 * 1024 * 1024
         private val FORMATS = setOf("png", "jpeg", "webp", "gif", "avif")
+        private const val SVG = "svg"
 
         fun checkMode(mode: String, automatic: Boolean) {
             require(mode != "off") { "Remote image loading is disabled in Varro settings" }
@@ -169,7 +175,7 @@ internal class RemoteImages(
                 .callTimeout(15, TimeUnit.SECONDS).build()
 
         internal fun imageRequest(url: HttpUrl): Request = Request.Builder().url(url)
-                .header("Accept", "image/png,image/jpeg,image/webp,image/gif,image/avif")
+                .header("Accept", "image/png,image/jpeg,image/webp,image/gif,image/avif,image/svg+xml")
                 .header("Accept-Encoding", "identity").build()
 
         internal fun readResponse(response: Response, check: () -> Unit): Download = response.use {
@@ -179,8 +185,8 @@ internal class RemoteImages(
             }
             require(response.code == 200) { "Image server returned HTTP ${response.code}" }
             val type = response.header("Content-Type")?.substringBefore(';')?.trim()?.lowercase()
-            val format = type?.removePrefix("image/")?.takeIf { type == "image/$it" && it in FORMATS }
-                ?: error("Only raster images are supported")
+            val format = if (type == "image/svg+xml") SVG else type?.removePrefix("image/")?.takeIf { type == "image/$it" && it in FORMATS }
+                ?: error("The server did not return a supported image type")
             val body = response.body
             require(body.contentLength() <= MAX_BYTES && response.header("Content-Encoding").let { it == null || it == "identity" }) {
                 "Image response exceeds the download policy"

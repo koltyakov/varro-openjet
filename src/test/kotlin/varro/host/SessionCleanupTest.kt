@@ -142,6 +142,14 @@ class SessionCleanupTest {
         }
     }
 
+    @Test fun `side threads that OpenCode leaves out of its list stop cleanup with a clear reason`() {
+        val f = fixture(); val session = f.session("session")
+        f.session("side")
+        f.execute("UPDATE session_v2 SET metadata='{\"\$opencode_experimental_side\":true}' WHERE id='side'")
+        val failure = assertThrows(IllegalArgumentException::class.java) { f.archive.legacyInventory(listOf(session)) }
+        assertTrue(failure.message!!.contains("side threads"))
+    }
+
     @Test fun `calendar retention clamps month ends and exact-cutoff sessions stay`() {
         val now = java.time.Instant.parse("2026-03-31T12:34:56Z").toEpochMilli()
         assertEquals(java.time.Instant.parse("2026-02-28T12:34:56Z").toEpochMilli(), SessionCleanup.retentionCutoff(1, now))

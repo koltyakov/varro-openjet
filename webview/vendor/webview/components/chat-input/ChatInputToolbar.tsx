@@ -26,6 +26,7 @@ import { Tooltip } from '../Tooltip';
 import { UiIcon } from '../UiIcon';
 import { AttachButton } from './AttachButton';
 import { DictationButton } from './DictationButton';
+import type { DictationControls, DictationDraft } from './DictationButton';
 import { BusySendMenu } from './BusySendMenu';
 import { ContextPopup, ContextUsageButton, formatContextUsageTitle } from './ContextPopup';
 import type { ContextPopupModel, PromptCacheActivity } from './ContextPopup';
@@ -162,11 +163,13 @@ export type ToolbarSharedProps = {
 
 type ChatInputMainToolbarProps = ToolbarSharedProps & {
   focusComposer: () => void;
+  beginDictation: () => DictationDraft;
+  canStartDictation: () => boolean;
   remoteExtensionHost: boolean;
   inactiveMicHidden: boolean;
   showMicControl: boolean;
   onDictationVisibilityChange: (available: boolean) => void;
-  onDictationActivationChange: (requested: boolean) => void;
+  onDictationActivationChange: (controls: DictationControls | undefined) => void;
   toolbarRef: (el: HTMLDivElement) => void;
   toolbarLeftRef: (el: HTMLDivElement) => void;
   toolbarRightRef: (el: HTMLDivElement) => void;
@@ -358,6 +361,8 @@ export function ChatInputMainToolbar(props: ChatInputMainToolbarProps) {
       <div ref={props.toolbarRightRef} class="toolbar-right">
         <DictationButton
           focusComposer={props.focusComposer}
+          beginDictation={props.beginDictation}
+          canStart={props.canStartDictation}
           remote={props.remoteExtensionHost}
           hideInactive={props.inactiveMicHidden}
           hideIdle={!props.showMicControl}

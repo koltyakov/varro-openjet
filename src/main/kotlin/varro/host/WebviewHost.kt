@@ -224,6 +224,8 @@ class WebviewHost(
         }
     }
 
+    val isChatFocused: Boolean get() = chatFocused.get() && isReady && component.isShowing
+
     fun setChatFocused(focused: Boolean) {
         if (chatFocused.getAndSet(focused) != focused) ApplicationManager.getApplication().invokeLater { postAttention() }
     }

@@ -68,6 +68,26 @@
   white-space: nowrap;
 }
 
+.interactive-input-part .rich-composer[data-empty='true']::before {
+  opacity: 1;
+}
+
+/* The placeholder color is tuned against the theme's input background, but these themes paint
+   a darker composer, where it reads too bright. */
+body.vscode-dark:is(
+    [data-vscode-theme-id='Dark+'],
+    [data-vscode-theme-id='Default Dark+'],
+    [data-vscode-theme-id='Visual Studio Dark']
+  )
+  .interactive-input-part
+  .rich-composer[data-empty='true']::before {
+  color: color-mix(
+    in srgb,
+    var(--color-vscode-input-placeholder) 75%,
+    var(--color-vscode-input-bg)
+  );
+}
+
 .inline-chip {
   display: inline-flex;
   align-items: center;
@@ -210,11 +230,7 @@
   flex-shrink: 0;
 }
 
-.inline-chip .inline-chip-icon {
-  color: var(--color-vscode-fg-muted);
-  flex-shrink: 0;
-}
-
+.inline-chip .inline-chip-icon,
 .inline-chip .chip-icon {
   flex-shrink: 0;
 }
@@ -2600,8 +2616,8 @@ kbd {
   opacity: 0.88;
   padding: 7px 10px;
   border-radius: var(--radius-card);
-  background: color-mix(in srgb, var(--color-vscode-warning) 8%, transparent);
-  border: 1px solid color-mix(in srgb, var(--color-vscode-warning) 16%, transparent);
+  background: var(--notice-surface);
+  border: 1px solid var(--notice-border);
 }
 
 .chat-retry-notice .chat-retry-error {
@@ -2836,6 +2852,11 @@ kbd {
   user-select: none;
   -webkit-user-select: none;
   -webkit-user-drag: none;
+}
+
+/* Vector icons scale cleanly, so never preview them smaller than their inline frame. */
+.chat-image-preview-img[src^='data:image/svg+xml;base64,'] {
+  min-width: min(384px, 100%);
 }
 
 .chat-image-preview-nav-group {
@@ -3318,7 +3339,6 @@ kbd {
 
 .user-message-text > .user-message-format-chip {
   margin: 0;
-  padding: 3px 7px;
   letter-spacing: 0.02em;
 }
 

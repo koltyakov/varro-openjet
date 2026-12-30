@@ -48,6 +48,9 @@ class AskAgentConfigTest {
         assertEquals("deny", ask.obj("permission").str("*"))
         assertEquals("allow", ask.obj("permission").str("read"))
         assertFalse(ask.obj("permission")!!.has("bash"))
+        // Code Mode carries fetch() in OpenCode 2.7.0, while what a script calls stays denied.
+        assertEquals("allow", ask.obj("permission").str("execute"))
+        assertFalse(ask.obj("permission")!!.keySet().any { it.startsWith("opencode_") || it in setOf("edit", "shell", "handoff") })
         assertFalse(config.rewrite(true))
         assertTrue(config.rewrite(false))
         assertFalse(read(path).has("agent"))

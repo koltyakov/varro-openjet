@@ -129,6 +129,21 @@ class NativePermissionRulesTest {
         assertEquals("ask", judge.judge(input).str("decision"))
     }
 
+    @Test fun `a broad OpenCode tool grant does not skip review of calls that act on other sessions`() {
+        val grant = Json.obj("permissions" to listOf(rule("*", action = "opencode_*")))
+        var configReads = 0
+        val judge = PermissionJudge({ "p/m" }, { _, path, _, _ -> when (path) {
+            "/config" -> { configReads++; grant }
+            "/api/agent" -> Json.obj("data" to listOf(grant.deepCopy().apply { addProperty("id", "build") }))
+            else -> error("Reviewer unavailable")
+        } }, {}, apiVersion = { 2 })
+        for (tool in listOf("opencode_api", "opencode_session_prompt", "opencode_session_create")) {
+            val input = permission(listOf("*")).apply { obj("permission")!!.addProperty("type", tool) }
+            assertTrue(judge.judge(input).str("reason")!!.startsWith("Permission review failed"))
+        }
+        assertEquals(0, configReads)
+    }
+
     @Test fun `unverified config asks and missing malformed or partially configured resources never auto allow`() {
         val failed = PermissionJudge({ error("No model") }, { _, _, _, _ -> error("timeout") }, {}, apiVersion = { 2 })
         assertEquals("Cannot verify configured shell permissions.", failed.judge(permission()).str("reason"))

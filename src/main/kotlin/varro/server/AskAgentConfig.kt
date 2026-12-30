@@ -122,6 +122,9 @@ internal class AskAgentConfig(
                 "*" to "deny", "read" to "allow", "glob" to "allow", "grep" to "allow",
                 "list" to "allow", "lsp" to "allow", "skill" to "allow", "webfetch" to "allow",
                 "websearch" to "allow", "question" to "allow",
+                // OpenCode 2.7.0 replaced the webfetch tool with fetch() inside Code Mode. Every call a script
+                // makes still needs its own permission, so commands, edits and the OpenCode API stay denied.
+                "execute" to "allow",
             ),
         )
     }

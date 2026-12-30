@@ -14,7 +14,7 @@ import type {
   PermissionMode,
   WebviewInstanceContext,
 } from '../../shared/protocol';
-import { isPermissionMode } from '../../shared/protocol';
+import { isDesktopSessionPaneSide, isPermissionMode } from '../../shared/protocol';
 import { isEditorContext, isEditorDiagnostic } from '../../shared/extension-message';
 import { isInlineProblem, uniqueProblems } from './editor-problems';
 import { MAX_NATIVE_PDF_TOTAL_BYTES, isNativePdfAttachment } from '../../shared/native-pdf';
@@ -340,6 +340,7 @@ function normalizeStoredQueuedMessage<T>(value: T): QueuedMessage | null {
     followupTitle: parseFollowupTitle(record.followupTitle) ?? undefined,
     agent: agent || undefined,
     paused: record.paused === true ? true : undefined,
+    heldAt: isNumber(record.heldAt) ? record.heldAt : undefined,
     droppedFiles,
     clipboardImages,
     nativePdfs: nativePdfs.length > 0 ? nativePdfs : undefined,
@@ -379,7 +380,8 @@ export function readShowThinking(): boolean {
 export function readDesktopSessionPaneSide(
   initialWebviewState: Partial<InitialWebviewState> = readInitialWebviewState()
 ): DesktopSessionPaneSide {
-  return initialWebviewState.desktopSessionPaneSide === 'right' ? 'right' : 'left';
+  const side = initialWebviewState.desktopSessionPaneSide;
+  return isDesktopSessionPaneSide(side) ? side : 'left';
 }
 
 export function resolveInitialDraftMode(

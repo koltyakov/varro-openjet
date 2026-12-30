@@ -70,9 +70,10 @@ internal class LocalUsageDatabase(
                     "json_extract(original.data,'$.time.completed')>=json_extract(original.data,'$.time.created') " +
                     "THEN json_extract(original.data,'$.time.completed') END END FROM message original WHERE original.id=m.id AND original.session_id=s.identity)"
                     else "NULL"
-                messages.add("SELECT m.id,2 AS version,m.session_id,m.data,NULL AS source,$originalCompleted AS originalCompleted,instr(m.data,'\"question\"')>0 AS inlineQuestion,coalesce(json_extract(m.data,'$.parentID'),(SELECT u.id FROM session_message u WHERE u.session_id=m.session_id " +
-                    "AND u.type='user' AND u.seq<m.seq ORDER BY u.seq DESC LIMIT 1)) AS parentID FROM selected s CROSS JOIN session_message m ON s.id=m.session_id " +
-                    "WHERE s.version=2 AND s.archived=0 AND m.type='assistant'$bodyLimit")
+                messages.add("SELECT m.id,2 AS version,m.session_id,m.data,CASE WHEN m.type='compaction' THEN '$COMPACTION_MESSAGE' END AS source,CASE WHEN m.type='assistant' THEN $originalCompleted END AS originalCompleted," +
+                    "instr(m.data,'\"question\"')>0 AS inlineQuestion,CASE WHEN m.type='assistant' THEN coalesce(json_extract(m.data,'$.parentID'),(SELECT u.id FROM session_message u WHERE u.session_id=m.session_id " +
+                    "AND u.type='user' AND u.seq<m.seq ORDER BY u.seq DESC LIMIT 1)) END AS parentID FROM selected s CROSS JOIN session_message m ON s.id=m.session_id " +
+                    "WHERE s.version=2 AND s.archived=0 AND (m.type='assistant' OR (m.type='compaction' AND json_extract(m.data,'$.status')='completed'))$bodyLimit")
             }
             if (hasArchive) {
                 sources.add("SELECT id,identity,time_updated,version,1 AS archived FROM stats.usage_session")
@@ -82,7 +83,7 @@ internal class LocalUsageDatabase(
                 statement.executeQuery("SELECT 1 FROM stats.sqlite_master WHERE type='table' AND name='usage_auxiliary'").use { it.next() }
             }
             if ("event" in tables) messages.add("SELECT m.id,2 AS version,m.aggregate_id AS session_id,json_set(m.data,'$.time',json_object('created',m.created)) AS data," +
-                "CASE WHEN json_extract(m.data,'$.sessionID')=s.id THEN coalesce(json_extract(m.data,'$.source'),'invalid') ELSE 'invalid' END AS source,NULL AS originalCompleted,0 AS inlineQuestion,NULL AS parentID " +
+                "CASE WHEN json_extract(m.data,'$.sessionID')=s.id AND json_extract(m.data,'$.source') IN ('generate','title','compaction') THEN json_extract(m.data,'$.source') ELSE 'invalid' END AS source,NULL AS originalCompleted,0 AS inlineQuestion,NULL AS parentID " +
                 "FROM selected s CROSS JOIN event m ON s.id=m.aggregate_id WHERE s.version=2 AND s.archived=0 AND m.type='session.usage.recorded.1'$bodyLimit")
             if (archivedAuxiliary) messages.add("SELECT m.id,0 AS version,m.session_id,m.data,coalesce(json_extract(m.data,'$.source'),'invalid') AS source,NULL AS originalCompleted,0 AS inlineQuestion,NULL AS parentID " +
                 "FROM selected s CROSS JOIN stats.usage_auxiliary m ON s.id=m.session_id WHERE s.archived=1$bodyLimit")
@@ -121,6 +122,8 @@ internal class LocalUsageDatabase(
                     } }
                 }
             }
+            val compactions = linkedMapOf<String, AuxiliaryUsage.Compactions>()
+            val compactionEvents = mutableListOf<Pair<String, JsonObject>>()
             val query = selected + "SELECT m.session_id, json_object($fields, 'id',m.id, 'source',m.source, 'time',$time, 'parentID',m.parentID), m.version, s.identity, m.originalCompleted, m.inlineQuestion, json_extract(m.data,'$.time.streamed') AS streamed, json_extract(m.data,'$.time.questionWait') AS questionWait FROM (" + messages.joinToString(" UNION ALL ") + ") m JOIN selected s ON s.id=m.session_id LIMIT 1000001"
             QuestionWait.Reader(database, tables, if (bodyLimit.isEmpty()) Long.MAX_VALUE else MAX_BODY_BYTES).use { tools -> database.prepareStatement(query).use { statement ->
                 if (start != null) statement.setLong(1, start)
@@ -131,8 +134,14 @@ internal class LocalUsageDatabase(
                         check(++scanned <= 1_000_000) { "Usage report exceeds the 1,000,000-message local scan limit" }
                         val sessionId = rows.getString(1)
                         var info = Json.parse(rows.getString(2)).asJsonObject
+                        if (rows.getInt(3) == 2 && info.str("source") == COMPACTION_MESSAGE) {
+                            AuxiliaryUsage.compaction(info)?.let { compactions.getOrPut(sessionId) { AuxiliaryUsage.Compactions() }.add(it) }
+                            continue
+                        }
                         val auxiliary = info.hasNonNull("source")
-                        if (auxiliary) info = AuxiliaryUsage.validate(info) else info.remove("source")
+                        if (auxiliary) info = AuxiliaryUsage.validate(info, archived = rows.getInt(3) == 0) else info.remove("source")
+                        // Rows are unordered, so an event can precede the summary that identifies it.
+                        if (rows.getInt(3) == 2 && info.str("source") == "compaction") { compactionEvents.add(sessionId to info); continue }
                         if (rows.getInt(3) == 2 && info.str("source") != "unrecorded") native[sessionId]?.subtract(info)
                         if (rows.getInt(3) == 2 && !auxiliary) {
                             val preserved = OriginalUsageTiming.completed(timings[sessionId to info.str("id")], rows.getString(4), info)
@@ -155,6 +164,12 @@ internal class LocalUsageDatabase(
                     }
                 }
             } }
+            compactionEvents.forEach { (id, event) ->
+                checkProgress()
+                native[id]?.subtract(event)
+                consume(id, compactions[id]?.attribute(event) ?: event)
+            }
+            compactions.forEach { (id, messages) -> native[id]?.let { remaining -> messages.recover(remaining) { checkProgress(); consume(id, it) } } }
             native.forEach { (id, remaining) -> checkProgress(); remaining.info()?.let { consume(id, it) } }
             database.rollback()
             return sessionCount
@@ -163,6 +178,7 @@ internal class LocalUsageDatabase(
 
     companion object {
         private const val MAX_BODY_BYTES = 1_048_576L
+        private const val COMPACTION_MESSAGE = "compaction-message"
         fun defaultPath(environment: Map<String, String> = System.getenv(), home: String = System.getProperty("user.home")): Path =
             environment["OPENCODE_DB"]?.takeIf { it.isNotBlank() }?.let { Path.of(it) } ?: Path.of(environment["XDG_DATA_HOME"]?.trim()?.takeIf { it.isNotEmpty() } ?: Path.of(home, ".local", "share").toString())
                 .resolve("opencode/opencode.db")

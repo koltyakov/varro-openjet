@@ -38,6 +38,7 @@ import {
 import {
   state,
   inputText,
+  inputTextMutationVersion,
   isFailedDraft,
   currentDraftKey,
   defaultAppState,
@@ -114,8 +115,14 @@ import { isResolvedTodoStatus, TodoList } from './TodoList';
 import { ChangedFilesList, type ChangedFilesSummary } from './ChangedFilesList';
 import { ImagePreviewOverlay } from './ImagePreview';
 import { UiIcon } from './UiIcon';
-import { showSessionActionFeedback } from './chat/SessionActionFeedback';
 import { AttachmentStrip } from './chat-input/AttachmentStrip';
+import type { DictationControls } from './chat-input/DictationButton';
+import { DictationRow } from './chat-input/DictationRow';
+import {
+  ComposerNotice,
+  dismissOtherDraftNotice,
+  showComposerNotice,
+} from './chat-input/ComposerNotice';
 import { ImageCompressionMenu } from './chat-input/ImageCompressionMenu';
 import { ChatInputMainToolbar, ChatInputMetaToolbar } from './chat-input/ChatInputToolbar';
 import type { ToolbarSharedProps } from './chat-input/ChatInputToolbar';
@@ -432,9 +439,8 @@ export function ChatInput(
       }
     }
     if (rejected) {
-      showSessionActionFeedback(
-        'PDFs need a PDF header, filenames of 512 characters or less, and a total size of 20 MiB or less',
-        'warning'
+      showComposerNotice(
+        "Couldn't attach the PDF. Check that it opens, its name has 512 characters or fewer, and all PDFs total 20 MiB or less."
       );
     }
   }
@@ -528,7 +534,10 @@ export function ChatInput(
 
   const [isFocused, setIsFocused] = createSignal(false);
   // The dictation button reports deactivation from cleanup when it unmounts.
-  const [dictationRequested, setDictationRequested] = createSignal(false, { ownedWrite: true });
+  const [dictation, setDictation] = createSignal<DictationControls | undefined>(undefined, {
+    ownedWrite: true,
+  });
+  const [dictationMinHeight, setDictationMinHeight] = createSignal(0, { ownedWrite: true });
   const [promptComposing, setPromptComposing] = createSignal(false);
   const [composerSelectionCollapsed, setComposerSelectionCollapsed] = createSignal(true);
   const [historyIndex, setHistoryIndex] = createSignal<number | null>(null);
@@ -550,15 +559,79 @@ export function ChatInput(
     pendingImageAnalyses.clear();
   };
   onCleanup(cancelImageAnalyses);
-  const compressionOwner = createMemo(() =>
+  const draftOwner = () =>
     JSON.stringify([
       composerSessionId(),
       state.draftScope,
       getFileSearchScopeKey(),
       getNewChatDraftGeneration(),
       composerEditingMessage()?.messageId,
-    ])
-  );
+    ]);
+  const compressionOwner = createMemo(draftOwner);
+  createEffect(compressionOwner, dismissOtherDraftNotice);
+
+  function updateDictation(controls: DictationControls | undefined) {
+    // The recording row can be shorter than the attachments it replaces. Hold the
+    // height so that the chat above does not move when they swap.
+    setDictationMinHeight(
+      controls && hasAttachmentStripItems()
+        ? (inputFrameRef?.getBoundingClientRect().height ?? 0)
+        : 0
+    );
+    setDictation(controls);
+  }
+
+  /** Settings panels, dialogs and side questions can cover a composer that is still mounted. */
+  function canStartDictation() {
+    return (
+      !!richEditorRef &&
+      !richEditorRef.closest('[inert]') &&
+      getComputedStyle(richEditorRef).visibility !== 'hidden' &&
+      !document.querySelector('[aria-modal="true"]')
+    );
+  }
+
+  function beginDictation() {
+    const owner = draftOwner();
+    const queuedId = queuedMessageEdit()?.id;
+    const original = inputText();
+    const start = Math.min(caretPosition(), original.length);
+    const after = original.slice(start);
+    let before = original.slice(0, start);
+    // Text and route signals can still show the last render when several
+    // phrases or a manual edit arrive together. Check the setter's version.
+    let version = inputTextMutationVersion();
+    const write = (text: string, caret: number) => {
+      setInputText(text);
+      version = inputTextMutationVersion();
+      setCaretPosition(caret);
+      setComposerSelectionCollapsed(true);
+      setHistoryIndex(null);
+      setHistoryDraft('');
+    };
+    return {
+      current: () =>
+        !composerDisposed &&
+        owner === draftOwner() &&
+        queuedId === queuedMessageEdit()?.id &&
+        version === inputTextMutationVersion() &&
+        !promptComposing() &&
+        !sendAnimationActive(),
+      insert(phrase: string) {
+        // Preserve existing punctuation and avoid adding spaces between CJK words.
+        const words = phrase.trim();
+        if (!words) return;
+        const separator =
+          /[^\s([{\u200b\u3000-\u9fff\uff00-\uffef]$/u.test(before) && !/^[.,;:!?)]/u.test(words)
+            ? ' '
+            : '';
+        before += separator + words;
+        const suffix = /^[^\s\u200b.,;:!?)\u3000-\u9fff\uff00-\uffef]/u.test(after) ? ' ' : '';
+        write(before + suffix + after, before.length);
+      },
+      discard: () => write(original, start),
+    };
+  }
   const pendingTableAttachments = new Map<
     string,
     {
@@ -716,6 +789,18 @@ export function ChatInput(
     expandChip,
   } = attachments;
 
+  /** Attachments that the next message includes, without the ones switched off. */
+  const includedAttachmentCount = () =>
+    (activeContextEnabled(composerSessionId())
+      ? (composerExtensionContexts()?.length ?? 0) + (activeContext() ? 1 : 0)
+      : 0) +
+    (composerIssueCount() > 0 && state.issuesEnabled !== false ? 1 : 0) +
+    (visibleTerminalSelection() && !inputText().includes(TERMINAL_SELECTION_MARKER) ? 1 : 0) +
+    (state.autoAttachProblems && visibleDiagnostics() && !visibleDiagnostics()!.inline ? 1 : 0) +
+    visibleFiles().length +
+    visibleClipboardImages().length +
+    visibleNativePdfs().length;
+
   const mentionAgents = createMemo(() =>
     state.allAgents
       .filter((agent) => agent.mode === 'subagent' || agent.mode === 'all')
@@ -765,6 +850,9 @@ export function ChatInput(
     pendingProblems,
     setCompletionIndex,
     setComposerValue,
+    get richEditorRef() {
+      return richEditorRef;
+    },
   });
   const { sideQuestionSendUnavailableReason, askSideQuestionFromDraft, runSlashCommand } = commands;
 
@@ -859,7 +947,12 @@ export function ChatInput(
     });
   }
 
-  const { applyComposerEditState, cancelQueuedMessageEdit, editQueuedMessage } = createQueuedEdit({
+  const {
+    applyComposerEditState,
+    cancelQueuedMessageEdit,
+    editQueuedMessage,
+    leaveQueuedMessageEdit,
+  } = createQueuedEdit({
     ownsQueuedMessage,
     composerSessionId,
     invalidatePendingPdfAttachments,
@@ -904,12 +997,6 @@ export function ChatInput(
   });
 
   const clipboard = createComposerPaste({
-    get containerRef() {
-      return containerRef;
-    },
-    get inputFrameRef() {
-      return inputFrameRef;
-    },
     get composerDisposed() {
       return composerDisposed;
     },
@@ -944,7 +1031,7 @@ export function ChatInput(
         if ((msg.draftKey ?? null) !== attachmentDraftKey(currentDraftKey())) return;
         const rejected = msg.payload.filter((pdf) => !addNativePdf(pdf));
         if (rejected.length > 0) {
-          showSessionActionFeedback('PDFs must total 20 MiB or less', 'warning');
+          showComposerNotice("Couldn't attach the PDF. All PDFs in a prompt can total 20 MiB.");
         }
         return;
       }
@@ -992,7 +1079,7 @@ export function ChatInput(
         )
           return;
         if ('file' in msg.payload) addContextFile(msg.payload.file);
-        else showSessionActionFeedback(msg.payload.error, 'warning');
+        else showComposerNotice(msg.payload.error);
         return;
       }
       if (msg.type !== 'files/search-results') return;
@@ -1269,14 +1356,25 @@ export function ChatInput(
   createEffect(composerFocusKey, (focusKey) => {
     if (focusKey === 0) return;
 
-    queueMicrotask(() => {
+    const focus = () => {
       // An open side question covers this composer and answers the request itself.
       if (richEditorRef && !richEditorRef.closest('.chat-main-column-shell[inert]')) {
         richEditorRef.focus();
         setCaretPosition(inputText().length);
         setIsFocused(true);
       }
+    };
+    // A newly opened editor can receive focus-input while its first layout is still hidden.
+    const html = document.documentElement;
+    const pending = () => html.classList.contains('varro-editor-layout-pending');
+    if (!pending()) return queueMicrotask(focus);
+    const observer = new MutationObserver(() => {
+      if (pending()) return;
+      observer.disconnect();
+      if (document.hasFocus() && document.activeElement === document.body) focus();
     });
+    observer.observe(html, { attributes: true, attributeFilter: ['class'] });
+    return () => observer.disconnect();
   });
 
   // Message editing reuses this composer: entering edit mode stashes the
@@ -1339,7 +1437,7 @@ export function ChatInput(
     onBeforeDraftSwitch(() => {
       invalidatePendingPdfAttachments();
       clearPendingTableAttachments();
-      if (queuedMessageEdit()?.sessionId === composerSessionId()) cancelQueuedMessageEdit();
+      if (queuedMessageEdit()?.sessionId === composerSessionId()) leaveQueuedMessageEdit();
       if (editingMessage()?.sessionId === composerSessionId()) cancelMessageEdit();
     })
   );
@@ -2099,6 +2197,8 @@ export function ChatInput(
       class={`interactive-input-part ${composerEditingMessage() ? ' editing-message' : ''}${editReconciliationPending() ? ' is-edit-reconciling' : ''} ${showModelPicker() ? 'model-picker-open' : ''} ${showMentionCompletionMenu() ? 'mention-completion-open' : ''}`}
       aria-busy={ariaBoolean(editReconciliationPending())}
     >
+      {/* An edited message can be scrolled up to the header. */}
+      <ComposerNotice atTop={!!composerEditingMessage()} />
       <Show when={!props.newSession}>
         <ChatTextAnnotation
           chatRoot={() => containerRef?.closest<HTMLElement>('.chat-main-column-shell') ?? null}
@@ -2231,9 +2331,12 @@ export function ChatInput(
             inputFrameRef = el;
           }}
           class={`chat-input-container ${isFocused() ? 'focused' : ''} ${showModelPicker() ? 'showing-model-picker' : ''} ${showAgentPicker() || showVariantPicker() || showBusyMenu() || (isFocused() && showCompletionMenu()) ? 'showing-context-popup' : ''}`}
-          data-dictation-requested={dictationRequested() ? 'true' : undefined}
+          data-dictation-requested={dictation() ? 'true' : undefined}
           style={{
-            'min-height': sendComposerMinHeight() ? `${sendComposerMinHeight()}px` : undefined,
+            'min-height':
+              sendComposerMinHeight() || dictationMinHeight()
+                ? `${sendComposerMinHeight() || dictationMinHeight()}px`
+                : undefined,
           }}
           onDragEnter={(e) => {
             if (isInternalDrag(e)) return;
@@ -2337,11 +2440,10 @@ export function ChatInput(
             }}
           </Show>
 
-          <Show when={dictationRequested()}>
-            <div class="composer-dictation-status" role="status" aria-live="polite">
-              <span class="sr-only">Dictation on. Click mic when done.</span>
-              <span aria-hidden="true">Rec</span>
-            </div>
+          <Show when={dictation()} keyed>
+            {(controls) => (
+              <DictationRow controls={controls} attachmentCount={includedAttachmentCount()} />
+            )}
           </Show>
 
           <RichComposerArea
@@ -2353,8 +2455,10 @@ export function ChatInput(
             placeholder={
               sendAnimationActive()
                 ? ''
-                : dictationRequested()
-                  ? 'Your words will appear here'
+                : dictation()
+                  ? dictation()!.streams
+                    ? 'Your words will appear here'
+                    : 'Speak, then click Done to insert your text'
                   : composerEditingMessage()
                     ? 'Edit your message'
                     : composerHasActiveQuestion() || composerHasActivePermission()
@@ -2565,6 +2669,8 @@ export function ChatInput(
 
           <ChatInputMainToolbar
             {...sharedToolbarHandlers}
+            beginDictation={beginDictation}
+            canStartDictation={canStartDictation}
             focusComposer={() => {
               closePopups();
               richEditorRef?.focus();
@@ -2576,7 +2682,7 @@ export function ChatInput(
               micAvailable = available;
               toolbarFitter.schedule({ contentChanged: true });
             }}
-            onDictationActivationChange={setDictationRequested}
+            onDictationActivationChange={updateDictation}
             toolbarRef={(el) => {
               toolbarRef = el;
             }}

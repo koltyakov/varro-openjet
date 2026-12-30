@@ -4,6 +4,7 @@ import { flush } from 'solid-js';
 import { clearRemoteImagePreviews } from '../lib/remote-image-previews';
 import { syncWindowChatTheme } from '../lib/window-chat-theme';
 import type {
+  EditorTabsState,
   ExtensionMessage,
   WebviewThemeKind,
   WorkspaceFolderContext,
@@ -253,9 +254,15 @@ export function createMountBridgeOperations(deps: {
           appStore.setState(storePath('workspaceStatusSummary', summary)),
         setWorkspaceStatuses: (entries) =>
           appStore.setState(storePath('workspaceStatuses', entries)),
-        setEditorTabsState: (open, sessionIds, openSessionIds) => {
+        setEditorTabsState: ({ open, sessionIds, openSessionIds, activeSessionId }) => {
+          const active = activeSessionId ?? null;
+          const focusChanged = appStore.state.activeEditorSessionId !== active;
+          const visibilityChanged =
+            sessionIds.length !== visibleEditorSessionIds.length ||
+            sessionIds.some((id, index) => id !== visibleEditorSessionIds[index]);
+          // A focus switch between visible splits must not acknowledge either conversation.
           // The host republishes this during a turn, so a visible tab alone does not mean it was read.
-          if (isViewAttended()) {
+          if (isViewAttended() && (!focusChanged || visibilityChanged)) {
             const seenSessionIds = new Set([...visibleEditorSessionIds, ...sessionIds]);
             for (const rootSessionId of seenSessionIds) {
               for (const sessionId of sessionStore.getSessionTreeIds(rootSessionId)) {
@@ -264,12 +271,17 @@ export function createMountBridgeOperations(deps: {
             }
           }
           visibleEditorSessionIds = sessionIds;
-          appStore.setState(storePath('editorTabsOpen', open));
-          appStore.setState(storePath('editorSessionIds', sessionIds));
-          appStore.setState(storePath('openEditorSessionIds', openSessionIds));
+          appStore.setState((draft) => {
+            draft.editorTabsOpen = open;
+            draft.activeEditorSessionId = active;
+            if (visibilityChanged) draft.editorSessionIds = sessionIds;
+            reconcileStoreField(draft, 'openEditorSessionIds', openSessionIds);
+          });
         },
         setSiblingWorkspaceAlerts: (alerts) =>
           appStore.setState(storePath('siblingWorkspaceAlerts', alerts)),
+        setConnectionNotices: (notices) =>
+          appStore.setState(storePath('connectionNotices', notices)),
         setSchedulesSummary: (summary) => appStore.setState(storePath('schedulesSummary', summary)),
         setQuotaContinuations: (entries) =>
           appStore.setState(storePath('quotaContinuations', entries)),
@@ -348,9 +360,12 @@ export function handleExtensionMessageWithDependencies(
         status: 'connected' | 'connecting' | 'disconnected' | 'error';
       }[]
     ): void;
-    setEditorTabsState?(open: boolean, sessionIds: string[], openSessionIds: string[]): void;
+    setEditorTabsState?(tabs: EditorTabsState): void;
     setSiblingWorkspaceAlerts?(
       alerts: Extract<ExtensionMessage, { type: 'sibling-workspace-alerts/update' }>['payload']
+    ): void;
+    setConnectionNotices?(
+      notices: Extract<ExtensionMessage, { type: 'connection-notices/update' }>['payload']
     ): void;
     setPermissionAutomation?(owner: boolean, lease: number): void;
     setSchedulesSummary?(
@@ -587,11 +602,10 @@ export function handleExtensionMessageWithDependencies(
       applyModelPreferencesSnapshot(msg.payload);
       break;
     case 'editor-tabs/state':
-      deps.setEditorTabsState?.(
-        msg.payload.open,
-        msg.payload.sessionIds,
-        msg.payload.openSessionIds
-      );
+      deps.setEditorTabsState?.(msg.payload);
+      break;
+    case 'connection-notices/update':
+      deps.setConnectionNotices?.(msg.payload);
       break;
     case 'sibling-workspace-alerts/update':
       deps.setSiblingWorkspaceAlerts?.(msg.payload);

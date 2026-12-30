@@ -67,7 +67,7 @@ class RemoteImagesTest {
                 .protocol(Protocol.HTTP_1_1).code(status).message("Fixture").body(body).header("Content-Type", type)
                 .apply { encoding?.let { header("Content-Encoding", it) } }.build()
         }
-        for (type in listOf("image/svg+xml", "text/html", "application/octet-stream")) {
+        for (type in listOf("image/bmp", "text/html", "application/octet-stream")) {
             assertThrows(IllegalStateException::class.java) { RemoteImages.readResponse(response(type = type)) {} }
         }
         assertThrows(IllegalArgumentException::class.java) { RemoteImages.readResponse(response(encoding = "gzip")) {} }
@@ -106,6 +106,22 @@ class RemoteImagesTest {
             assertEquals(result, loader.load("https://images.example/a.png#two"))
             assertEquals(1, resolves.get())
             assertEquals(1, downloads.get())
+        }
+    }
+
+    @Test fun `vectors are passed through and cached but invalid ones are not`() {
+        val downloads = AtomicInteger()
+        var body = "<svg/>"
+        RemoteImages(resolve = { listOf(public) }, download = { _, _, _ ->
+            downloads.incrementAndGet(); RemoteImages.Download.Image(body.toByteArray(), "svg")
+        }).use { loader ->
+            assertThrows(IllegalStateException::class.java) { loader.load("https://images.example/a.svg") }
+            body = """<svg xmlns="http://www.w3.org/2000/svg"/>"""
+            val result = loader.load("https://images.example/a.svg")
+            assertTrue(result.str("url")!!.startsWith("data:image/svg+xml;base64,"))
+            assertEquals("images.example", result.str("hostname"))
+            assertEquals(result, loader.load("https://images.example/a.svg"))
+            assertEquals(2, downloads.get())
         }
     }
 

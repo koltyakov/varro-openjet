@@ -21,6 +21,7 @@ import { client } from '../../lib/client';
 import type { Command, Session } from '../../types';
 import { getNewChatDraftGeneration } from '../../lib/new-chat-draft';
 import { showSessionActionFeedback } from '../chat/SessionActionFeedback';
+import { showComposerNotice } from './ComposerNotice';
 import {
   type MentionCompletionSource,
   SKILLS_COMMAND_NAME,
@@ -616,7 +617,7 @@ export function createComposerCompletions(options: CompletionOptions) {
       timer: setTimeout(() => {
         if (!pendingTableAttachments.delete(requestId)) return;
         setPendingTableCount(pendingTableAttachments.size);
-        showSessionActionFeedback('Table attachment timed out. Try selecting it again.', 'warning');
+        showComposerNotice('Attaching the table took too long. Try selecting it again.');
       }, 30_000),
     });
     setPendingTableCount(pendingTableAttachments.size);
@@ -687,8 +688,12 @@ export function createComposerCompletions(options: CompletionOptions) {
       setCaretPosition(completion.start + insertion.length);
       setCompletionIndex(0);
     })();
-    if (added.length === 0) showSessionActionFeedback('Problems already added to context');
+    if (added.length === 0) showProblemsAlreadyAdded();
     queueMicrotask(() => options.richEditorRef?.focus());
+  }
+
+  function showProblemsAlreadyAdded() {
+    showSessionActionFeedback('Problems already added');
   }
 
   function attachProblemsFromEditor(added: EditorDiagnostic[]) {
@@ -699,7 +704,7 @@ export function createComposerCompletions(options: CompletionOptions) {
       attachedProblemKeys(inputText(), state.inlineProblems, existing)
     );
     if (additions.length === 0) {
-      showSessionActionFeedback('Problems already added to context');
+      showProblemsAlreadyAdded();
       queueMicrotask(() => options.richEditorRef?.focus());
       return;
     }

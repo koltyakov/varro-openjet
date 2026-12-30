@@ -23,13 +23,13 @@
     "dompurify": "3.5.2",
     "highlight.js": "11.13.0",
     "jsonc-parser": "3.3.1",
-    "katex": "0.19.4",
-    "marked": "18.4.4",
+    "katex": "0.19.5",
+    "marked": "18.4.5",
     "mermaid": "^13.0.0",
     "solid-js": "2.0.6"
   },
   "devDependencies": {
-    "@opencode/client": "^2.6.7",
+    "@opencode/client": "^2.7.0",
     "@solidjs/vite-plugin": "3.0.1",
     "@types/node": "26.6.12",
     "@tailwindcss/vite": "4.3.5",

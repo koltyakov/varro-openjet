@@ -24,6 +24,8 @@ class SessionLocks {
         try { return entry.lock.withLock(action) } finally { release(id) }
     }
 
+    fun isBusy(id: String): Boolean = entries.containsKey(id)
+
     /** Runs [action] only when no write is in progress, including one on this thread. */
     fun ifIdle(id: String, action: () -> Unit) {
         val entry = retain(id)

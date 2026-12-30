@@ -98,8 +98,9 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                     .bindSelected(settings::chatEnableProblemsContext)
             }
             row("Sessions pane side:") {
-                comboBox(listOf("left", "right"))
+                comboBox(listOf("left", "right", "hidden"))
                     .bindItem(settings::chatDesktopSessionPaneSide.toNullableProperty())
+                    .comment("On wide layouts. hidden keeps the pane closed.")
             }
             row("Enter while working:") {
                 comboBox(listOf("queue", "steer"))
@@ -182,6 +183,11 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                 comboBox(listOf("default", "auto", "full"))
                     .bindItem(settings::chatDefaultPermissionMode.toNullableProperty())
                     .comment("Default follows OpenCode's rules. Auto reviews eligible requests. Full grants access without confirmation.")
+            }
+            row("Permission mode for chats started elsewhere:") {
+                comboBox(listOf("inherit", "default", "auto", "full"))
+                    .bindItem(settings::permissionsExternalMode.toNullableProperty())
+                    .comment("For new chats started by the OpenCode CLI, an agent or another client. inherit copies the current chat's mode, or the default mode when no chat is open.")
             }
             row("Auto-approve judge model:") {
                 textField().bindText(settings::chatAutoApproveModel).columns(40)

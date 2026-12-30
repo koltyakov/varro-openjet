@@ -84,6 +84,10 @@ class RestProxy internal constructor(
     private val folders: SessionFolders = SessionFolders.Unavailable,
     /** Shared by every view of the project, so a Stop in one orders the sends of another. */
     private val promptAdmissions: PromptAdmissions = PromptAdmissions(),
+    /** Shared by every view of the project. */
+    private val missingDirectories: MissingDirectories = MissingDirectories(),
+    /** Shared by every view of the project, so an event is recognized as Varro's own. */
+    private val creations: SessionCreations = SessionCreations(),
 ) {
     internal constructor(
         project: Project,
@@ -110,12 +114,15 @@ class RestProxy internal constructor(
         historyChanged: (Boolean) -> Unit = {},
         folders: SessionFolders = SessionFolders.Unavailable,
         promptAdmissions: PromptAdmissions = PromptAdmissions(),
+        missingDirectories: MissingDirectories = MissingDirectories(),
+        creations: SessionCreations = SessionCreations(),
     ) : this(ServerBackend(server), ProjectWorkspace(project, context), store, services, marks, postResponse, admitQueuedDispatch,
         completeQueuedDispatch, selections, isPermissionAutomationLeaseCurrent, transfers, grants, catalog,
         titleFallback = titleFallback, setupGuides = setupGuides, openContextInspector = openContextInspector, onPromptAdmitted = onPromptAdmitted,
         queuedDispatchCurrent = queuedDispatchCurrent,
         continuations = continuations, onStopRequested = onStopRequested,
-        historyChanged = historyChanged, folders = folders, promptAdmissions = promptAdmissions)
+        historyChanged = historyChanged, folders = folders, promptAdmissions = promptAdmissions,
+        missingDirectories = missingDirectories, creations = creations)
 
     /** The OpenCode server as the proxy uses it. Tests supply a recording fake. */
     interface Backend {
@@ -653,6 +660,8 @@ class RestProxy internal constructor(
         }
         val result = when {
             stop != null -> stopSession(requireNotNull(sessionId), stop, body.asObjectOrNull().bool("hold") == true, options) { dispatch() }
+            method == "POST" && (request?.pathname == "/session" ||
+                sessionId != null && request.segments.size == 3 && request.segments[2] == "fork") -> creations.track { dispatch() }
             send == null -> dispatch()
             // V2 session setup and `/wait` must not hold an interrupt; only its admission POST is ordered.
             backend.apiVersion == 2 -> dispatch(options.copy(admitPrompt = { post -> admit(send, post) }, beforePrompt = { beforePrompt(send) }))
@@ -998,15 +1007,18 @@ class RestProxy internal constructor(
         val result = backend.request("GET", "/session/status", options = RequestOptions(directory = current,
             isCancelled = isCancelled)).data.asObjectOrNull() ?: error("Malformed session status")
         return transfers?.statuses(current, result, store.hiddenSessionIds) { directory ->
-            try {
+            if (isDirectoryMissing(directory)) Json.obj() else try {
                 backend.request("GET", "/session/status", options = RequestOptions(directory = directory,
                     isCancelled = isCancelled)).data
             } catch (failure: Exception) {
                 if (!WorkspaceDirectoryErrors.isMissing(failure.message)) throw failure
+                missingDirectories.mark(directory)
                 Json.obj()
             }
         } ?: result
     }
+
+    private fun isDirectoryMissing(directory: String) = missingDirectories.isMissing(directory, sharesDisk = !backend.isAttachOnly())
 
     /**
      * The workspace's pending permissions or questions, plus those of conversations this project
@@ -1050,12 +1062,17 @@ class RestProxy internal constructor(
         for (directory in destinations) {
             if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
             val required = roots.any { WorkspacePaths.isSame(it, directory) }
+            if (!required && isDirectoryMissing(directory)) {
+                missing.add(WorkspacePaths.normalizeIdentity(directory) ?: directory)
+                continue
+            }
             val listed = try {
                 backend.request("GET", path, options = RequestOptions(directory = directory, isCancelled = isCancelled))
                     .data.asArrayOrNull() ?: error("Malformed pending $kind response")
             } catch (failure: Exception) {
                 if (required || !WorkspaceDirectoryErrors.isMissing(failure.message)) throw failure
                 missing.add(WorkspacePaths.normalizeIdentity(directory) ?: throw failure)
+                missingDirectories.mark(directory)
                 continue
             }
             if (required) listed.forEach(::add)

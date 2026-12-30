@@ -252,7 +252,7 @@ class SessionTrash(
             val current = try { request("GET", "/session/${encode(id)}", null, root.str("directory")).asObjectOrNull() }
                 catch (failure: Exception) { if (missing(failure)) null else throw failure }
             // The chat can belong to another host's server, where dropping the entry would bring it back.
-            check(current != null && current.str("projectID") == root.str("projectID")) { UNVERIFIED }
+            check(current != null && (current.str("projectID") == root.str("projectID") || isSameRoot(root, current))) { UNVERIFIED }
             verifyRoot(root, current)
             entry.arr("sessions")!!.mapNotNull { it.asObjectOrNull() }.forEach { session ->
                 val path = "/session/${encode(session.str("id") ?: return@forEach)}"
@@ -265,6 +265,17 @@ class SessionTrash(
                 } catch (failure: Exception) { if (!missing(failure)) throw failure }
             }
         }.also { deleted -> if (deleted) unpin(sessionIds(shared)) }
+    }
+
+    /**
+     * OpenCode can give a repository a new project ID, as 2.7.0 does for remotes with capitals in their
+     * path. The chat is still the same when its creation time and folder were both recorded and match.
+     */
+    private fun isSameRoot(saved: JsonObject, current: JsonObject): Boolean {
+        val created = saved.obj("time").long("created") ?: return false
+        val directory = saved.text("directory") ?: return false
+        return created == current.obj("time").long("created") &&
+            varro.server.WorkspacePaths.isSame(directory, current.text("directory"))
     }
 
     /** Older entries lack some of these fields. */

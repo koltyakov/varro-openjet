@@ -523,9 +523,7 @@ class OpenCodeHostServices(
             if (server.isAttachOnly()) null else LocalSessionSummary(LocalUsageDatabase.defaultPath(EnvironmentUtil.getEnvironmentMap()))
                 .read(id, server.transport.apiVersion, server.version()?.let { varro.server.OpenCodeCli.compareVersions(it, "2.2.6") >= 0 } == true)
         },
-        request = { path, directory ->
-            server.transport.request("GET", path, options = RequestOptions(directory = directory)).data
-        },
+        request = { path, options -> server.transport.request("GET", path, options = options).data },
     )
 
     override fun sessionDiffSummary(sessionId: String, directory: String?, revision: String?): JsonObject =

@@ -81,17 +81,23 @@ class ImageThumbnails(
                 null
             }
             checkCancelled()
-            if (result != null && System.nanoTime() < decodeDeadline) synchronized(cache) {
-                if (!disposed) {
-                    cache[key] = Entry(result, now() + CACHE_TTL_MS)
-                    cacheBytes += result.length * 2
-                    rememberReference(reference, key)
-                    while (cache.size > 64 || cacheBytes > 4 * 1024 * 1024) remove(cache.keys.first())
-                }
-            }
+            if (result != null && System.nanoTime() < decodeDeadline) store(reference, key, result)
             return result
         } finally {
             conversion.unlock()
+        }
+    }
+
+    /** Caches a bounded preview that needs no conversion. */
+    fun remember(reference: String, url: String) = store(reference, reference, url)
+
+    private fun store(reference: String, key: String, url: String) = synchronized(cache) {
+        if (!disposed) {
+            remove(key)
+            cache[key] = Entry(url, now() + CACHE_TTL_MS)
+            cacheBytes += url.length * 2
+            rememberReference(reference, key)
+            while (cache.size > 64 || cacheBytes > 4 * 1024 * 1024) remove(cache.keys.first())
         }
     }
 

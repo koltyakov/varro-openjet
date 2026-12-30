@@ -38,7 +38,7 @@ class OpenCodeV2BackgroundWaitVerificationTest {
         }, OpenCodeV2SessionState(temporary.newFolder().toPath()), null, { id, directory, known ->
             val status = known ?: readStatus(directory).obj(id) ?: Json.obj("type" to "idle")
             published += Published(id, directory, status)
-        }, null, { refreshes += it }, { now }).apply { setServerVersion("2.2.6") }
+        }, null, { refreshes += it }, clock = { now }).apply { setServerVersion("2.2.6") }
 
         fun readStatus(directory: String?) = adapter.request("GET", "/session/status", null, RequestOptions(directory = directory)).data.asObjectOrNull()!!
         fun observe(type: String, data: JsonObject = Json.obj()) = adapter.events(Json.obj("type" to type,

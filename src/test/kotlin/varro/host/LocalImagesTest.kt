@@ -36,6 +36,18 @@ class LocalImagesTest {
         assertFalse(ApiRoutes.isAllowed("POST", "/varro/local-image?path=image.png"))
     }
 
+    @Test fun `standalone vectors are shown as they are and other text is not`() {
+        val root = temporary.newFolder("vectors").toPath()
+        val svg = Files.writeString(root.resolve("a.svg"), """<svg xmlns="http://www.w3.org/2000/svg"/>""")
+        Files.writeString(root.resolve("b.svg"), "<html></html>")
+        LocalImages().use { images ->
+            fun load(name: String) = images.load(Json.obj("path" to name, "directory" to root.toString()), null, listOf(root.toString()), { _, _ -> true })
+            assertEquals(Json.obj("url" to "data:image/svg+xml;base64," + Base64.getEncoder().encodeToString(Files.readAllBytes(svg)),
+                "path" to svg.toRealPath().toString(), "mime" to "image/svg+xml"), load("a.svg"))
+            assertThrows(IllegalStateException::class.java) { load("b.svg") }
+        }
+    }
+
     @Test fun `authorized raster reads use bounded thumbnails and explicit originals with sibling roots`() {
         val root = temporary.newFolder("root").toPath()
         val sibling = temporary.newFolder("sibling").toPath()

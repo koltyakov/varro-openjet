@@ -33,6 +33,23 @@ class SessionTransfersTest {
         assertThrows(IllegalStateException::class.java) { transfers.statuses("/origin", initial, emptySet()) { error("Snapshot failed") } }
     }
 
+    @Test fun `a moved chat and its subagents point to the folder it left for`() {
+        val fixture = Fixture()
+        val transfers = fixture.service()
+        assertNull(transfers.findOriginLink("/origin", listOf("ses_one")))
+        transfers.observe(fixture.session)
+        fixture.session = summary("/destination")
+        transfers.observe(fixture.session)
+        val link = SessionTransfers.OriginLink("/destination", hidden = false)
+        assertEquals(link, transfers.findOriginLink("/origin", listOf("ses_one")))
+        assertEquals(link, transfers.findOriginLink("/origin", listOf("ses_child", "ses_one")))
+        assertNull(transfers.findOriginLink("/elsewhere", listOf("ses_one")))
+        assertTrue(transfers.hide("ses_one"))
+        assertEquals(link.copy(hidden = true), transfers.findOriginLink("/origin", listOf("ses_one")))
+        fixture.server = "http://other.local"
+        assertNull(transfers.findOriginLink("/origin", listOf("ses_one")))
+    }
+
     private class Fixture {
         var server = "http://fixture.local:4096"
         var roots = listOf("/origin")

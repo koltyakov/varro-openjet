@@ -34,6 +34,8 @@ internal class ProjectNotifications(
     private val store: VarroStore,
     /** A conversation retained outside the project, or a subagent inheriting its grant. */
     private val isGranted: (String) -> Boolean = { false },
+    /** Where a chat that left this project is now, when this project keeps a link to it. */
+    private val movedTo: (String) -> SessionTransfers.OriginLink? = { null },
     private val pendingSnapshot: (String, () -> Boolean) -> PendingRequests.Snapshot,
     private val openChat: (String) -> Unit,
 ) : Disposable {
@@ -47,6 +49,10 @@ internal class ProjectNotifications(
     private val scopedSessions = linkedSetOf<String>()
     private var lastNotification: Notification? = null
     private val soundLock = Any()
+    private val windows = NotificationWindows(
+        varro.settings.SharedSettingsFile.location().resolveSibling("notification-windows"),
+        com.intellij.util.concurrency.AppExecutorUtil.createBoundedApplicationPoolExecutor("Varro notification windows", 1),
+    )
     private var clip: Clip? = null
     private val state = AttentionNotifications(::preferences, ::isFocused, ::inScope, dismiss = {
         runCatching { lastNotification?.expire() }.onFailure { log.warn("Could not dismiss Varro IDE notification", it) }
@@ -78,6 +84,9 @@ internal class ProjectNotifications(
 
     private fun inScope(id: String): Boolean? {
         if (id in store.hiddenSessionIds) return false
+        // Explicit history access can authorize a hidden link. It must stay silent in that origin,
+        // including for requests from the moved chat's children.
+        if (movedTo(id)?.hidden == true) return false
         if (isGranted(id)) return true
         val directory = server.transport.observedSessionDirectories()[id] ?: return if (id in scopedSessions) true else null
         return WorkspacePaths.isSame(directory, project.basePath)
@@ -131,8 +140,18 @@ internal class ProjectNotifications(
     fun revealPermission(id: String) = onEdt { state.revealPermission(id) }
     fun seen(id: String) = onEdt { if (isFocused()) state.seen(id) }
     fun settingsChanged() = onEdt {
+        updateWindow()
         state.update()
         if (enabled() && server.currentStatus() is ServerStatus.Running) reconcilePending()
+    }
+
+    fun statusChanged() = onEdt { updateWindow() }
+
+    /** Claims this project's folder while the window can announce its chats. */
+    private fun updateWindow() {
+        val status = server.currentStatus() as? ServerStatus.Running
+        val active = enabled() && status?.eventStream == varro.server.EventStreamState.HEALTHY
+        windows.select(server.url(), project.basePath.takeIf { active })
     }
 
     /** Only successful replies clear attention. A failed POST leaves its pending alert intact. */
@@ -209,11 +228,19 @@ internal class ProjectNotifications(
         alarm.addRequest({
             if (!disposed && !project.isDisposed) {
                 state.update()
-                val delivery = state.deliver()
-                if (delivery != null) deliver(delivery)
-                schedule()
+                // Check for an open destination only when the batch includes a moved chat.
+                if (state.dueSessions().none { movedTo(it) != null }) deliverDue { true }
+                else app.executeOnPooledThread {
+                    val include = windows.deliveryFilter(server.url())
+                    app.invokeLater { if (!disposed && !project.isDisposed) deliverDue { include(movedTo(it)?.directory) } }
+                }
             }
         }, (deadline - System.currentTimeMillis()).coerceIn(1, Int.MAX_VALUE.toLong()).toInt())
+    }
+
+    private fun deliverDue(include: (String) -> Boolean) {
+        state.deliver(include)?.let(::deliver)
+        schedule()
     }
 
     private fun deliver(delivery: AttentionNotifications.Delivery) {
@@ -254,6 +281,7 @@ internal class ProjectNotifications(
 
     override fun dispose() {
         disposed = true
+        windows.select()
         alarm.cancelAllRequests()
         lastNotification?.expire()
         synchronized(soundLock) { clip?.close(); clip = null }

@@ -1,4 +1,5 @@
 import { MAX_PASTED_TEXT_BYTES, pastedTextBytes } from './pasted-text';
+import { parseConnectionNotices } from './connection-notices';
 import { isExtensionContexts } from './extension-context';
 import {
   isDatabaseAttachment,
@@ -6,13 +7,13 @@ import {
   isDatabaseTableReference,
 } from './database-context';
 import {
+  isDesktopSessionPaneSide,
   isPermissionMode,
   isSafePersistedSessionId,
   parseServerEvent,
   type ChatModelSelection,
   type ClipboardImageSnapshot,
   type ContextLineRange,
-  type DesktopSessionPaneSide,
   type DroppedFile,
   type EditorContext,
   type InlineProblemAttachment,
@@ -32,6 +33,7 @@ import { asRecord, isBoolean, isNumber, isString } from './type-utils';
 import type { UnknownRecord } from './type-utils';
 
 const KNOWN_TYPES = new Set<string>([
+  'dictation/phrase',
   'dictation/result',
   'server/status',
   'server/restart-blocked',
@@ -72,6 +74,7 @@ const KNOWN_TYPES = new Set<string>([
   'session-plan-state/update',
   'model-preferences/sync',
   'editor-tabs/state',
+  'connection-notices/update',
   'sibling-workspace-alerts/update',
   'schedules/summary',
   'quota-continuations/sync',
@@ -82,6 +85,7 @@ const KNOWN_TYPES = new Set<string>([
   'command/open-session',
   'command/highlight-session',
   'command/focus-input',
+  'command/toggle-dictation',
   'command/attach-problems',
   'command/search-sessions',
   'command/open-attention-sessions',
@@ -112,6 +116,20 @@ export function parseExtensionMessage<T>(value: T): ExtensionMessage | null {
   if (!isKnownExtensionMessageType(type)) return null;
 
   switch (type) {
+    case 'dictation/phrase': {
+      const payload = asRecord(record.payload);
+      if (
+        !payload ||
+        !isString(payload.recordingId) ||
+        !payload.recordingId ||
+        payload.recordingId.length > 128 ||
+        !isString(payload.text) ||
+        !payload.text.trim() ||
+        payload.text.length > 32_768
+      )
+        return null;
+      return { type, payload: { recordingId: payload.recordingId, text: payload.text } };
+    }
     case 'dictation/result': {
       const payload = asRecord(record.payload);
       if (
@@ -121,9 +139,15 @@ export function parseExtensionMessage<T>(value: T): ExtensionMessage | null {
         payload.requestId.length > 128 ||
         !isBoolean(payload.available) ||
         !isBoolean(payload.running) ||
+        (payload.recordingId !== undefined &&
+          (!isString(payload.recordingId) ||
+            !payload.recordingId ||
+            payload.recordingId.length > 128)) ||
+        (payload.disabledReason !== undefined && !isString(payload.disabledReason)) ||
         (payload.provider !== undefined &&
           payload.provider !== 'handy' &&
-          payload.provider !== 'hex') ||
+          payload.provider !== 'hex' &&
+          payload.provider !== 'wispr') ||
         (payload.state !== 'idle' &&
           payload.state !== 'recording' &&
           payload.state !== 'processing' &&
@@ -142,7 +166,13 @@ export function parseExtensionMessage<T>(value: T): ExtensionMessage | null {
         state: payload.state,
       };
       if (payload.error !== undefined) result.error = payload.error;
-      if (payload.provider === 'handy' || payload.provider === 'hex')
+      if (payload.recordingId !== undefined) result.recordingId = payload.recordingId;
+      if (payload.disabledReason !== undefined) result.disabledReason = payload.disabledReason;
+      if (
+        payload.provider === 'handy' ||
+        payload.provider === 'hex' ||
+        payload.provider === 'wispr'
+      )
         result.provider = payload.provider;
       if (isNumber(payload.revision)) result.revision = payload.revision;
       return { type, payload: result };
@@ -198,6 +228,7 @@ export function parseExtensionMessage<T>(value: T): ExtensionMessage | null {
 
     case 'command/highlight-session':
     case 'command/focus-input':
+    case 'command/toggle-dictation':
     case 'command/search-sessions':
     case 'command/open-attention-sessions':
     case 'command/open-completed-sessions':
@@ -322,6 +353,11 @@ export function parseExtensionMessage<T>(value: T): ExtensionMessage | null {
         type,
         payload: { requestId: payload.requestId, path: payload.path, error: payload.error },
       };
+    }
+
+    case 'connection-notices/update': {
+      const payload = parseConnectionNotices(record.payload);
+      return payload ? { type, payload } : null;
     }
 
     case 'sibling-workspace-alerts/update': {
@@ -850,13 +886,17 @@ export function parseExtensionMessage<T>(value: T): ExtensionMessage | null {
         Array.isArray(payload.sessionIds) &&
         payload.sessionIds.every(isString) &&
         Array.isArray(payload.openSessionIds) &&
-        payload.openSessionIds.every(isString)
+        payload.openSessionIds.every(isString) &&
+        (payload.activeSessionId === undefined ||
+          (isString(payload.activeSessionId) &&
+            payload.sessionIds.includes(payload.activeSessionId)))
         ? {
             type,
             payload: {
               open: payload.open,
               sessionIds: payload.sessionIds,
               openSessionIds: payload.openSessionIds,
+              activeSessionId: payload.activeSessionId,
             },
           }
         : null;
@@ -1085,10 +1125,6 @@ function isServerStatus(value: UnknownRecord | null): value is ServerStatus {
     default:
       return false;
   }
-}
-
-function isDesktopSessionPaneSide<T>(value: T): value is T & DesktopSessionPaneSide {
-  return value === 'left' || value === 'right';
 }
 
 function isWebviewThemeKind<T>(value: T): value is T & WebviewThemeKind {

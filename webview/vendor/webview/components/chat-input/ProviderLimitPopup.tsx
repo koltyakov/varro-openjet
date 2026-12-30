@@ -19,6 +19,7 @@ import { getProviderUsageLink } from '../../lib/provider-usage';
 import { isFunction } from '../../lib/runtime-values';
 import { createProviderLimitDisplay } from '../../lib/provider-limit-display';
 import { navArrowRightIcon, openNewWindowIcon } from '../../lib/ui-icons';
+import { Notice } from '../Notice';
 import { UiIcon } from '../UiIcon';
 
 const PROVIDER_LIMIT_WARNING_PERCENT = 75;
@@ -106,13 +107,8 @@ export function ProviderLimitPopup(props: {
         <Show
           when={limit()?.status === 'available' && windows().length > 0}
           fallback={
-            <Show when={creditBalance() === undefined}>
-              <div
-                class="provider-limit-popup-empty"
-                role={failureMessage() ? 'status' : undefined}
-              >
-                {failureMessage() || 'No active limits'}
-              </div>
+            <Show when={creditBalance() === undefined && !failureMessage()}>
+              <div class="provider-limit-popup-empty">No active limits</div>
             </Show>
           }
         >
@@ -120,13 +116,14 @@ export function ProviderLimitPopup(props: {
             <For each={windows()}>{(window) => <ProviderLimitRow window={window} />}</For>
           </div>
         </Show>
-        <Show when={limit()?.status === 'available' && failureMessage()}>
-          <div class="provider-limit-popup-empty" role="status">
-            {failureMessage()}
-          </div>
-        </Show>
-        <Show when={formatProviderLimitRetry(limit())}>
-          {(retry) => <div class="provider-limit-popup-empty">{retry()}</div>}
+        <Show when={failureMessage()}>
+          {(message) => (
+            <Notice tone="warning" class="provider-limit-popup-warning" message={message()}>
+              <Show when={formatProviderLimitRetry(limit())}>
+                {(retry) => <div class="provider-limit-popup-retry">{retry()}</div>}
+              </Show>
+            </Notice>
+          )}
         </Show>
 
         <Show when={creditBalance() !== undefined}>

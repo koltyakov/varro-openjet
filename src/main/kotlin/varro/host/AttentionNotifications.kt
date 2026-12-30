@@ -397,12 +397,19 @@ internal class AttentionNotifications(
         if (titleReads.remove(id) && titleReads.isEmpty() && waitingForTitles && batchAt != null) batchAt = now()
     }
 
-    /** Recheck the originating project window, not app-wide visibility. */
-    fun deliver(): Delivery? {
+    /** The chats of the batch that is due, so their destination windows can be checked first. */
+    fun dueSessions(): Set<String> =
+        if (batchAt == null || now() < batchAt!!) emptySet() else queued.values.map { it.sessionId }.toSet()
+
+    /**
+     * Recheck the originating project window, not app-wide visibility. [include] leaves out chats that
+     * another window announces.
+     */
+    fun deliver(include: (String) -> Boolean = { true }): Delivery? {
         update()
         if (batchAt == null || now() < batchAt!! || waitForTitles()) return null
         waitingForTitles = false
-        val events = queued.values.toList()
+        val events = queued.values.filter { include(it.sessionId) }
         queued.clear()
         batchAt = null
         if (isFocused() || events.isEmpty()) return null

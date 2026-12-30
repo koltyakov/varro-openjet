@@ -857,10 +857,16 @@ internal class OpenCodeV2Adapter(
 
     private fun messages(id: String, directory: String?, query: Map<String, String>, options: RequestOptions): OpenCodeResponse {
         var bytes = 0L
+        var received = 0L
+        val maxBytes = options.maxProjectedHistoryBytes ?: options.maxResponseBytes
         fun raw(path: String): JsonElement? {
-            val response = wire("GET", path, null, options.copy(unscoped = true, captureNextCursor = false)).data
+            // Dropped attachments are absent from the pages, so their size is only known on the wire.
+            val limits = if (options.maxProjectedHistoryBytes == null) options
+                else options.copy(maxResponseBytes = options.maxResponseBytes - received,
+                    onResponseBytes = { received += it; options.onResponseBytes?.invoke(it) })
+            val response = wire("GET", path, null, limits.copy(unscoped = true, captureNextCursor = false)).data
             bytes += response.toString().toByteArray(Charsets.UTF_8).size
-            if (bytes > options.maxResponseBytes) throw OpenCodeResponseTooLargeException(options.maxResponseBytes)
+            if (bytes > maxBytes) throw OpenCodeResponseTooLargeException(maxBytes)
             return response
         }
         val endpoint = "/api/session/${encode(id)}"
@@ -935,6 +941,9 @@ internal class OpenCodeV2Adapter(
             if (OpenCodeV2Projection.userPrompt(message)) { parent = message.str("id").orEmpty(); assistantFailed = false }
             if (hasVisibleAssistantFailure(message)) assistantFailed = true
             if (projected.obj("info").str("role") == "assistant" && parent.isNotEmpty()) parents[message.str("id")!!] = parent
+            // The projected message carries the conversation's model, which can differ from the one that summarized it.
+            if (options.keepCompactionUsage && message.str("type") == "compaction" && message.str("status") == "completed")
+                projected.obj("info")!!.add("compactionUsage", Json.obj("model" to message.get("model"), "tokens" to message.get("tokens")))
             messages.add(projected)
         }
         while (parents.size > 4096) parents.keys.firstOrNull()?.let(parents::remove)
