@@ -59,7 +59,7 @@ internal class ExternalPermissionModes(
     private val isHidden: (String) -> Boolean,
     private val creations: SessionCreations,
     private val executor: Executor,
-    /** Installs a mode when the session, as read under its lock, passes the check. */
+    /** Installs a mode when no mode is known for the session and its record, as read under its lock, passes the check. */
     private val install: (id: String, mode: String, directory: String, verify: (JsonObject) -> Boolean) -> Boolean,
 ) {
     private val log = logger<ExternalPermissionModes>()
@@ -79,9 +79,9 @@ internal class ExternalPermissionModes(
         val isOwn = creations.snapshot()
         executor.execute {
             try {
-                if (isOwn(id, TIMEOUT_MS) || !isCurrent()) return@execute
+                if (isOwn(id, TIMEOUT_MS) || known(id) != null || !isCurrent()) return@execute
                 install(id, mode, directory) { session ->
-                    isCurrent() && known(id) == null && WorkspacePaths.isSame(session.text("directory"), directory) &&
+                    isCurrent() && WorkspacePaths.isSame(session.text("directory"), directory) &&
                         isUnconfiguredRoot(session)
                 }
             } catch (failure: Exception) {

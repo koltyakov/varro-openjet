@@ -54,10 +54,11 @@ class UsageReport(
             if (includeAllTime) null else now - 30 * DAY, checkCancelled, ::addUsage,
         )
         val sessions = linkedMapOf<String, JsonObject>()
+        val omissions = linkedMapOf<String, MutableList<String>>()
         if (localCount == null) {
-            readRemote(includeAllTime, now, checkCancelled, sessions, ::addUsage)
+            readRemote(includeAllTime, now, checkCancelled, sessions, omissions, ::addUsage)
         }
-        return render(now, windows, groups, localCount ?: sessions.size.toLong())
+        return render(now, windows, groups, localCount ?: sessions.size.toLong(), omissions)
     }
 
     private fun readRemote(
@@ -65,6 +66,7 @@ class UsageReport(
         now: Long,
         checkCancelled: () -> Unit,
         sessions: MutableMap<String, JsonObject>,
+        omissions: MutableMap<String, MutableList<String>>,
         addUsage: (String, JsonObject) -> Unit,
     ) {
         ensureServerStarted()
@@ -91,7 +93,10 @@ class UsageReport(
 
         val log = com.intellij.openapi.diagnostic.Logger.getInstance(UsageReport::class.java)
         for ((id, session) in sessions) {
-            readSessionUsage(id, session, checkCancelled, emptyMap(), { message, failure -> log.warn(message, failure) }, addUsage)
+            readSessionUsage(id, session, checkCancelled, emptyMap(), { message, failure, isMissing ->
+                log.warn(message, failure)
+                if (isMissing) omissions.getOrPut(id) { mutableListOf() } += "${session.text("title") ?: "Untitled session"}: $message: ${failure.message ?: failure.javaClass.simpleName}"
+            }, addUsage)
         }
     }
 
@@ -100,7 +105,8 @@ class UsageReport(
         session: JsonObject,
         checkCancelled: () -> Unit,
         timings: Map<Pair<String, String>, JsonObject>,
-        warn: (String, Exception) -> Unit,
+        /** The last value is false when the session's own totals still cover what could not be read. */
+        warn: (String, Exception, Boolean) -> Unit,
         addUsage: (String, JsonObject) -> Unit,
     ) {
         checkCancelled()
@@ -110,7 +116,7 @@ class UsageReport(
         } catch (failure: com.intellij.openapi.progress.ProcessCanceledException) {
             throw failure
         } catch (failure: Exception) {
-            warn("Could not read messages for session $id", failure)
+            warn("Could not read messages for session $id", failure, true)
             return
         }
         val seen = mutableSetOf<String>()
@@ -144,7 +150,7 @@ class UsageReport(
                     RequestOptions(directory = session.str("directory"), maxResponseBytes = 32L * 1024 * 1024)).data, id)
             } catch (failure: com.intellij.openapi.progress.ProcessCanceledException) { throw failure }
             catch (failure: Exception) {
-                warn("Could not read auxiliary usage for session $id", failure)
+                warn("Could not read auxiliary usage for session $id", failure, remainder == null)
                 emptyList()
             }
             auxiliary.forEach { checkCancelled(); remainder?.subtract(it); addUsage(id, compactions.attribute(it)) }
@@ -171,7 +177,7 @@ class UsageReport(
         val usage = tree.map { node ->
             val routes = linkedMapOf<String, Total>()
             readSessionUsage(node.id, node.session, checkCancelled, timings,
-                { message, failure -> warnings += "$message: ${failure.message ?: failure.javaClass.simpleName}." }) { id, info ->
+                { message, failure, _ -> warnings += "$message: ${failure.message ?: failure.javaClass.simpleName}." }) { id, info ->
                 val total = Total().apply { add(id, info) }
                 if (total.total > 0) routes.getOrPut(route(info)) { Total() }.merge(total)
             }
@@ -258,10 +264,15 @@ class UsageReport(
         windows: List<Window>,
         groups: List<Map<String, Total>>,
         sessionCount: Long,
+        omissions: Map<String, List<String>>,
     ): String = buildString {
         appendLine("# OpenCode Usage Report")
         appendLine()
         appendLine("Generated ${Instant.ofEpochMilli(now)}. Retained history across all projects, $sessionCount sessions scanned.")
+        if (omissions.isNotEmpty()) {
+            appendLine()
+            appendLine("**Totals are incomplete.** ${omissions.size} of $sessionCount sessions could not be read in full. See [Warnings](#warnings).")
+        }
         windows.forEachIndexed { index, window ->
             val title = window.title
             if (title == "Undated session usage" && groups[index].isEmpty()) return@forEachIndexed
@@ -272,6 +283,13 @@ class UsageReport(
             }
             table(groups[index])
         }
+        warnings(omissions.values.flatten())
+    }
+
+    private fun StringBuilder.warnings(messages: List<String>) {
+        if (messages.isEmpty()) return
+        appendLine("\n## Warnings\n")
+        messages.distinct().forEach { appendLine("- ${escapeMarkdown(it)}") }
     }
 
     private fun StringBuilder.table(groups: Map<String, Total>) {
@@ -321,10 +339,7 @@ class UsageReport(
             appendLine(session.row(indent + node.title, names.joinToString(", ").ifEmpty { "-" }, showCacheWrite))
         }
         appendLine(all.row("**Total**", "", showCacheWrite))
-        if (warnings.isNotEmpty()) {
-            appendLine("\n## Warnings\n")
-            warnings.distinct().forEach { appendLine("- ${escapeMarkdown(it)}") }
-        }
+        warnings(warnings)
     }
 
     internal class Total {

@@ -19,12 +19,13 @@ internal class DictationIntegration(
     private val wispr: ProviderRequest,
     private val newRecording: (DictationTarget, (HexRecording, Exception) -> Unit) -> HexRecording,
     private val hexCliViewId: () -> String? = { null },
+    private val hexViewClosed: (String) -> Unit = {},
     private val closeIntegrations: () -> Unit = {},
     private val localHost: () -> Boolean = { true },
 ) : com.intellij.openapi.Disposable {
     constructor() : this(HandyIntegration(), HexIntegration(), WisprIntegration(), { !IdeHostEnvironment.current.isRemoteHost() })
     internal constructor(handy: HandyIntegration, hex: HexIntegration, wispr: WisprIntegration, localHost: () -> Boolean) : this(
-        handy::request, hex::request, wispr::request, hex::recording, hex::recordingViewId,
+        handy::request, hex::request, wispr::request, hex::recording, hex::recordingViewId, hex::viewClosed,
         { handy.dispose(); hex.close(); wispr.close() }, localHost)
 
     private var recording: HexRecording? = null
@@ -40,15 +41,18 @@ internal class DictationIntegration(
     private var disposed = false
     private val observations = mutableMapOf<String, Pair<Long, Status>>()
 
-    /** [viewId] must be unique across projects. [post] also receives `dictation/phrase` until the recording ends. */
-    fun handleRequest(viewId: String, payload: JsonObject?, post: (JsonObject) -> Unit) {
+    /**
+     * [viewId] must be unique across projects. [post] also receives `dictation/phrase` until the recording ends.
+     * [isOnScreen] must turn false before [release] is called for the view.
+     */
+    fun handleRequest(viewId: String, payload: JsonObject?, post: (JsonObject) -> Unit, isOnScreen: () -> Boolean = { true }) {
         val request = HandyIntegration.parseRequest(payload) ?: return
         if (payload?.has("provider") == true && payload.str("provider") !in PROVIDER_NAMES) return
         val recordingId = payload.str("recordingId")
         if (payload?.has("recordingId") == true &&
             (recordingId.isNullOrEmpty() || recordingId.length > 128 || request.action !in setOf(Action.STOP, Action.CANCEL))) return
         val reply = { status: Status -> post(Json.message("dictation/result", status.payload(request.requestId))) }
-        val target = DictationTarget(viewId, request.requestId) { text ->
+        val target = DictationTarget(viewId, request.requestId, isOnScreen) { text ->
             post(Json.message("dictation/phrase", Json.obj("recordingId" to request.requestId, "text" to text)))
         }
         request(request.action, reply, payload.str("provider"), target, recordingId).thenAccept(reply)
@@ -58,6 +62,8 @@ internal class DictationIntegration(
         action: Action, onState: ((Status) -> Unit)? = null, provider: String? = null, target: DictationTarget? = null, recordingId: String? = null,
     ): CompletableFuture<Status> {
         if (disposed || !localHost()) return completedFuture(UNAVAILABLE)
+        // The click can still wait in the view's message queue when release() has already run.
+        if (action == Action.START && target?.isOnScreen?.invoke() == false) return completedFuture(idle())
         val current = recording
         if (recordingId != null) {
             if (action == Action.CANCEL && queuedStart?.requestId == recordingId && queuedStart?.viewId == target?.viewId) {
@@ -186,7 +192,13 @@ internal class DictationIntegration(
 
     private fun idle(error: String? = null) = Status(true, true, error, revision = ++revision, provider = "hex")
 
-    /** Call when a view is hidden, not ready or disposed. Ends its Hex phrase recording without waiting for text. */
+    /** Call when a view is gone for good. Nothing can ask it to stop its recording any more, so any other view may. */
+    @Synchronized fun closed(viewId: String) {
+        release(viewId)
+        hexViewClosed(viewId)
+    }
+
+    /** Call when a view is hidden or not ready. Ends its Hex phrase recording without waiting for text. */
     @Synchronized fun release(viewId: String) {
         if (queuedStart?.viewId == viewId) queuedStart = null
         // Handy may never report the end of a recording, so let another view stop it.

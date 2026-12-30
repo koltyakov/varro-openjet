@@ -248,6 +248,33 @@ class MissedPortsTest {
         }
     }
 
+    @Test fun `expiry keeps a chat whose side threads would be deleted with it`() {
+        for (sides in listOf("root", "child", "none", "offline")) {
+            var clock = 100L
+            val records = listOf(Json.obj("id" to "root"), Json.obj("id" to "child", "parentID" to "root")).associateBy { it.str("id")!! }
+            val calls = mutableListOf<String>()
+            val trash = SessionTrash(VarroStore(), { method, path, body, _ ->
+                calls += "$method $path"
+                val id = path.split('/')[2]
+                when {
+                    path == "/session/status" -> Json.obj()
+                    path.endsWith("/children") -> Json.array(records.values.filter { it.str("parentID") == id })
+                    path.endsWith("/side-threads") -> if (sides == "offline") error("503 offline")
+                        else Json.array(if (id == sides) listOf(Json.obj("id" to "side")) else emptyList<Any>())
+                    method == "PATCH" -> records[id]!!.apply { add("time", Json.obj("archived" to body.asObjectOrNull().obj("time").long("archived"), "updated" to 100)) }
+                    method == "DELETE" -> Json.toElement(true)
+                    else -> records[id]
+                }
+            }, { clock }, supportsSideThreads = { true })
+            trash.recycle("root", null)
+            clock += SessionTrash.RETENTION_MS + 1
+            val kept = sides != "none"
+            assertEquals(sides, if (kept) 1 else 0, trash.list().size())
+            assertEquals(sides, !kept, "DELETE /session/root" in calls)
+            if (kept) assertTrue("The user can still delete it", trash.remove("root", false, 100))
+        }
+    }
+
     @Test fun `a failing expiry purge keeps the bin listable`() {
         val store = VarroStore().apply { recycleBin = Json.array(listOf(
             Json.obj("rootID" to "broken", "expiresAt" to 5, "sessions" to JsonArray()),

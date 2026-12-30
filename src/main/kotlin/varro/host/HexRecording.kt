@@ -6,7 +6,13 @@ import java.util.concurrent.ExecutionException
 import java.util.concurrent.Future
 
 /** The view and start request that receive a recording's text. View IDs are unique across projects. */
-internal class DictationTarget(val viewId: String, val requestId: String, val onPhrase: (String) -> Unit)
+internal class DictationTarget(
+    val viewId: String,
+    val requestId: String,
+    /** False once the page that asked was hidden or reloaded. Nobody could see or stop a recording it starts. */
+    val isOnScreen: () -> Boolean = { true },
+    val onPhrase: (String) -> Unit,
+)
 
 /**
  * Owns a single desktop capture, including its microphone lease and in-memory audio. Callbacks run

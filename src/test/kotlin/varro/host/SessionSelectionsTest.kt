@@ -144,8 +144,122 @@ class SessionSelectionsTest {
         assertThrows(IllegalStateException::class.java) { fixture.selections.updateMode("session", Json.obj("mode" to "full"), "/repo") }
         assertEquals(JsonObject(), fixture.store.sessionSelectedModels)
         assertEquals(JsonObject(), fixture.store.sessionPlanAgents)
-        assertEquals(JsonObject(), fixture.store.sessionPermissionModes)
+        assertNull(fixture.store.confirmedPermissionMode("session"))
+        assertEquals("The server can have applied the rules", "default", fixture.store.sessionPermissionModes.str("session"))
         assertTrue(fixture.agents.isEmpty())
+    }
+
+    /** A server like OpenCode V2 behind its adapter: it stores rules first, and the mode in a second step. */
+    private class PartialServer {
+        val store = VarroStore()
+        val session = Json.obj("id" to "session", "directory" to "/repo")
+        val calls = mutableListOf<String>()
+        var afterRead = {}
+        var beforeMode = {}
+        var beforeRules = {}
+        var unconfirmed = 0
+        val selections = SessionSelections(store, modeUnconfirmed = { unconfirmed++ }) { method, _, body, _ ->
+            calls += method
+            if (method == "PATCH") {
+                val update = body!!.asJsonObject.deepCopy()
+                beforeRules()
+                update.get("permission")?.let { session.add("permission", it) }
+                beforeMode()
+                update.get("metadata")?.let { session.add("metadata", it) }
+            }
+            session.deepCopy().also { if (method == "GET") afterRead() }
+        }
+        fun mode() = SessionPermissionRules.split(session).mode
+    }
+
+    @Test fun `a mode saved halfway stays default until safe rules replace it`() {
+        for (external in listOf(false, true)) {
+            val server = PartialServer()
+            server.beforeMode = { error("annotations unavailable") }
+            assertThrows(IllegalStateException::class.java) {
+                if (external) server.selections.installExternalMode("session", "full", "/repo") { true }
+                else server.selections.updateMode("session", Json.obj("mode" to "full"), "/repo")
+            }
+            assertEquals("full", server.mode())
+            assertEquals("default", server.store.sessionPermissionModes.str("session"))
+            assertEquals(setOf("session"), server.store.permissionModeFallbacks.pending())
+            assertEquals(1, server.unconfirmed)
+
+            // Another failure keeps it pending.
+            assertThrows(IllegalStateException::class.java) { server.selections.recoverMode("session", "/repo") }
+            assertEquals(setOf("session"), server.store.permissionModeFallbacks.pending())
+            server.beforeMode = {}
+            server.selections.recoverMode("session", "/repo")
+            assertEquals("default", server.mode())
+            assertEquals("ask", server.session.arr("permission")!!.first().asJsonObject.str("action"))
+            assertEquals("default", server.store.confirmedPermissionMode("session"))
+            assertTrue(server.store.permissionModeFallbacks.pending().isEmpty())
+        }
+    }
+
+    @Test fun `recovery leaves a mode saved since and forgets a deleted session`() {
+        val server = PartialServer()
+        server.beforeMode = { error("annotations unavailable") }
+        assertThrows(IllegalStateException::class.java) { server.selections.updateMode("session", Json.obj("mode" to "full"), "/repo") }
+        server.beforeMode = {}
+        server.selections.updateMode("session", Json.obj("mode" to "auto"), "/repo")
+        server.calls.clear()
+        server.selections.recoverMode("session", "/repo")
+        assertTrue(server.calls.isEmpty())
+        assertEquals("auto", server.store.sessionPermissionModes.str("session"))
+
+        server.store.stagePermissionModeFallback("session")
+        server.afterRead = { throw varro.server.OpenCodeRequestException("503 Unavailable") }
+        assertThrows(varro.server.OpenCodeRequestException::class.java) { server.selections.recoverMode("session", "/repo") }
+        assertTrue(server.store.sessionPermissionModes.has("session"))
+        server.afterRead = { throw varro.server.OpenCodeRequestException("404 Session not found") }
+        server.selections.recoverMode("session", "/repo")
+        assertFalse(server.store.sessionPermissionModes.has("session"))
+    }
+
+    @Test fun `a mode is not sent when its fallback cannot be recorded or the session cannot be read`() {
+        val server = PartialServer()
+        server.afterRead = { error("offline") }
+        assertThrows(IllegalStateException::class.java) { server.selections.updateMode("session", Json.obj("mode" to "full"), "/repo") }
+        assertEquals("Nothing was changed", JsonObject(), server.store.sessionPermissionModes)
+        assertEquals(0, server.unconfirmed)
+
+        server.afterRead = {}
+        val blocked = java.nio.file.Files.createTempFile("varro-modes", ".txt")
+        try {
+            server.store.permissionModeFallbacks = varro.store.PermissionModeFallbacks(varro.store.JsonJournal(blocked.resolve("modes.json")))
+            server.calls.clear()
+            assertThrows(java.io.IOException::class.java) { server.selections.updateMode("session", Json.obj("mode" to "full"), "/repo") }
+            assertEquals(listOf("GET"), server.calls)
+        } finally { java.nio.file.Files.delete(blocked) }
+    }
+
+    @Test fun `an outside chat is checked against the read its new rules are based on`() {
+        val server = PartialServer()
+        val rule = Json.obj("permission" to "bash", "pattern" to "*", "action" to "deny")
+        // The other client configures its chat right after Varro saw it unconfigured.
+        server.session.add("permission", Json.array(listOf(rule)))
+        assertFalse(server.selections.installExternalMode("session", "full", "/repo", ExternalPermissionModes::isUnconfiguredRoot))
+        assertEquals(listOf("GET"), server.calls)
+        assertEquals(Json.array(listOf(rule)), server.session.arr("permission"))
+        assertEquals(JsonObject(), server.store.sessionPermissionModes)
+
+        server.session.remove("permission")
+        server.calls.clear()
+        assertTrue(server.selections.installExternalMode("session", "full", "/repo", ExternalPermissionModes::isUnconfiguredRoot))
+        assertEquals(listOf("GET", "PATCH"), server.calls)
+        assertEquals("full", server.store.sessionPermissionModes.str("session"))
+    }
+
+    @Test fun `a setting changed right before the write keeps an outside chat unchanged`() {
+        val server = PartialServer()
+        var allowed = true
+        // The fallback is recorded between the first check and the write.
+        server.store.addSelectionListener { allowed = false }
+        assertFalse(server.selections.installExternalMode("session", "full", "/repo") { allowed })
+        assertEquals(listOf("GET"), server.calls)
+        assertEquals(JsonObject(), server.store.sessionPermissionModes)
+        assertEquals(0, server.unconfirmed)
     }
 
     @Test fun `agent selection acknowledgements settle repeated choices and failed writes`() {

@@ -150,6 +150,22 @@ class SessionCleanupTest {
         assertTrue(failure.message!!.contains("side threads"))
     }
 
+    @Test fun `a side thread started during cleanup stops it before the next deletion`() {
+        val f = fixture()
+        val first = f.session("first", updated = 900); val second = f.session("second")
+        val server = Server(f, linkedMapOf(first.id to first, second.id to second))
+        server.afterDelete = {
+            f.session("side")
+            f.execute("UPDATE session_v2 SET metadata='{\"\$opencode_experimental_side\":true}' WHERE id='side'")
+        }
+        val failure = assertThrows(IllegalStateException::class.java) {
+            service(f, server).run(SessionCleanup.Inventory(listOf(first, second), emptyList()), 2000, false)
+        }
+        assertTrue(failure.message, failure.message!!.contains("1 sessions deleted") && failure.message!!.contains("side threads"))
+        assertEquals(listOf("DELETE /session/first"), server.calls.filter { it.startsWith("DELETE") })
+        assertEquals(setOf("second"), server.sessions.keys)
+    }
+
     @Test fun `calendar retention clamps month ends and exact-cutoff sessions stay`() {
         val now = java.time.Instant.parse("2026-03-31T12:34:56Z").toEpochMilli()
         assertEquals(java.time.Instant.parse("2026-02-28T12:34:56Z").toEpochMilli(), SessionCleanup.retentionCutoff(1, now))

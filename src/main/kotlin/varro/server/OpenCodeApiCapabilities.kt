@@ -5,14 +5,17 @@ import com.google.gson.JsonObject
 import varro.protocol.*
 
 /** Optional APIs are discovered from the connected server, not its version string. */
-internal data class OpenCodeApiCapabilities(val sessionArchiving: Boolean, val savedPermissionEditing: Boolean) {
+internal data class OpenCodeApiCapabilities(val sessionArchiving: Boolean, val savedPermissionEditing: Boolean,
+    /** Threads that OpenCode lists only here, and deletes with their session. */
+    val sideThreads: Boolean = false) {
     companion object {
         fun read(value: JsonElement?): OpenCodeApiCapabilities {
             val spec = value.asObjectOrNull()
             fun properties(path: String) = properties(spec.obj("paths").obj(path).obj("patch")
                 .obj("requestBody").obj("content").obj("application/json")?.get("schema"), spec, 0)
             return OpenCodeApiCapabilities(properties("/api/session/{sessionID}").contains("archived"),
-                properties("/api/permission/saved/{id}").containsAll(listOf("action", "resource")))
+                properties("/api/permission/saved/{id}").containsAll(listOf("action", "resource")),
+                spec.obj("paths").obj("/api/experimental/session/{sessionID}/side").obj("get") != null)
         }
 
         private fun properties(value: JsonElement?, spec: JsonObject?, depth: Int): Set<String> {

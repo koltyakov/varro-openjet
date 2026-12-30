@@ -136,7 +136,8 @@ class NativeDecisionsTest {
     @Test fun `decision provider selection validates catalog and hidden reviewer remains active`() {
         val settings = VarroSettings()
         var changes = 0
-        val native = NativeDecisions({ 2 }, settings::decisionModel) { _, path, _, _ -> OpenCodeResponse(if (path == "/openapi.json") spec else catalog) }
+        var requests = 0
+        val native = NativeDecisions({ 2 }, settings::decisionModel) { _, path, _, _ -> requests++; OpenCodeResponse(if (path == "/openapi.json") spec else catalog) }
         val providers = DecisionProviders(settings, secrets = object : DecisionProviders.SecretStore {
             override fun get(): String? = null
             override fun set(value: String?) { error("Native opt-in must not change Jev credentials") }
@@ -146,12 +147,16 @@ class NativeDecisionsTest {
             override fun showInfo(message: String) = error(message)
         }, onChanged = { changes++ }, native = native)
         assertFalse(providers.status().obj("native").bool("visible")!!)
+        assertEquals("A hidden section must not load the server's catalog", 0, requests)
         assertThrows(IllegalArgumentException::class.java) { providers.handle(Json.obj("action" to "native", "model" to "native/off")) }
         assertThrows(IllegalArgumentException::class.java) { providers.handle(Json.obj("action" to "native", "model" to 42)) }
         val selected = providers.handle(Json.obj("action" to "native", "model" to "native/judge"))
         assertFalse(selected.obj("native").bool("visible")!!); assertNotNull(native.model)
+        assertEquals(native.model, selected.obj("native").obj("model"))
+        assertEquals(0, selected.obj("native").arr("models")!!.size())
         settings.debugShowNativeDecisionModels = true
         assertTrue(providers.status().obj("native").bool("visible")!!)
+        assertEquals(1, providers.status().obj("native").arr("models")!!.size())
         providers.handle(Json.obj("action" to "native", "model" to ""))
         assertNull(native.model); assertEquals(2, changes)
     }

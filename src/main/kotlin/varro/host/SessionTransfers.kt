@@ -35,18 +35,21 @@ class SessionTransfers(
         }
     }
 
-    @Synchronized fun observe(session: JsonObject) {
-        val id = session.text("id")?.takeIf(::isSessionId) ?: return
-        val directory = session.str("directory")?.takeIf(::isDirectory) ?: return
+    fun observe(session: JsonObject) { recordObserved(session)?.let(::announce) }
+
+    @Synchronized private fun recordObserved(session: JsonObject): Move? {
+        val id = session.text("id")?.takeIf(::isSessionId) ?: return null
+        val directory = session.str("directory")?.takeIf(::isDirectory) ?: return null
         val key = key(serverUrl(), id)
         val savedUpdated = entries[key].obj("session").obj("time").num("updated")
-        if (savedUpdated != null && session.obj("time").num("updated")?.let { it < savedUpdated } == true) return
+        if (savedUpdated != null && session.obj("time").num("updated")?.let { it < savedUpdated } == true) return null
         val old = observed[key] ?: entries[key].obj("session").str("directory")
-        if (old != null && !WorkspacePaths.isSame(old, directory) && (isOpen(old) || entry(id) != null)) {
+        val move = if (old != null && !WorkspacePaths.isSame(old, directory) && (isOpen(old) || entry(id) != null)) {
             remember(session, old)
-        }
+        } else null
         observed[key] = directory
         while (observed.size > 4096) observed.remove(observed.keys.first())
+        return move
     }
 
     /** A durable move may replay. Check its current location before publishing anything. */
@@ -57,19 +60,34 @@ class SessionTransfers(
         if (source == null && synchronized(this) { entry(id) } == null) return false
         val session = readSession(id).asObjectOrNull() ?: return false
         if (session.str("id") != id || !WorkspacePaths.isSame(session.str("directory"), directory)) return false
-        synchronized(this) {
+        val move = synchronized(this) {
             remember(session, source ?: entry(id).obj("session").obj("transfer").str("originDirectory") ?: return false)
-            observed[key(serverUrl(), id)] = directory
+                .also { observed[key(serverUrl(), id)] = directory }
         }
+        move?.let(::announce)
         return true
     }
 
     @Synchronized fun owns(id: String, origin: String?): Boolean = isSessionId(id) &&
         (entry(id) != null || isOpen(observed[key(serverUrl(), id)]) || isOpen(origin))
 
-    @Synchronized private fun remember(value: JsonObject, origin: String) {
-        val session = summary(value) ?: return
-        val server = serverUrl().takeIf { it.isNotBlank() } ?: return
+    /** A saved link whose destination is new, and that views do not know yet. */
+    private class Move(val key: String, val session: JsonObject)
+
+    /** Verifying the destination can wait for the server, so it must not hold the monitor. The EDT needs it. */
+    private fun announce(move: Move) {
+        val directory = move.session.str("directory")
+        val available = available(move.session)
+        synchronized(this) {
+            // It can have moved again meanwhile. That move announces itself.
+            if (entries[move.key].obj("session").str("directory") != directory) return
+            publish(Json.obj("sessionId" to move.session.str("id"), "directory" to directory, "available" to available))
+        }
+    }
+
+    @Synchronized private fun remember(value: JsonObject, origin: String): Move? {
+        val session = summary(value) ?: return null
+        val server = serverUrl().takeIf { it.isNotBlank() } ?: return null
         val id = session.str("id")!!
         val key = key(server, id)
         val previous = entries[key]
@@ -84,7 +102,7 @@ class SessionTransfers(
         // Persist before exposing a link. Failed persistence must remain retryable.
         persist(Json.array(saved.values))
         entries.clear(); entries.putAll(saved)
-        if (changed) publish(Json.obj("sessionId" to id, "directory" to session.str("directory"), "available" to available(session)))
+        return if (changed) Move(key, session.deepCopy()) else null
     }
 
     @Synchronized fun list(includeHidden: Boolean = false, directory: String? = null): List<JsonObject> {

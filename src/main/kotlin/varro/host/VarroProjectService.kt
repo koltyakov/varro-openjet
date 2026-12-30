@@ -252,7 +252,14 @@ class VarroProjectService(private val project: Project) : Disposable {
         request = ::requestSessionUpdate,
     )
 
+    init {
+        // Must precede every reader of the modes, so an unconfirmed one is never shown or used.
+        store.permissionModeFallbacks = varro.store.PermissionModeFallbacks(varro.store.JsonJournal(java.nio.file.Path.of(
+            com.intellij.openapi.application.PathManager.getConfigPath(), "varro", project.locationHash, "permission-mode-fallbacks.json")))
+    }
+
     private val selections = SessionSelections(store, rules = sessionRules,
+        modeUnconfirmed = { modeRecovery.failed() },
         publishAgent = { id, agent, selectionId ->
             broadcast("session-plan-state/update", Json.obj("sessionId" to id).apply {
                 agent?.let { addProperty("agent", it) }
@@ -267,6 +274,18 @@ class VarroProjectService(private val project: Project) : Disposable {
         },
         request = ::requestSessionUpdate,
     )
+
+    private val modeRecovery: PermissionModeRecovery = PermissionModeRecovery(
+        pending = { store.permissionModeFallbacks.pending() },
+        isReady = { !project.isDisposed && lastStatus.get() is ServerStatus.Running },
+        recover = { id -> selections.recoverMode(id, selectionDirectory(id)) },
+        schedule = { delay, task -> if (!project.isDisposed) auxiliaryExecutor.schedule(task, delay, TimeUnit.MILLISECONDS) },
+    )
+
+    /** Every view learns which chats show `default` only until their rules are confirmed. */
+    private fun permissionModesPayload(): JsonObject = Json.obj("modes" to store.sessionPermissionModes).apply {
+        store.permissionModeFallbacks.pending().takeIf { it.isNotEmpty() }?.let { add("recoveringSessionIds", Json.toElement(it.toList())) }
+    }
 
     private val missingDirectories = MissingDirectories()
     private val creations = SessionCreations()
@@ -512,7 +531,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         val removeSelectionListener = store.addSelectionListener { selection ->
             when (selection) {
                 VarroStore.SessionSelection.PERMISSION_MODE ->
-                    broadcast("permission-modes/sync", Json.obj("modes" to store.sessionPermissionModes))
+                    broadcast("permission-modes/sync", permissionModesPayload())
                 VarroStore.SessionSelection.MODEL ->
                     broadcast("session-models/sync", Json.obj("models" to store.sessionSelectedModels))
             }
@@ -583,6 +602,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             reportStatusFailure(status)
             if (status is ServerStatus.Running && previous !is ServerStatus.Running) {
                 outdatedServices.running()
+                modeRecovery.connected()
                 ApplicationManager.getApplication().executeOnPooledThread {
                     queue.recover(::readQueuedHistoryPage)
                     syncQueue()
@@ -644,7 +664,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             viewId = viewId,
             initialStateProvider = { buildInitialState(surface, viewId) },
             viewStateProvider = { store.viewState(viewId) },
-            onMessage = { message -> handleMessage(host, message) },
+            onMessage = { message, isOnScreen -> handleMessage(host, message, isOnScreen) },
             onReadinessChanged = { viewChanged(host) },
             draftImages = { key -> draftImages.list(viewId, key) },
         )
@@ -683,7 +703,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             commandHistory.remove(host)
             openChats.remove(host)
             focusWhenMounted.remove(viewId)
-            dictationIntegration.release(dictationViewId(host))
+            dictationIntegration.closed(dictationViewId(host))
             connectionNotices.documentGone(host)
             postConnectionNotices()
             proxies.remove(host)?.dispose()
@@ -847,6 +867,7 @@ class VarroProjectService(private val project: Project) : Disposable {
 
             // Persisted state the webview treats as authoritative.
             add("sessionPermissionModes", store.sessionPermissionModes)
+            add("permissionModeRecoverySessionIds", Json.toElement(store.permissionModeFallbacks.pending().toList()))
             add("sessionSelectedModels", store.sessionSelectedModels)
             add("sessionPlanState", store.sessionPlanState)
             add("modelPreferences", modelStore.modelPreferences)
@@ -1083,7 +1104,7 @@ class VarroProjectService(private val project: Project) : Disposable {
      * channel, because the webview has no way to recover a dead bridge short of a
      * reload.
      */
-    fun handleMessage(host: WebviewHost?, message: JsonObject) {
+    fun handleMessage(host: WebviewHost?, message: JsonObject, isOnScreen: () -> Boolean = { true }) {
         val type = message.str("type") ?: return
         // Another draft can be selected while a file is read or picked.
         val draft = host?.drafts?.current
@@ -1091,10 +1112,11 @@ class VarroProjectService(private val project: Project) : Disposable {
             host.runTask(latest = type == "files/search") { cancelled ->
                 if (!project.isDisposed && !cancelled()) handleMessageNow(host, message, draft, cancelled)
             }
-        } else handleMessageNow(host, message, draft)
+        } else handleMessageNow(host, message, draft, isOnScreen = isOnScreen)
     }
 
-    private fun handleMessageNow(host: WebviewHost?, message: JsonObject, draft: DraftAttachments.Draft?, isCancelled: () -> Boolean = { false }) {
+    private fun handleMessageNow(host: WebviewHost?, message: JsonObject, draft: DraftAttachments.Draft?,
+        isCancelled: () -> Boolean = { false }, isOnScreen: () -> Boolean = { true }) {
         val type = message.str("type") ?: return
         val payload = message.obj("payload")
 
@@ -1105,7 +1127,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 }
                 "dictation/request" -> {
                     val target = host ?: return
-                    dictationIntegration.handleRequest(dictationViewId(target), payload, target::post)
+                    dictationIntegration.handleRequest(dictationViewId(target), payload, target::post, isOnScreen)
                 }
 
                 "ready" -> {
@@ -1116,7 +1138,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                     broadcast("server/status", lastStatus.get().toJson())
                     broadcast("context/update", context.context)
                     broadcastConfig()
-                    broadcast("permission-modes/sync", Json.obj("modes" to store.sessionPermissionModes))
+                    broadcast("permission-modes/sync", permissionModesPayload())
                     broadcast("session-models/sync", Json.obj("models" to store.sessionSelectedModels))
                     broadcast(
                         "session-plan-state/sync",
@@ -1294,8 +1316,10 @@ class VarroProjectService(private val project: Project) : Disposable {
                 // --- Persisted state --------------------------------------------
                 "permission-mode/update" -> payload.str("sessionId")?.let {
                     val mode = payload?.get("mode")
-                    if (mode == null || mode.isJsonNull) store.updateSessionPermissionMode(it, null)
-                    else selections.updateMode(it, Json.obj("mode" to mode, "preconfigured" to true), selectionDirectory(it))
+                    if (mode == null || mode.isJsonNull) {
+                        store.updateSessionPermissionMode(it, null)
+                        store.settlePermissionModeFallback(it)
+                    } else selections.updateMode(it, Json.obj("mode" to mode, "preconfigured" to true), selectionDirectory(it))
                 }
 
                 "permission-modes/migrate" -> payload.obj("modes")?.let {

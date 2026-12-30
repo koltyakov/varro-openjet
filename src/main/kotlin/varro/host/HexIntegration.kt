@@ -29,7 +29,10 @@ internal class HexIntegration(
 ) : AutoCloseable {
     private class Model(val id: String, val language: String)
     private class Observation(val status: Status, val model: Model? = null)
-    private class CliOwner(val viewId: String?)
+    private class CliOwner(@Volatile var viewId: String?) {
+        /** Hex did not answer the last check, so nobody knows whether this recording still runs. */
+        @Volatile var isUnconfirmed = false
+    }
 
     private val api = HexLocalApi(runtime, timing)
     private val scheduler = Executors.newSingleThreadScheduledExecutor { Thread(it, "varro-hex-state").apply { isDaemon = true } }
@@ -39,8 +42,11 @@ internal class HexIntegration(
     @Volatile private var disposed = false
     @Volatile private var cliOwner: CliOwner? = null
 
-    /** View that started the current CLI recording. */
-    val recordingViewId: String? get() = cliOwner?.viewId
+    /** View that started the current CLI recording. Null when any view may check or stop it. */
+    val recordingViewId: String? get() = cliOwner?.takeUnless { it.isUnconfirmed }?.viewId
+
+    /** The recording can go on in Hex, but its view can no longer stop it. */
+    fun viewClosed(viewId: String) { cliOwner?.let { if (it.viewId == viewId) it.viewId = null } }
 
     fun recording(target: DictationTarget, onFailure: (HexRecording, Exception) -> Unit) = HexRecording(api, target, onFailure)
 
@@ -70,26 +76,45 @@ internal class HexIntegration(
                 if (action != Action.START) cliOwner = null
                 else if (reply.str("status") == "done" && reply.bool("changed") != false) cliOwner = CliOwner(recording?.target?.viewId)
                 status = status.copy(state = if (cliOwner != null) "recording" else "idle")
-                status = readStatus(executable).status
+                status = try { readStatus(executable).status } catch (failure: Exception) {
+                    // The recording started. Keep looking for its end.
+                    if (cliOwner != null && onState != null) watch(executable, generation.get(), onState)
+                    throw failure
+                }
                 if (onState != null && status.running && status.state in setOf("recording", "processing")) watch(executable, generation.get(), onState)
                 status
             } catch (failure: Exception) {
+                cliOwner?.isUnconfirmed = true
                 status.copy(error = "Hex ${action.wireName} failed: ${failure.message}")
             }
         }, executor)
     }
 
-    private fun watch(executable: Path, epoch: Long, onState: (Status) -> Unit) {
+    private fun watch(executable: Path, epoch: Long, onState: (Status) -> Unit, failures: Int = 0) {
         if (disposed || generation.get() != epoch) return
         scheduler.schedule({
-            val status = runCatching { readStatus(executable).status }.getOrNull() ?: return@schedule
+            val status = runCatching { readStatus(executable).status }.getOrNull()
             if (disposed || generation.get() != epoch) return@schedule
+            if (status == null) {
+                // One missed answer says nothing. After several, the next request of any view asks Hex again.
+                if (failures + 1 < MAX_WATCH_FAILURES) watch(executable, epoch, onState, failures + 1)
+                return@schedule
+            }
             onState(status)
             if (status.running && status.state in setOf("recording", "processing")) watch(executable, epoch, onState)
         }, watchIntervalMs, TimeUnit.MILLISECONDS)
     }
 
     private fun readStatus(executable: Path): Observation {
+        val observed = try { probe(executable) } catch (failure: Exception) {
+            cliOwner?.isUnconfirmed = true
+            throw failure
+        }
+        cliOwner?.isUnconfirmed = false
+        return observed
+    }
+
+    private fun probe(executable: Path): Observation {
         val sequence = revision.incrementAndGet()
         val reply = runCli(executable, listOf("status", "--json"))
         fun ended() { if (revision.get() == sequence) cliOwner = null }
@@ -182,6 +207,8 @@ internal class HexIntegration(
         checkDeadline()
         return null
     }
+
+    private companion object { const val MAX_WATCH_FAILURES = 5 }
 
     override fun close() { disposed = true; generation.incrementAndGet(); scheduler.shutdownNow(); api.close() }
 

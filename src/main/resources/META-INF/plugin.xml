@@ -68,7 +68,11 @@
             <li>Open session summaries for very long chats, and count file edits made by subagents.</li>
             <li>Usage reports credit compactions to the model that ran them.</li>
             <li>Notify once when a chat moved to a folder that is open in another window.</li>
-            <li>Keep web access in the Ask agent with OpenCode 2.7.0.</li>
+            <li>Keep web access in the Ask agent with OpenCode 2.7.0. Its setting now says that web requests can change remote data.</li>
+            <li>Ask before a forced OpenCode restart interrupts running chats.</li>
+            <li>Return a chat to Default access when its new permission mode could not be saved completely.</li>
+            <li>List chats that a usage report had to leave out.</li>
+            <li>Keep expired chats in the recycle bin while they have OpenCode side threads.</li>
         </ul>
         <h3>0.19.x</h3>
         <ul>

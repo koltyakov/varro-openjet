@@ -452,6 +452,8 @@ internal class OpenCodeV2Adapter(
                 options.checkCancelled()
                 return result(OpenCodeV2SideQuestions.answer(generated))
             }
+            if (method == "GET" && action == "side-threads")
+                return result(if (capabilities(options).sideThreads) data("GET", "/api/experimental/session/${encode(id)}/side") else JsonArray())
             if (method == "GET" && action == "background-process") {
                 val choices = backgroundServices.read(id)
                 return result(objects(data("GET", scoped("/api/shell"))).filter { it.obj("metadata").str("sessionID") == id }.map { shell ->

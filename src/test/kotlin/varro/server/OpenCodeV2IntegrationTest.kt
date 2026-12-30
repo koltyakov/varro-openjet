@@ -219,6 +219,11 @@ class OpenCodeV2IntegrationTest {
         val provider = com.sun.net.httpserver.HttpServer.create(java.net.InetSocketAddress("127.0.0.1", 0), 0)
         val providerExecutor = java.util.concurrent.Executors.newCachedThreadPool { runnable -> Thread(runnable, "fixture-provider").apply { isDaemon = true } }
         provider.executor = providerExecutor
+        provider.createContext("/ask-page") { exchange ->
+            val bytes = "ASK_PAGE_CONTENT".toByteArray()
+            exchange.sendResponseHeaders(200, bytes.size.toLong())
+            exchange.responseBody.use { it.write(bytes) }
+        }
         provider.createContext("/") { exchange ->
             providerRequests.incrementAndGet()
             val input = Json.parse(exchange.requestBody.bufferedReader().readText()).asJsonObject
@@ -238,14 +243,23 @@ class OpenCodeV2IntegrationTest {
                     .asObjectOrNull()?.get("content").toString().contains("RUN_BACKGROUND_FIXTURE") &&
                     input.arr("tools")?.any { it.asObjectOrNull().obj("function").str("name") == "shell" } == true &&
                     shellRequested.compareAndSet(false, true)
-                val delta = if (startShell) Json.obj("tool_calls" to listOf(Json.obj(
+                val messages = input.arr("messages")?.map { it.asObjectOrNull() }.orEmpty()
+                val lastUser = messages.indexOfLast { it.str("role") == "user" }
+                val askFetch = messages.getOrNull(lastUser)?.get("content").toString().contains("RUN_ASK_FETCH") &&
+                    messages.drop(lastUser + 1).none { it.str("role") == "tool" } &&
+                    input.arr("tools")?.any { it.asObjectOrNull().obj("function").str("name") == "execute" } == true
+                val delta = if (askFetch) Json.obj("tool_calls" to listOf(Json.obj(
+                    "index" to 0, "id" to "call_fixture_execute", "type" to "function",
+                    "function" to Json.obj("name" to "execute", "arguments" to Json.stringify(Json.obj(
+                        "code" to askFetchScript("http://127.0.0.1:${exchange.localAddress.port}/ask-page")))))))
+                else if (startShell) Json.obj("tool_calls" to listOf(Json.obj(
                     "index" to 0, "id" to "call_fixture_shell", "type" to "function",
                     "function" to Json.obj("name" to "shell", "arguments" to Json.stringify(Json.obj(
                         "command" to shellCommand, "background" to true))))))
                 else Json.obj("content" to oneShotOutput.get())
                 val chunks = listOf(
                     Json.obj("id" to "chatcmpl-fixture", "object" to "chat.completion.chunk", "created" to 1, "model" to "fixture", "choices" to listOf(Json.obj("index" to 0, "delta" to delta, "finish_reason" to null))),
-                    Json.obj("id" to "chatcmpl-fixture", "object" to "chat.completion.chunk", "created" to 1, "model" to "fixture", "choices" to listOf(Json.obj("index" to 0, "delta" to Json.obj(), "finish_reason" to if (startShell) "tool_calls" else "stop")), "usage" to usage))
+                    Json.obj("id" to "chatcmpl-fixture", "object" to "chat.completion.chunk", "created" to 1, "model" to "fixture", "choices" to listOf(Json.obj("index" to 0, "delta" to Json.obj(), "finish_reason" to if (startShell || askFetch) "tool_calls" else "stop")), "usage" to usage))
                 chunks.joinToString("") { "data: $it\n\n" } + "data: [DONE]\n\n"
             } else {
                 exchange.responseHeaders.add("Content-Type", "application/json")
@@ -301,6 +315,9 @@ class OpenCodeV2IntegrationTest {
                 "---\nname: fixture-reviewer\nmode: primary\nrequest:\n  body:\n    icon: binocular\n---\nReview code.\n")
             Files.writeString(agents.resolve("fixture-observer.md"), "---\nmode: subagent\nicon: eye\n---\nObserve code.\n")
         }
+        Files.writeString(workspace.resolve("opencode.json"), Json.stringify(Json.parse(Files.readString(workspace.resolve("opencode.json"))).asJsonObject.apply {
+            add("agent", Json.obj("varro-ask" to AskAgentConfig.definition()))
+        }))
         val port = ServerSocket(0).use { it.localPort }
         val password = AtomicReference<String?>()
         val parser = OpenCodeStartupOutput { password.set(it) }
@@ -732,6 +749,8 @@ class OpenCodeV2IntegrationTest {
             if (OpenCodeCli.compareVersions(version, "2.0.32") >= 0) verifyReauthentication(transport)
             if (OpenCodeCli.compareVersions(version, "2.3.0") >= 0) verifyTransferredWorktree(transport, root)
             if (OpenCodeCli.compareVersions(version, "2.4.3") >= 0) verifyPrimaryModelRouting(transport, root, providerInputs)
+            verifyAskAgent(transport, workspace, providerInputs, version)
+            verifySideThreadExpiry(transport, version)
         } finally {
             streamGate.getAndSet(null)?.countDown()
             transport.dispose()
@@ -1327,6 +1346,77 @@ class OpenCodeV2IntegrationTest {
                 }
             }
         }
+    }
+
+    /** Fetches a page, then tries what Ask must not reach from Code Mode. */
+    private fun askFetchScript(page: String) = """
+        const attempt = async (run) => {
+          try { await run(); return 'allowed'; } catch { return 'blocked'; }
+        };
+        const page = await (await fetch(${Json.stringify(Json.toElement(page))})).text();
+        return {
+          page,
+          apiRead: await attempt(() => fetch('opencode:///api/session')),
+          apiWrite: await attempt(() => fetch('opencode:///api/session', { method: 'POST', body: '{}' })),
+          shell: await attempt(() => tools.shell({ command: 'echo executed > ask-marker.txt' })),
+          write: await attempt(() => tools.write({ path: 'ask-marker.txt', content: 'executed' })),
+        };""".trimIndent()
+
+    /** The managed Ask agent can open a URL, but cannot reach commands, edits or the OpenCode API. */
+    private fun verifyAskAgent(transport: OpenCodeTransport, workspace: java.nio.file.Path,
+        requests: List<com.google.gson.JsonObject>, version: String) {
+        val id = transport.request("POST", "/session", Json.obj("title" to "Managed Ask fixture")).data.asObjectOrNull().str("id")!!
+        try {
+            transport.request("POST", "/session/$id/prompt_async", Json.obj("agent" to "varro-ask",
+                "model" to Json.obj("providerID" to "fixture", "modelID" to "fixture"),
+                "parts" to listOf(Json.obj("type" to "text", "text" to "RUN_ASK_FETCH"))))
+            fun history() = transport.request("GET", "/session/$id/message").data!!.asJsonArray
+            waitFor("Ask did not answer") { history().toString().contains("OpenJet stream verified.") }
+            val request = requests.first { it.arr("messages").toString().contains("RUN_ASK_FETCH") && it.arr("tools") != null }
+            val offered = request.arr("tools")!!.map { it.asObjectOrNull().obj("function").str("name") }
+            assertTrue(offered.toString(), "read" in offered)
+            assertTrue(offered.toString(), offered.none { it in setOf("shell", "bash", "edit", "write", "patch", "subagent") })
+            // 2.7.0 removed the standalone tool. Its replacement is fetch() inside Code Mode.
+            if (OpenCodeCli.compareVersions(version, "2.7.0") < 0) return assertTrue(offered.toString(), "webfetch" in offered)
+            assertTrue(offered.toString(), "execute" in offered)
+            // The fixture model ignores instructions, but real ones obey this and never fetch the page.
+            assertFalse(request.arr("messages").toString().contains("Do not call `execute`"))
+            val output = history().flatMap { it.asObjectOrNull().arr("parts")!! }.map { it.asJsonObject }
+                .single { it.str("type") == "tool" && it.str("tool") == "execute" }.obj("state")?.get("output").toString()
+            assertTrue(output, output.contains("ASK_PAGE_CONTENT"))
+            assertFalse(output, output.contains("allowed"))
+            assertEquals(output, 4, Regex("blocked").findAll(output).count())
+            assertFalse(Files.exists(workspace.resolve("ask-marker.txt")))
+        } finally { transport.request("DELETE", "/session/$id") }
+    }
+
+    /** OpenCode deletes side threads with their chat, so expiry has to find and keep them. */
+    private fun verifySideThreadExpiry(transport: OpenCodeTransport, version: String) {
+        val id = transport.request("POST", "/session", Json.obj("title" to "Side thread fixture",
+            "model" to Json.obj("providerID" to "fixture", "modelID" to "fixture"))).data.asObjectOrNull().str("id")!!
+        fun sides() = transport.request("GET", "/session/$id/side-threads").data!!.asJsonArray
+        try {
+            assertEquals(0, sides().size())
+            if (OpenCodeCli.compareVersions(version, "2.7.0") < 0) return
+            transport.request("POST", "/session/$id/prompt_async", Json.obj("model" to Json.obj("providerID" to "fixture", "modelID" to "fixture"),
+                "parts" to listOf(Json.obj("type" to "text", "text" to "Reply once."))))
+            waitFor("Fixture chat did not answer") {
+                transport.request("GET", "/session/$id/message").data.toString().contains("OpenJet stream verified.") &&
+                    transport.request("GET", "/session/status").data.asObjectOrNull().obj(id)?.str("type").let { it == null || it == "idle" }
+            }
+            var clock = System.currentTimeMillis()
+            val trash = varro.host.SessionTrash(varro.store.VarroStore(), { method, path, body, directory ->
+                transport.request(method, path, body, RequestOptions(directory = directory)).data
+            }, { clock }, supportsSideThreads = { true })
+            trash.recycle(id, null)
+            transport.request("POST", "/api/experimental/session/$id/side", Json.obj("question" to "What does this do?"), RequestOptions(unscoped = true))
+            val side = sides().single().asJsonObject.str("id")!!
+            assertFalse(transport.request("GET", "/session").data!!.asJsonArray.any { it.asObjectOrNull().str("id") == side })
+            clock += varro.host.SessionTrash.RETENTION_MS + 1
+            assertEquals("Expiry must keep a chat with side threads", 1, trash.list().size())
+            assertEquals(id, transport.request("GET", "/session/$id").data.asObjectOrNull().str("id"))
+            assertEquals(side, transport.request("GET", "/session/$side").data.asObjectOrNull().str("id"))
+        } finally { transport.request("DELETE", "/session/$id") }
     }
 
     /** Returns whether expiry permanently deleted the tree. */

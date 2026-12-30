@@ -67,6 +67,7 @@ internal class SessionCleanup(
                 if (preserveTranscripts) TranscriptArchive(archive).archive(tree, version, request, check)
                 check()
                 if (!unchangedAndIdle(tree, preserveTranscripts, check)) continue
+                archive.requireNoSideThreads(check)
                 check()
                 deleting = true
                 // Once dispatched, cancellation cannot abandon a recursive deletion or its confirmation.

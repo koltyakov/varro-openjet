@@ -114,10 +114,11 @@ internal class AskAgentConfig(
             config == null || listOf("agent", "agents").any { key -> config.obj(key)?.keySet()?.any { it.equals("ask", ignoreCase = true) } == true }
         }.getOrDefault(true)
 
-        private fun definition() = Json.obj(
-            "description" to "Answers questions and investigates the codebase without modifying anything",
+        internal fun definition() = Json.obj(
+            // Not "read-only": the web requests that Ask may send can change remote data.
+            "description" to "Answers questions and investigates the codebase without changing it",
             "mode" to "primary",
-            "prompt" to "Answer questions about the codebase using read-only investigation. Explain findings directly and cite relevant files and lines. Do not modify files, run shell commands, delegate work, or perform external side effects. If the user asks you to edit or implement something, do not make changes. Suggest switching to the Build agent.",
+            "prompt" to "Answer questions about the codebase using read-only investigation. Explain findings directly and cite relevant files and lines. Do not modify files, run shell commands, delegate work, or perform external side effects. If the user asks you to edit or implement something, do not make changes. Suggest switching to the Build agent. When the user gives a URL and there is no webfetch tool, read the page with fetch() inside the execute tool instead of a browser or web search.",
             "permission" to Json.obj(
                 "*" to "deny", "read" to "allow", "glob" to "allow", "grep" to "allow",
                 "list" to "allow", "lsp" to "allow", "skill" to "allow", "webfetch" to "allow",
@@ -125,6 +126,9 @@ internal class AskAgentConfig(
                 // OpenCode 2.7.0 replaced the webfetch tool with fetch() inside Code Mode. Every call a script
                 // makes still needs its own permission, so commands, edits and the OpenCode API stay denied.
                 "execute" to "allow",
+                // OpenCode tells the model not to call execute when no Code Mode tool is permitted. This
+                // read-only search of the model catalog keeps one available, so fetch() gets used.
+                "opencode_models" to "allow",
             ),
         )
     }

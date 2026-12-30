@@ -1,5 +1,6 @@
 package varro.host
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.intellij.credentialStore.CredentialAttributes
@@ -58,8 +59,17 @@ internal class DecisionProviders(
             "model" to (selected ?: JevDecisions.DEFAULT_MODEL),
             "autoApprove" to (selected != null),
         )).apply {
-            native?.status()?.let { add("native", it.apply { addProperty("visible", settings.debugShowNativeDecisionModels) }) }
+            nativeStatus()?.let { add("native", it) }
         }
+    }
+
+    private fun nativeStatus(): JsonObject? {
+        val native = native ?: return null
+        val visible = settings.debugShowNativeDecisionModels
+        // A hidden section only needs the selected reviewer. Skip the server's API description and
+        // catalog so they do not delay the local Jev status.
+        val status = if (visible) native.status() else Json.obj("supported" to false, "model" to native.model, "models" to JsonArray())
+        return status.apply { addProperty("visible", visible) }
     }
 
     fun handle(body: JsonElement?): JsonObject {

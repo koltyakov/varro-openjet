@@ -4976,7 +4976,7 @@ were not measured in the IDE.
 
 ## Varro 1.7.0 sync
 
-Reviewed Varro `5f92bf08..08dfac53` and OpenCode `v2.6.7..v2.7.0`. The tested V2
+Reviewed Varro `5f92bf08..379dddd1` and OpenCode `v2.6.7..v2.7.0`. The tested V2
 baseline is now 2.7.0. The V1 baseline and the support floors did not change.
 
 | Upstream change | OpenJet |
@@ -4991,7 +4991,10 @@ baseline is now 2.7.0. The V1 baseline and the support floors did not change.
 | Compaction usage goes to the recorded model | `AuxiliaryUsage.kt`, `LocalUsageDatabase.kt`, `UsageReport.kt` and `UsageArchive.kt` |
 | SVG images | `SvgImages.kt` for local and remote images |
 | Removed folders are not polled for a minute | `MissingDirectories.kt` |
-| Ask agent web access on 2.7.0 | `AskAgentConfig.kt` allows `execute`. Commands, edits and the OpenCode API stay denied |
+| Ask agent web access on 2.7.0 | `AskAgentConfig.kt` allows `execute` and `opencode_models`. Without the second, OpenCode tells the model not to call `execute`. Commands, edits and the OpenCode API stay denied |
+| A hidden decision section no longer loads the server's catalog | `DecisionProviders.kt` |
+| Restart screen, and the Models view keeps its decision sections | Vendored UI |
+| Recovery from a permission mode that was saved halfway | `PermissionModeFallbacks.kt`, `PermissionModeRecovery.kt` and `SessionSelections.kt`. An older gap, closed with this sync |
 | `varro.session.stop` for Varro Remote, workspace-level pane side, VS Code test windows | Not applicable |
 
 OpenCode `v2.7.0` changes no operation that OpenJet calls. The `webfetch` tool moved into
@@ -5000,7 +5003,8 @@ Bitbucket or Azure DevOps path has capitals get a new project ID. OpenJet theref
 binned chat by creation time and folder when the project ID differs, and moves remembered
 approvals to the new ID. Side threads are off by default in release builds and are missing
 from the session list. **Delete old sessions** refuses to run while the database has any,
-because OpenCode would delete them with their chat before their usage is archived.
+because OpenCode would delete them with their chat before their usage is archived. It checks
+again before each deletion. Recycle bin expiry keeps a chat that has any.
 
 Remaining differences and verification limits:
 
@@ -5011,6 +5015,8 @@ Remaining differences and verification limits:
 | Archives written by earlier OpenJet versions | Missing models are stored as null | They contain the word `unknown`, which Varro may show as a model name. New archives use null |
 | Remote session summaries | Same totals | No context breakdown for subagents, and hidden sessions are not filtered from the subagent list. Both predate this sync |
 | Side threads started in the OpenCode TUI | Not handled | They can look like ordinary chats in notifications when the experiment is on |
+| Web requests from Ask | Same permissions | Code Mode's `fetch()` accepts any method and Ask allows it without asking, so a request can change remote data. The setting and the user guide say so. OpenCode 2.7.0 cannot allow only reads |
+| Usage of very large chats through the API | Reads up to 256 MiB per chat and drops attachments | `UsageReport.kt` stops at 16 MiB. The report lists the chats it left out. The local database has no such limit |
 | Dictation | Not covered by upstream end-to-end tests | Checked with stub servers and processes only, not with real Hex, Handy, Wispr Flow or a microphone |
 
 The published 2.7.0 adapter, managed-service and moved-session suites passed without skips.

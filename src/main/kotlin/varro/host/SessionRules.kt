@@ -36,24 +36,32 @@ class SessionRules(
         val layers = SessionPermissionRules.split(session)
     }
 
-    /** Installs a mode and keeps the user's denials. [agentRules] are the selected agent's, for the default mode. */
-    fun installMode(id: String, mode: String, agentRules: List<PermissionRule>?, directory: String?): JsonObject = locks.write(id) {
+    /**
+     * Installs a mode and keeps the user's denials. [agentRules] are the selected agent's, for the default mode.
+     * [approve] gets the session that the new rules are based on, right before they are sent. Returns null when it refuses.
+     */
+    fun installMode(id: String, mode: String, agentRules: List<PermissionRule>?, directory: String?,
+        approve: (JsonObject) -> Boolean = { true }): JsonObject? = locks.write(id) {
         val loaded = load(id, directory)
         val rules = if (mode == "default") defaultModeRules(agentRules) else SessionPermissionRules.forMode(mode)
         val offset = if (isV1()) loaded.rules.size else 0
-        patch(id, Json.obj(
+        val update = Json.obj(
             "metadata" to V1SessionRules.varroMetadata(loaded.session.obj("metadata"), "permissionMode" to mode,
                 "permissionRulesStart" to boundary(id, offset + rules.size)),
             "permission" to (rules + denials(loaded.layers, directory)).toJson(),
-        ), directory)
+        )
+        if (approve(loaded.session)) patch(id, update, directory) else null
     }
 
-    /** Records the mode of a session that was created with its rules. */
-    fun recordMode(id: String, mode: String, directory: String?): JsonObject = locks.write(id) {
+    /** Records the mode of a session that was created with its rules. [beforePatch] runs only when that changes it. */
+    fun recordMode(id: String, mode: String, directory: String?, beforePatch: () -> Unit = {}): JsonObject = locks.write(id) {
         val session = load(id, directory).session
         if (session.obj("metadata").obj("varro").str("permissionMode") == mode) session
-        else patch(id, Json.obj("metadata" to
-            V1SessionRules.varroMetadata(session.obj("metadata"), "permissionMode" to mode)), directory)
+        else {
+            beforePatch()
+            patch(id, Json.obj("metadata" to
+                V1SessionRules.varroMetadata(session.obj("metadata"), "permissionMode" to mode)), directory)
+        }
     }
 
     /** The user's own rules of a session. */

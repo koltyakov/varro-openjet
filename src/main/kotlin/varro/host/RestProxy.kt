@@ -299,7 +299,8 @@ class RestProxy internal constructor(
             val id = requireNotNull(ApiRoutes.parse(method, path)).segments[1]
             stopSession(id, StopRequest(promptAdmissions.reserveStop(id), now()), true, options, ::dispatch)
         } else dispatch()
-    }, journal = varro.store.JsonJournal(workspace.trashJournal()), legacyUnarchive = { backend.apiVersion == 1 }, marks = marks, inScope = ::isInHistory)
+    }, journal = varro.store.JsonJournal(workspace.trashJournal()), legacyUnarchive = { backend.apiVersion == 1 }, marks = marks, inScope = ::isInHistory,
+        supportsSideThreads = { backend.apiVersion == 2 })
 
     /** Whether the open roots or the selected history scope cover [session]'s folder. */
     private fun isInHistory(session: JsonObject): Boolean =

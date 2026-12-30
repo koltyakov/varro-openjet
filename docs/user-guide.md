@@ -37,6 +37,8 @@ Choose a model and agent in chat. **New Chat** remembers your last model for eac
 
 With five or more visible primary or `all` agents, the picker groups them by folder. Search by name, description, provider or model.
 
+**Ask** answers questions without editing files or running commands. It can send web requests without asking you, including requests that change data on a website or another service. Don't give it addresses or tokens you wouldn't want used that way. Turn it off under **Agents**.
+
 To share model preferences across JetBrains IDEs, open **Shared OpenJet settings** and choose **Use this IDE's settings to initialize sharing**. Appearance and session selections stay local.
 
 ### Reading replies
@@ -80,7 +82,7 @@ Use the commit toolbar to generate a commit message. This leaves staging and com
 - Pins and ToDo marks are shared by your projects and by Varro in VS Code on the same computer.
 - Reading a reply in one project window clears its unread marker in the other windows. Replies that arrive while you are away stay unread.
 - Expand **Archive** to browse archived chats. It appears when the selected scope has archived chats.
-- Restore deleted sessions from the recycle bin for up to seven days. Chats deleted in VS Code also appear there, but VS Code decides when they expire.
+- Restore deleted sessions from the recycle bin for up to seven days. A chat with OpenCode side threads stays there until you delete it. Chats deleted in VS Code also appear there, but VS Code decides when they expire.
 - Folder and worktree headers show the statuses of their chats, even when the group is collapsed. In **Worktree** scope, each group shows up to five chats until you choose **Show more**.
 - Chats saved under a symlinked path to the project folder appear with the project's other chats.
 - On OpenCode V2, a message sent by an agent in another chat names that chat. Click the name to open it, in its own project window if needed.
@@ -157,6 +159,8 @@ Keep the project open and connected. Varro checks for overdue requests after rec
 ### Usage reports
 
 Open usage reports from the tool-window menu to see prompt counts, tokens, cache usage and assistant duration by provider and model. Duration leaves out paused time and time spent only waiting for you to answer a question. For a single conversation, open the report from the chat context popup. It covers the root session and all nested sessions, grouped by model and session.
+
+If OpenCode's local database can't be read, the report uses the API, which can't return very large chats. The report then says that totals are incomplete and lists those chats under **Warnings**.
 
 - **Yesterday** covers the previous local calendar day, including daylight-saving transitions.
 - **Input** includes cache writes. Enable **Usage and Limits > Show cache write tokens in usage reports** for a separate column.

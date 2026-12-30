@@ -138,8 +138,29 @@ class VarroStore : PersistentStateComponent<VarroStore.StoreState> {
 
     // --- Object-valued entries ------------------------------------------------
 
+    /** Saves that the server has not confirmed. Replaced once, before the first use, by a durable record. */
+    @Volatile var permissionModeFallbacks = PermissionModeFallbacks()
+
+    fun stagePermissionModeFallback(sessionId: String) {
+        permissionModeFallbacks.stage(sessionId)
+        selectionListeners.forEach { it(SessionSelection.PERMISSION_MODE) }
+    }
+
+    fun settlePermissionModeFallback(sessionId: String) {
+        if (sessionId !in permissionModeFallbacks.pending()) return
+        permissionModeFallbacks.settle(sessionId)
+        selectionListeners.forEach { it(SessionSelection.PERMISSION_MODE) }
+    }
+
+    /** The last mode read from the server or confirmed by it, also while a newer save is unconfirmed. */
+    @Synchronized
+    fun confirmedPermissionMode(sessionId: String): String? = readObject(state.sessionPermissionModes).str(sessionId)
+
+    /** An unconfirmed session counts as `default`, so nothing is approved for it automatically. */
     var sessionPermissionModes: JsonObject
-        @Synchronized get() = readObject(state.sessionPermissionModes)
+        @Synchronized get() = readObject(state.sessionPermissionModes).apply {
+            permissionModeFallbacks.pending().forEach { addProperty(it, "default") }
+        }
         @Synchronized set(value) {
             state.sessionPermissionModes = Json.stringify(value)
             selectionListeners.forEach { it(SessionSelection.PERMISSION_MODE) }
@@ -159,7 +180,7 @@ class VarroStore : PersistentStateComponent<VarroStore.StoreState> {
 
     @Synchronized
     fun updateSessionPermissionMode(sessionId: String, mode: JsonElement?) {
-        sessionPermissionModes = updateSelection(sessionPermissionModes, sessionId, mode)
+        sessionPermissionModes = updateSelection(readObject(state.sessionPermissionModes), sessionId, mode)
     }
 
     @Synchronized
@@ -169,7 +190,7 @@ class VarroStore : PersistentStateComponent<VarroStore.StoreState> {
 
     @Synchronized
     fun migrateSessionPermissionModes(modes: JsonObject) {
-        sessionPermissionModes = mergeMissingSelections(sessionPermissionModes, modes)
+        sessionPermissionModes = mergeMissingSelections(readObject(state.sessionPermissionModes), modes)
     }
 
     @Synchronized

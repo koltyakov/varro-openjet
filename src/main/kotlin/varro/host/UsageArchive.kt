@@ -47,17 +47,26 @@ internal class UsageArchive(val path: Path, private val readAnnotations: (String
     fun legacyInventory(expectedV2: List<CleanupSession>, check: () -> Unit = {}): List<CleanupSession> =
         HistoryDatabase.open(path, checkCancelled = check).use { database ->
             HistoryDatabase.execute(database, "BEGIN")
-            // OpenCode 2.7.0 leaves side threads out of its session list and deletes them with their chat.
-            // Cleanup could then lose their usage or interrupt one that is running.
-            require("session_v2" !in HistoryDatabase.tables(database) || HistoryDatabase.scalar(database, """SELECT count(*) FROM session_v2
-                WHERE json_valid(metadata) AND json_extract(metadata, '$."${'$'}opencode_experimental_side"')""") == 0L) {
-                "This database has OpenCode side threads. Deleting old sessions is not supported while they exist."
-            }
+            requireNoSideThreads(database)
             val stored = inventory(database, 2).associateBy { it.id }
             require(stored.size == expectedV2.size && expectedV2.all { stored[it.id]?.let { current -> current.updated == it.updated && current.directory == it.directory } == true }) {
                 "The local database does not match the connected V2 inventory. Retry after current activity settles."
             }
             inventory(database, 1)
+        }
+
+    /** A side thread can start while a cleanup runs, so call this again right before each deletion. */
+    fun requireNoSideThreads(check: () -> Unit = {}) =
+        HistoryDatabase.open(path, checkCancelled = check).use(::requireNoSideThreads)
+
+    /**
+     * OpenCode 2.7.0 leaves side threads out of its session list and deletes them with their chat.
+     * Cleanup could then lose their usage or interrupt one that is running.
+     */
+    private fun requireNoSideThreads(database: Connection) =
+        require("session_v2" !in HistoryDatabase.tables(database) || HistoryDatabase.scalar(database, """SELECT count(*) FROM session_v2
+            WHERE json_valid(metadata) AND json_extract(metadata, '$."${'$'}opencode_experimental_side"')""") == 0L) {
+            "This database has OpenCode side threads. Deleting old sessions is not supported while they exist."
         }
 
     fun archive(sessions: List<CleanupSession>, check: () -> Unit = {}) {

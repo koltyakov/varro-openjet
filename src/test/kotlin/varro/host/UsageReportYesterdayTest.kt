@@ -36,7 +36,7 @@ class UsageReportYesterdayTest {
                     fun remote(allTime: Boolean) = UsageReport(fixture.path, attachOnly = true, apiVersion = { version }) { path, _ ->
                         OpenCodeResponse(when {
                             path.startsWith("/experimental/session") -> Json.array(listOf(Json.obj("id" to session.id)))
-                            path.contains("/log?") -> Json.obj("data" to emptyList<Any>())
+                            path.contains("/log?") -> Json.toElement("data: ${Json.obj("type" to "log.synced", "aggregateID" to session.id)}\n\n")
                             else -> Json.array(messages.map { Json.obj("info" to it) })
                         })
                     }.build(allTime, now)

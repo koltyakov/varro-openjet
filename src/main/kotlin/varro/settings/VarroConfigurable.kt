@@ -274,9 +274,9 @@ class VarroConfigurable : BoundConfigurable("Varro") {
 
         group("Agents") {
             row {
-                checkBox("Add Varro's read-only `Ask` agent at runtime")
+                checkBox("Add Varro's `Ask` agent at runtime")
                     .bindSelected(settings::chatEnableAskAgent)
-                    .comment("Applies to servers started by Varro. Existing configured Ask agents are preserved; no user configuration is written.")
+                    .comment("Ask cannot edit files or run commands. It can send web requests without asking, and these can change data on websites and other services. Applies to servers started by Varro. Existing configured Ask agents are preserved; no user configuration is written.")
             }
             row { comment("Configure automatic compaction in OpenCode. On-demand compaction remains available in chat.") }
             row {

@@ -11,8 +11,8 @@ class DictationIntegrationTest {
     private val missing = Provider(available = false)
     private fun integration(handy: Provider, hex: Provider, wispr: Provider = missing, close: () -> Unit = {}, local: Boolean = true) = DictationIntegration(
         handy::request, { action, listener, _ -> hex.request(action, listener) }, wispr::request,
-        { target, onFailure -> HexRecording(HexLocalApi(HexIntegration.Runtime()), target, onFailure) }, { null }, close, { local })
-    private fun target(viewId: String, requestId: String = viewId) = DictationTarget(viewId, requestId) {}
+        { target, onFailure -> HexRecording(HexLocalApi(HexIntegration.Runtime()), target, onFailure) }, { null }, {}, close, { local })
+    private fun target(viewId: String, requestId: String = viewId, isOnScreen: () -> Boolean = { true }) = DictationTarget(viewId, requestId, isOnScreen) {}
 
     @Test fun `remote host blocks both providers and synchronous discovery rejection releases the guard`() {
         val handy = Provider(running = true); val hex = Provider()
@@ -172,6 +172,45 @@ class DictationIntegrationTest {
             flow.state = "idle"; flow.publish("idle")
             assertTrue(request(Action.STATUS, target = target("sidebar")).join().running)
         }
+    }
+
+    @Test fun `a queued start cannot open the microphone after its chat was hidden or reloaded`() {
+        val handy = Provider(running = true)
+        val integration = integration(handy, missing)
+        var ready = true
+        val presence = ViewPresence { ready }
+        val queue = java.util.ArrayDeque<() -> Unit>()
+        val replies = mutableListOf<com.google.gson.JsonObject>()
+        fun click(action: String) {
+            // Like WebviewHost: the page is identified on arrival, and the message runs later.
+            val isOnScreen = presence.current()
+            queue += { integration.handleRequest("editor", Json.obj("requestId" to "click", "action" to action), replies::add, isOnScreen) }
+        }
+        fun leave(reload: Boolean) { presence.left(); ready = !reload; integration.release("editor") }
+
+        for (reload in listOf(true, false)) {
+            click("start")
+            leave(reload)
+            // The new page can be up before the old click runs.
+            ready = true
+            queue.poll()()
+            assertFalse(Action.START in handy.calls)
+            assertEquals("idle", replies.last().obj("payload").str("state"))
+        }
+
+        // The page went away while Varro was still looking for a dictation app.
+        handy.pending = CompletableFuture()
+        click("start"); queue.poll()()
+        leave(reload = true)
+        handy.pending!!.also { handy.pending = null }.complete(Status(true, true, revision = 50))
+        assertFalse(Action.START in handy.calls)
+
+        ready = true
+        click("start"); queue.poll()()
+        assertEquals("recording", replies.last().obj("payload").str("state"))
+        // A page that is gone can still end what it started.
+        click("cancel"); presence.left(); queue.poll()()
+        assertEquals(Action.CANCEL, handy.calls.last())
     }
 
     @Test fun `a late cleanup never reaches an app and unordered failures are not hidden by older observations`() {

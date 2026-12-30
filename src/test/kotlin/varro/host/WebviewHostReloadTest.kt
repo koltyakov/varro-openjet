@@ -32,6 +32,7 @@ class WebviewHostReloadTest {
         val view = View()
         view.pageBecomesReady(perSession, key)
         assertTrue(view.host.isReady)
+        assertTrue(view.isOnScreen())
         assertTrue(view.store.update("sidebar", Json.obj("images" to listOf(image)), view.host.drafts.key))
         view.delivered.clear()
 
@@ -41,6 +42,7 @@ class WebviewHostReloadTest {
         }
         assertEquals(listOf("reload"), view.navigations)
         assertFalse(view.host.isReady)
+        assertFalse("A queued message must not act for the replaced page", view.isOnScreen())
         view.pageLoads(perSession, key)
         assertTrue("Nothing may reach a page that is still loading", view.delivered.isEmpty())
 
@@ -71,6 +73,9 @@ class WebviewHostReloadTest {
             send = { batch -> Json.parse(batch).asJsonArray.forEach { delivered += it.asJsonObject } },
             resynchronize = { resynchronized++ },
         )
+        private val presence = ViewPresence { true }
+        /** Belongs to a message that the page sent before its reload. */
+        val isOnScreen = presence.current()
         val host: WebviewHost = allocate<WebviewHost>().also { host ->
             val cef = proxy<CefBrowser> { method ->
                 if (method == "getURL") WebviewAssets.INDEX_URL else { navigations += method; null }
@@ -82,6 +87,7 @@ class WebviewHostReloadTest {
                 "ready" to ready,
                 "disposed" to AtomicBoolean(false),
                 "outbound" to outbox,
+                "presence" to presence,
                 "onReadinessChanged" to {},
                 "starters" to StarterWatch(proxy<Project> { null }) {},
                 "drafts" to DraftAttachments({ host.post(it) }) { store.list("sidebar", it) },

@@ -167,6 +167,88 @@ class HexIntegrationTest {
         }
     }
 
+    private fun awaitUntil(condition: () -> Boolean) {
+        val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+        while (!condition()) { assertTrue("Timed out", System.nanoTime() < deadline); Thread.sleep(5) }
+    }
+    private fun dictation(hex: HexIntegration): DictationIntegration {
+        val missing = { _: Action, _: ((HandyIntegration.Status) -> Unit)? ->
+            java.util.concurrent.CompletableFuture.completedFuture(HandyIntegration.Status(false, false))
+        }
+        return DictationIntegration(missing, hex::request, missing, hex::recording, hex::recordingViewId, hex::viewClosed, hex::close)
+    }
+
+    @Test fun `a failed status check does not leave other views blocked`() {
+        val runtime = Runtime()
+        val healthy = runtime.execute
+        dictation(integration(runtime)).apply {
+            assertEquals("recording", request(Action.START, {}, target = DictationTarget("editor", "one") {}).join().state)
+            val other = DictationTarget("sidebar", "two") {}
+            assertEquals("Hex is recording in another Varro view.", request(Action.STATUS, target = other).join().disabledReason)
+
+            runtime.execute = { error("timed out") }
+            awaitUntil { request(Action.STATUS, target = other).join().disabledReason == null }
+            // The recording ended while Hex did not answer, and the editor tab is gone.
+            closed("editor")
+            runtime.state = "idle"
+            runtime.execute = healthy
+            request(Action.STATUS, target = other).join().let { assertTrue(it.running); assertEquals("idle", it.state) }
+            assertEquals("recording", request(Action.START, target = other).join().state)
+            dispose()
+        }
+    }
+
+    @Test fun `one missed status check keeps the owner and still notices the end`() {
+        val runtime = Runtime()
+        integration(runtime).use { hex ->
+            val states = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val target = DictationTarget("editor", "one") {}
+            hex.request(Action.START, { states += it.state }, hex.recording(target) { _, _ -> }).join()
+            assertEquals("editor", hex.recordingViewId)
+            val missed = CountDownLatch(1)
+            runtime.execute = { runtime.execute = null; missed.countDown(); error("timed out") }
+            assertTrue(missed.await(5, TimeUnit.SECONDS))
+            states.clear()
+            awaitUntil { "recording" in states }
+            assertEquals("editor", hex.recordingViewId)
+            runtime.state = "idle"
+            awaitUntil { "idle" in states }
+            assertNull(hex.recordingViewId)
+        }
+    }
+
+    @Test fun `a start whose first check fails is still watched to its end`() {
+        val runtime = Runtime()
+        integration(runtime).use { hex ->
+            val states = java.util.concurrent.CopyOnWriteArrayList<String>()
+            var checks = 0
+            runtime.execute = { command ->
+                if (command[1] == "status" && ++checks == 2) error("timed out")
+                runtime.execute.also { runtime.execute = null }.let { saved -> runtime.run(command, 0).also { runtime.execute = saved } }
+            }
+            val target = DictationTarget("editor", "one") {}
+            assertTrue(hex.request(Action.START, { states += it.state }, hex.recording(target) { _, _ -> }).join().error!!.contains("timed out"))
+            awaitUntil { "recording" in states }
+            assertEquals("editor", hex.recordingViewId)
+            runtime.state = "idle"
+            awaitUntil { hex.recordingViewId == null }
+        }
+    }
+
+    @Test fun `another view can stop a recording whose editor was closed`() {
+        val runtime = Runtime()
+        dictation(integration(runtime)).apply {
+            request(Action.START, target = DictationTarget("editor", "one") {}).join()
+            val other = DictationTarget("sidebar", "two") {}
+            release("editor")
+            assertFalse("A hidden view keeps its recording", request(Action.STATUS, target = other).join().running)
+            closed("editor")
+            assertEquals("recording", request(Action.STATUS, target = other).join().state)
+            assertEquals("processing", request(Action.STOP, target = other).join().state)
+            dispose()
+        }
+    }
+
     companion object {
         private fun reply(status: String, vararg fields: Pair<String, Any?>): CommandResult =
             CommandResult(0, Json.obj("version" to 4, "status" to status, *fields).toString())

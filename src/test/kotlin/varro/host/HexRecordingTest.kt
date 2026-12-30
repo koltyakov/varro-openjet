@@ -58,7 +58,7 @@ class HexRecordingTest {
     private val target = target("sidebar", "start")
 
     private fun <T> synchronizedList(): MutableList<T> = Collections.synchronizedList(mutableListOf<T>())
-    private fun target(viewId: String, requestId: String) = DictationTarget(viewId, requestId, phrases::add)
+    private fun target(viewId: String, requestId: String) = DictationTarget(viewId, requestId, onPhrase = phrases::add)
     private fun transcript(text: String) = Json.obj("transcript" to text).toString()
 
     private fun server(handler: (HttpExchange) -> Unit) = HttpServer.create(InetSocketAddress(InetAddress.getByName("127.0.0.1"), 0), 0).apply {
@@ -188,7 +188,7 @@ class HexRecordingTest {
     private fun integration(timing: HexLocalApi.Timing = HexLocalApi.Timing()): DictationIntegration {
         val hex = HexIntegration(runtime, { true }, pool, 10_000, timing)
         val missing = { _: Action, _: ((Status) -> Unit)? -> completedFuture(Status(false, false)) }
-        return DictationIntegration(missing, hex::request, missing, hex::recording, hex::recordingViewId, hex::close)
+        return DictationIntegration(missing, hex::request, missing, hex::recording, hex::recordingViewId, hex::viewClosed, hex::close)
             .also { integration -> closeables += AutoCloseable { integration.dispose() } }
     }
     private fun DictationIntegration.start(target: DictationTarget = this@HexRecordingTest.target) = request(Action.START, observed::add, target = target)

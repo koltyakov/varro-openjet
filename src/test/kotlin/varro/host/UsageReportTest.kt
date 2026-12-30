@@ -75,6 +75,36 @@ class UsageReportTest {
         assertTrue(shown.contains("| provider | model | 1 | 168 | 1s | 100 | 20 | 3 | 40 | 5 | 27.6% |"))
     }
 
+    @Test fun `a report through the API names the chats it had to leave out`() {
+        val missing = temporary.root.toPath().resolve("missing.db")
+        val sessions = listOf(Json.obj("id" to "small", "title" to "Small"), Json.obj("id" to "large", "title" to "Large | chat"),
+            Json.obj("id" to "partial", "title" to "Partial"),
+            // OpenCode's own totals still cover the usage that only the log would explain.
+            Json.obj("id" to "covered", "title" to "Covered", "tokens" to message().get("tokens")))
+        fun log(route: String) = Json.toElement("data: ${Json.obj("type" to "log.synced", "aggregateID" to route.split('/')[4])}\n\n")
+        fun report(apiVersion: Int, healthy: Boolean = false) = UsageReport(missing, apiVersion = { apiVersion }) { route, _ ->
+            OpenCodeResponse(when {
+                route.startsWith("/experimental/session") -> Json.array(sessions)
+                healthy && route.contains("/log") -> log(route)
+                healthy -> Json.array(listOf(Json.obj("info" to message())))
+                route.startsWith("/session/large/") -> throw varro.server.OpenCodeResponseTooLargeException(16L * 1024 * 1024)
+                route.contains("/session/partial/log") || route.contains("/session/covered/log") -> error("503 Unavailable")
+                route.contains("/log") -> log(route)
+                else -> Json.array(listOf(Json.obj("info" to message())))
+            })
+        }.build(true, now)
+
+        val v2 = report(2)
+        assertTrue(v2, v2.contains("**Totals are incomplete.** 2 of 4 sessions could not be read in full."))
+        val warnings = v2.substringAfter("## Warnings")
+        assertTrue(v2, warnings.contains("- Large \\| chat: Could not read messages for session large: OpenCode response exceeded the 16777216-byte safety limit"))
+        assertTrue(v2, warnings.contains("- Partial: Could not read auxiliary usage for session partial: 503 Unavailable"))
+        assertFalse(warnings.contains("small") || warnings.contains("covered"))
+        assertTrue("Readable usage still counts", v2.contains("| provider | model | 3 |"))
+        assertTrue(report(1).contains("1 of 4 sessions"))
+        report(2, healthy = true).let { assertFalse(it.contains("incomplete")); assertFalse(it.contains("Warnings")) }
+    }
+
     @Test fun `session report covers the root and nested sessions depth first`() {
         val requests = mutableListOf<String>()
         fun session(id: String, parent: String? = null, created: Long = 0, title: String = id) = Json.obj(

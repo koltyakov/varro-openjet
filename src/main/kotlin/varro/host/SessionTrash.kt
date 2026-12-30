@@ -20,6 +20,8 @@ class SessionTrash(
     private val marks: varro.store.SharedSessionMarks? = null,
     /** Whether this view's history covers a chat that another host moved to its bin. */
     private val inScope: (JsonObject) -> Boolean = { false },
+    /** Whether the server can keep side threads, which only `/session/:id/side-threads` lists. */
+    private val supportsSideThreads: () -> Boolean = { false },
 ) {
     init {
         synchronized(store) {
@@ -181,8 +183,17 @@ class SessionTrash(
             if (archivedAt != expectedArchive || updated != expectedUpdate) return forget(id)
         }
         if (saved == null && tree.size > 1) return
+        if (tree.any { (key, record) -> hasSideThreads(key, record.str("directory") ?: directory) }) {
+            // OpenCode would delete them too, and nothing in the bin shows that they exist.
+            log.info("Keeping expired recycled session $id because it has side threads")
+            return
+        }
         remove(id, false, entry.long("deletedAt"))
     }
+
+    /** Throws when the server cannot tell. The entry then stays for a later attempt. */
+    private fun hasSideThreads(id: String, directory: String?): Boolean = supportsSideThreads() &&
+        !(request("GET", "/session/${encode(id)}/side-threads", null, directory).asArrayOrNull() ?: error("Could not load side threads")).isEmpty
 
     private fun forget(id: String) = update { entries -> Json.array(entries.filter { it.asObjectOrNull().str("rootID") != id }) }
 

@@ -63,7 +63,8 @@ class WebviewHost(
     val viewId: String,
     private val initialStateProvider: () -> JsonObject,
     private val viewStateProvider: () -> JsonObject,
-    private val onMessage: (JsonObject) -> Unit,
+    /** The second value tells whether the page that sent the message is still on screen. */
+    private val onMessage: (JsonObject, isOnScreen: () -> Boolean) -> Unit,
     private val onReadinessChanged: () -> Unit = {},
     draftImages: (key: String?) -> com.google.gson.JsonArray,
 ) : Disposable {
@@ -106,12 +107,14 @@ class WebviewHost(
 
     val component: JComponent get() = browser.component
     val isReady: Boolean get() = ready.get() && !disposed.get()
+    private val presence = ViewPresence { isReady && component.isShowing }
     val isAutomationReady: Boolean get() = PermissionAutomationLease.eligible(isReady, surface == Surface.EDITOR, component.isShowing)
 
     init {
         // Retain hidden editor documents and requests, but transfer automatic work to a visible view.
         component.addHierarchyListener { event ->
             if (event.changeFlags and java.awt.event.HierarchyEvent.SHOWING_CHANGED.toLong() != 0L && !disposed.get()) {
+                if (!component.isShowing) presence.left()
                 onReadinessChanged()
                 postAttention()
                 // Hiding a tool window does not always reach the page, so tell a loaded view that it
@@ -164,12 +167,13 @@ class WebviewHost(
 
     private fun dispatchMessage(message: JsonObject) {
         if (disposed.get()) return
+        val isOnScreen = presence.current()
         try {
             messages.execute {
                 if (!disposed.get()) runCatching {
                     if (message.str("type") == "host/benchmark-ack") {
                         message.obj("payload").long("id")?.let { metrics?.acknowledge(it) }
-                    } else onMessage(message)
+                    } else onMessage(message, isOnScreen)
                 }
                     .onFailure { log.warn("Webview message handler failed", it) }
             }
@@ -340,6 +344,7 @@ class WebviewHost(
     /** Builds the page shell; invoked by the asset handler on every document load. */
     private fun renderDocument(): String {
         outbound.documentLoading()
+        presence.left()
         if (ready.getAndSet(false)) onReadinessChanged()
         return runCatching {
             WebviewHtml.render(
@@ -367,6 +372,7 @@ class WebviewHost(
         if (disposed.get()) return
         starters.reset()
         metrics?.loading()
+        presence.left()
         if (ready.getAndSet(false)) onReadinessChanged()
         outbound.reset()
         drafts.reset()

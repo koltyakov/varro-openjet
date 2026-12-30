@@ -392,6 +392,42 @@ class SessionTransfersTest {
         }
     }
 
+    @Test(timeout = 20_000) fun `announcing a move does not hold up the notifications that look it up`() {
+        for (byEvent in listOf(false, true)) {
+            val fixture = Fixture()
+            val entered = java.util.concurrent.CountDownLatch(1)
+            val release = java.util.concurrent.CountDownLatch(1)
+            val transfers = SessionTransfers(fixture.saved, { fixture.saved = it.deepCopy() }, { fixture.server }, { fixture.roots },
+                { fixture.session.deepCopy() }, { fixture.events.add(it) }, authorizeWorktree = { session ->
+                    if (session.str("directory") == "/destination") {
+                        entered.countDown()
+                        assertTrue(release.await(10, java.util.concurrent.TimeUnit.SECONDS))
+                    }
+                    true
+                })
+            transfers.observe(fixture.session)
+            fixture.session = summary("/destination")
+            val executor = java.util.concurrent.Executors.newFixedThreadPool(2)
+            try {
+                val move = executor.submit { if (byEvent) transfers.moved("ses_one", "/destination", "/origin") else transfers.observe(fixture.session) }
+                assertTrue(entered.await(5, java.util.concurrent.TimeUnit.SECONDS))
+                // The UI thread runs this while the slow server is still being asked.
+                val link = executor.submit<SessionTransfers.OriginLink?> { transfers.findOriginLink("/origin", listOf("ses_one")) }
+                assertEquals("/destination", link.get(2, java.util.concurrent.TimeUnit.SECONDS)?.directory)
+                assertTrue("Views hear about it only once it is verified", fixture.events.isEmpty())
+
+                // A second move overtakes the check of the first.
+                if (byEvent) executor.submit { transfers.observe(summary("/later")) }.get(2, java.util.concurrent.TimeUnit.SECONDS)
+                release.countDown()
+                move.get(5, java.util.concurrent.TimeUnit.SECONDS)
+                assertEquals(listOf(Json.obj("sessionId" to "ses_one", "directory" to if (byEvent) "/later" else "/destination", "available" to true)), fixture.events)
+            } finally {
+                release.countDown()
+                executor.shutdownNow()
+            }
+        }
+    }
+
     companion object {
         private fun summary(directory: String) = Json.obj("id" to "ses_one", "projectID" to "project", "version" to "2", "title" to "Fixture conversation",
             "directory" to directory, "metadata" to Json.obj("private" to "not persisted"), "time" to Json.obj("created" to 1000, "updated" to 2000))

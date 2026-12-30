@@ -124,13 +124,13 @@ class PortedFeaturesTest {
         assertTrue(report.contains("| provider | model | 250 | 250 | - | 250 | 0 | 0 | 0 | 0.0% |"))
     }
 
-    @Test fun `usage omits incomplete history diagnostics from report`() {
+    @Test fun `usage report names a chat whose history could not be read`() {
         val report = UsageReport(temporary.root.toPath().resolve("missing.db")) { path, _ ->
             if (path.startsWith("/experimental")) OpenCodeResponse(Json.array(listOf(Json.obj("id" to "missing"))))
             else error("History unavailable")
         }.build(false)
-        assertFalse(report.contains("## Incomplete history"))
-        assertFalse(report.contains("History unavailable"))
+        assertTrue(report, report.contains("**Totals are incomplete.** 1 of 1 sessions could not be read in full."))
+        assertTrue(report, report.substringAfter("## Warnings").contains("Could not read messages for session missing: History unavailable"))
         assertFalse(report.contains("## All time"))
     }
 }
