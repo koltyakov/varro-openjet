@@ -102,6 +102,22 @@ class OpenCodeV2FailureTest {
         assertEquals("idle", projected[2].obj("properties").obj("status").str("type"))
     }
 
+    @Test fun `a page with only a duplicate failure returns the failed assistant message`() {
+        val error = Json.obj("type" to "provider", "message" to "Overloaded")
+        val user = Json.obj("id" to "msg_user", "type" to "user", "text" to "Go", "time" to Json.obj("created" to 1))
+        val assistant = Json.obj("id" to "msg_assistant", "type" to "assistant", "error" to error, "content" to emptyList<Any>(),
+            "time" to Json.obj("created" to 2, "completed" to 3))
+        val adapter = OpenCodeV2Adapter({ _, path, _, _ -> OpenCodeResponse(when {
+            path.endsWith("/inbox") -> Json.obj("data" to emptyList<Any>())
+            path.contains("order=desc") -> Json.obj("data" to listOf(idle(error)), "cursor" to Json.obj("next" to "one"))
+            path.contains("limit=200") -> Json.obj("data" to if (path.endsWith("cursor=one")) listOf(assistant, user) else listOf(user), "cursor" to Json.obj())
+            path.contains("cursor=one") -> Json.obj("data" to listOf(assistant), "cursor" to Json.obj("next" to "two"))
+            else -> error("Unexpected $path")
+        }) })
+        val messages = adapter.request("GET", "/session/ses_fixture/message?limit=1", null, RequestOptions()).data!!.asJsonArray
+        assertEquals("msg_assistant", messages.single().asObjectOrNull().obj("info").str("id"))
+    }
+
     @Test fun `interrupted records stay aborted rather than becoming provider failures`() {
         val record = idle(Json.obj("message" to "Request failed: 401")).apply { addProperty("outcome", "interrupted") }
         val projected = OpenCodeV2Projection.message(record, "ses_fixture", context = context)

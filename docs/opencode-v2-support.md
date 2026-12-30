@@ -63,13 +63,32 @@ explicitly selected services. Older servers, missing job routes (404) and shells
 without a running job use `DELETE /api/shell/{id}`. Other errors leave the process
 tracked. OpenCode can wake the agent with a cancellation or, on the fallback path,
 `Shell.NotFoundError`. V2 prompt guidance tells the agent to leave the process
-stopped unless asked. Stopping a waiting session instead cancels non-service jobs
-including descendants, then interrupts the session.
+stopped unless asked. It also tells the agent to stop retrying after a second
+external kill, including exits 137 and 143.
+
+A turn interrupt leaves commands running unless the chat is waiting for
+background work. A Stop with `hold: true` waits for any weaker interrupt
+and then runs its own Stop. Moving a chat to the recycle bin uses a holding
+Stop for busy or retrying sessions in the tree.
+
+For a holding Stop or a background wait, the adapter interrupts first, cancels
+non-service jobs in the tree with `?quiet=true` and repeats the interrupt
+after each batch. It falls back to deleting tracked shells when needed.
+A failed interrupt still permits cancellation. The adapter checks for new
+work for up to three passes and gives lingering jobs 250 ms to settle before
+reporting survivors by name. New input ends the remaining passes.
+
+For 30 seconds after Stop, a late `session.execution.started` can trigger
+up to five further interrupts. Each waits 300 ms and rechecks the guard and
+[shared Stop](architecture.md#schedules-and-quota-continuations) off the event
+thread. User, compaction, move and goal input end the guard. Automatic prompt
+events and synthetic command results leave it in place.
 
 History reads include admitted user inputs still in the inbox, marked with their queue or steer delivery mode. Pagination filters control records and reads preceding context to recover assistant parent IDs. Aggregate response budgets and repeated-cursor checks bound those reads.
 
 Resuming pending steering uses `/api/session/:id/interrupt?resume=true`, not a prompt wake.
 It consumes existing steering without admitting a new message or unpausing queued input.
+Only a successful resume clears the guard and the shared Stop.
 
 Interrupted idle records remain in history with `MessageAbortedError`, including interruptions
 before the first assistant response. Live execution interruptions emit the same error before

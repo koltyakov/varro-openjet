@@ -177,6 +177,9 @@ internal class V1SessionRules(
 /** Message IDs that sort after every earlier message, as OpenCode generates them. Port of `opencode-id.ts`. */
 internal object OpenCodeId {
     private const val BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz"
+    private const val AUTOMATIC_SUFFIX = "VrAuto"
+    fun automaticMessage() = message().dropLast(AUTOMATIC_SUFFIX.length) + AUTOMATIC_SUFFIX
+    fun isAutomatic(id: String?) = id?.endsWith(AUTOMATIC_SUFFIX) == true
     private val random = SecureRandom()
     private var last = 0L
 

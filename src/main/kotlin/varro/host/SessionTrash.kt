@@ -62,6 +62,16 @@ class SessionTrash(
         val root = request("GET", "/session/${encode(id)}", null, directory).asObjectOrNull()
             ?: error("Session could not be loaded")
         val tree = readTree(root, directory)
+        // A running command is no longer accessible once the chat is in the bin.
+        val statuses = mutableMapOf<String?, JsonObject>()
+        for ((sessionId, record) in tree) {
+            val folder = record.str("directory") ?: directory
+            val status = statuses.getOrPut(folder) {
+                request("GET", "/session/status", null, folder).asObjectOrNull() ?: error("Malformed session status response")
+            }.obj(sessionId)
+            if (status.str("type") in setOf("busy", "retry"))
+                request("POST", "/session/${encode(sessionId)}/abort", Json.obj("hold" to true), folder)
+        }
         // Persist the original records before archiving. Incomplete archives remain restorable.
         update { entries ->
             entries.apply { add(Json.obj("rootID" to id, "root" to root, "sessions" to tree.values,

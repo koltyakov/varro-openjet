@@ -87,6 +87,8 @@ class OpenCodeV2ArchiveTest {
         })
         val adapter = OpenCodeV2Adapter({ method, path, body, _ -> OpenCodeResponse(when {
             path == "/openapi.json" -> spec(true)
+            path == "/api/session/active" -> Json.obj("data" to Json.obj())
+            path.substringBefore('?') == "/api/shell" -> Json.obj("data" to emptyList<String>())
             path == "/api/session?parentID=ses_root&limit=1000" -> Json.obj("data" to listOf(record("ses_a")),
                 "cursor" to Json.obj("next" to "more"))
             path == "/api/session?parentID=ses_root&limit=1000&cursor=more" -> Json.obj("data" to listOf(record("ses_b")))

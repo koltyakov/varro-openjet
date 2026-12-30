@@ -364,6 +364,9 @@ object ApiRoutes {
         route("${Endpoints.SESSION}/:id/todo") { request, _ ->
             request.method == "POST" && request.optionalDirectory()
         },
+        route("${Endpoints.SESSION}/:id/retry") { request, _ ->
+            request.method == "POST" && request.optionalDirectory()
+        },
         route("${Endpoints.SESSION}/:id/reorder-pin") { request, _ ->
             request.method == "POST" && request.optionalDirectory()
         },

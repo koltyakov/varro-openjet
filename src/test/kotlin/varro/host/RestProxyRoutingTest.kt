@@ -36,6 +36,13 @@ class RestProxyRoutingTest {
         val responses = mutableListOf<JsonObject>()
         val store = varro.store.VarroStore().apply { sessionHistoryScope = scope }
         val marks = varro.store.SharedSessionMarks(temporary.root.toPath().resolve("session-marks"), { 5_000 })
+        val pool = ContinuationPool(temporary.root.toPath().resolve("session-marks"))
+        val stops = mutableListOf<Pair<String, Boolean>>()
+        var savingStop: java.util.concurrent.CompletableFuture<Void>? = null
+        val prompts = mutableListOf<Pair<String, String?>>()
+        var now = 10_000L
+        var waitForClaim: (Long) -> Unit = { now += it }
+        var currentLease = true
         val setupGuides = SessionSetupGuides()
         var local: List<Pair<String, String?>>? = null
         var inspect: (String, RequestOptions) -> Unit = { _, _ -> }
@@ -56,9 +63,13 @@ class RestProxyRoutingTest {
             override fun request(method: String, path: String, body: JsonElement?, options: RequestOptions): OpenCodeResponse {
                 options.checkCancelled()
                 inspect(path, options)
-                calls += Call(method, path, options.directory, options.unscoped)
-                lastBody = body
-                return OpenCodeResponse(responder(method, path, options.directory), if (options.captureNextCursor) nextCursor(path) else null)
+                fun wire(): OpenCodeResponse {
+                    options.beforePrompt?.invoke()
+                    calls += Call(method, path, options.directory, options.unscoped)
+                    lastBody = body
+                    return OpenCodeResponse(responder(method, path, options.directory), if (options.captureNextCursor) nextCursor(path) else null)
+                }
+                return options.admitPrompt?.invoke(::wire) as? OpenCodeResponse ?: wire()
             }
             override fun workspaceDirectory() = "/origin"
             override fun url() = "http://fixture.local:4096"
@@ -106,6 +117,13 @@ class RestProxyRoutingTest {
         } as RestProxy.HostServices
 
         val proxy = RestProxy(backend, workspace, store, services, marks, { responses += it },
+            continuations = pool, onStopRequested = { id, hold, at ->
+                stops += id to hold
+                if (savingStop == null) pool.stop(id, hold, at)
+                savingStop
+            },
+            onPromptAdmitted = { id, message, at -> prompts += id to message; pool.prompted(id, message, at) },
+            queuedDispatchCurrent = { _, _, _ -> currentLease }, now = { now }, waitForClaim = { waitForClaim(it) },
             transfers = transfers, grants = grants, catalog = catalog, rejectionGuidance = { rejectionGuidance },
             setupGuides = setupGuides, openContextInspector = { inspector = it }, isPermissionAutomationLeaseCurrent = { it == 7L }, folders = folders,
             promptAdmissions = admissions, completeQueuedDispatch = { _, success, rejected -> dispatches += success to rejected })
@@ -137,6 +155,205 @@ class RestProxyRoutingTest {
         }
 
         fun last(method: String, prefix: String) = calls.last { it.method == method && it.path.startsWith(prefix) }
+    }
+
+    @Test fun `retry route authorizes the session and uses the latest server message for reserve and claim`() {
+        val f = Fixture()
+        val route = "/varro/session/ses_local/retry"
+        var latest: String? = "failed"
+        var finished = false
+        var folder = "/origin"
+        f.responder = { method, path, directory ->
+            assertEquals("GET", method)
+            when (path) {
+                "/session/ses_local" -> f.session("ses_local", folder)
+                "/session/ses_local/message?limit=1" -> {
+                    assertEquals("/origin", directory)
+                    Json.array(listOfNotNull(latest?.let { Json.obj("info" to Json.obj("id" to it, "role" to "assistant",
+                        "finish" to if (finished) "stop" else null)) }))
+                }
+                else -> error("Unexpected $path")
+            }
+        }
+        fun retry(body: JsonObject = Json.obj()) = f.send("POST", "$route?directory=/origin", body)!!
+        assertFalse(ApiRoutes.isAllowed("GET", route))
+        assertFalse(ApiRoutes.isAllowed("POST", "$route?limit=3"))
+        assertEquals(Json.obj("state" to "scheduled", "messageId" to "failed", "attempt" to 1, "at" to 15000), retry())
+        val claim = Json.obj("claim" to "automatic", "failed" to "failed")
+        f.waitForClaim = { delay -> assertEquals(5000L, delay); f.now += delay; latest = "changed" }
+        assertFalse(retry(claim).asBoolean)
+        assertEquals(15000L, f.now)
+        latest = "changed"
+        assertFalse(retry(claim).asBoolean)
+        latest = "failed"
+        finished = true
+        assertFalse(retry(claim).asBoolean)
+        assertEquals("exhausted", retry().asJsonObject.str("state"))
+        finished = false
+        assertTrue(retry(claim).asBoolean)
+        assertFalse(retry(claim).asBoolean)
+        assertEquals(2, retry(Json.obj("unsent" to "automatic")).asJsonObject.int("attempt"))
+        f.now = 1
+        f.waitForClaim = { delay -> assertEquals(20_000L, delay); f.now += delay }
+        assertFalse(retry(claim).asBoolean)
+        assertEquals(20_001L, f.now)
+        latest = null
+        assertFalse(retry(claim).asBoolean)
+        assertEquals("exhausted", retry().asJsonObject.str("state"))
+        for (bad in listOf(Json.obj("claim" to "x", "unsent" to "y"), Json.obj("claim" to null),
+            Json.obj("claim" to "x"), Json.obj("failed" to "x"), Json.obj("claim" to "x", "failed" to null),
+            Json.obj("unsent" to "constructor"), Json.obj("claim" to 1))) {
+            assertThrows(IllegalStateException::class.java) { retry(bad) }
+        }
+        folder = "/foreign"
+        assertThrows(IllegalStateException::class.java) { retry() }
+        assertThrows(IllegalStateException::class.java) { f.send("POST", route) }
+        assertThrows(IllegalStateException::class.java) { f.send("POST", "$route?directory=/foreign") }
+    }
+
+    @Test fun `held Stop ends on successful steering resume only`() {
+        val f = Fixture()
+        val path = "/session/ses_local/resume-steering"
+        f.pool.stop("ses_local", true, 10)
+        f.responder = { _, _, _ -> Json.toElement(false) }
+        f.send("POST", path)
+        assertTrue(f.pool.stopped("ses_local"))
+        f.responder = { _, _, _ -> error("offline") }
+        assertThrows(IllegalStateException::class.java) { f.send("POST", path) }
+        assertTrue(f.pool.stopped("ses_local"))
+        f.responder = { _, _, _ -> Json.toElement(true) }
+        f.send("POST", path)
+        assertFalse(f.pool.stopped("ses_local"))
+    }
+
+    @Test fun `automatic queue acceptance clears an older marker but keeps a newer turn interrupt non holding`() {
+        val f = Fixture()
+        val path = "/session/ses_local/prompt_async"
+        fun send(id: Int) = f.proxy.handleRequest(Json.obj("id" to id, "method" to "POST", "path" to path,
+            "body" to Json.obj("messageID" to "msg${id}VrAuto"), "queuedMessageDispatch" to Json.obj("itemId" to "item", "lease" to id)))
+        f.pool.stop("ses_local", true, 1)
+        send(1)
+        assertFalse(f.pool.stopped("ses_local"))
+        f.responder = { _, route, _ ->
+            if (route == path) f.pool.stop("ses_local", false, ++f.now)
+            Json.toElement(true)
+        }
+        send(2)
+        assertEquals("/session/ses_local/abort", f.calls.last().path)
+        assertNull(f.lastBody)
+        assertTrue(f.pool.stopped("ses_local"))
+    }
+
+    @Test fun `automatic retry checks the claim at native admission and interrupts a Stop during POST`() {
+        val f = Fixture()
+        val other = ContinuationPool(temporary.root.toPath().resolve("session-marks"))
+        val id = "ses_local"
+        val path = "/session/$id/prompt_async"
+        fun claim(failed: String, message: String): JsonObject {
+            f.pool.reserveRetry(id, failed, now = 1)
+            assertTrue(f.pool.claimRetry(id, failed, message))
+            return Json.obj("messageID" to message)
+        }
+        val first = claim("a", "retry1")
+        f.inspect = { route, _ -> if (route == path) other.prompted(id, "person", 2) }
+        assertThrows(IllegalStateException::class.java) { f.send("POST", path, first) }
+        assertTrue(f.calls.none { it.method == "POST" })
+        f.inspect = { _, _ -> }
+        f.responder = { _, route, _ ->
+            if (route == path) other.stop(id, true, f.now + 1)
+            Json.toElement(true)
+        }
+        f.send("POST", path, claim("b", "retry2"))
+        assertEquals(listOf(path, "/session/$id/abort"), f.calls.map { it.path })
+        assertEquals(true, f.lastBody.asObjectOrNull().bool("hold"))
+        assertTrue(f.prompts.isEmpty())
+    }
+
+    @Test fun `automatic V1 recovery checks before and after posting and V2 leaves recovery to the server`() {
+        val f = Fixture(version = 1)
+        val path = "/session/ses_local/prompt_async"
+        val recovery = Json.obj("id" to 1, "method" to "POST", "path" to path, "interruptedRecovery" to true,
+            "body" to Json.obj("messageID" to "msg_recoverVrAuto"))
+        f.pool.stop("ses_local", true, 1)
+        f.proxy.handleRequest(recovery)
+        assertTrue(f.calls.none { it.method == "POST" })
+        f.pool.prompted("ses_local", "person", 2)
+        f.responder = { _, route, _ ->
+            if (route == path) f.pool.stop("ses_local", true, ++f.now)
+            Json.obj("id" to "ses_local")
+        }
+        f.proxy.handleRequest(recovery)
+        assertEquals(listOf(path, "/session/ses_local/abort"), f.calls.filter { it.method == "POST" }.map { it.path })
+        assertEquals(true, f.lastBody.asObjectOrNull().bool("hold"))
+        assertTrue(f.prompts.isEmpty())
+        val native = Fixture()
+        native.proxy.handleRequest(recovery)
+        assertTrue(native.calls.isEmpty())
+    }
+
+    @Test fun `automatic queue rechecks active leases and preserves completion of a posted prompt`() {
+        val f = Fixture()
+        val path = "/session/ses_local/prompt_async"
+        fun send(id: Int) = f.proxy.handleRequest(Json.obj("id" to id, "method" to "POST", "path" to path,
+            "body" to Json.obj("messageID" to "msg$id"), "queuedMessageDispatch" to Json.obj("itemId" to "item", "lease" to id)))
+        f.inspect = { _, _ -> f.currentLease = false }
+        send(1)
+        assertTrue(f.calls.isEmpty())
+        f.inspect = { _, _ -> }
+        f.currentLease = true
+        f.responder = { _, route, _ ->
+            if (route == path) { f.currentLease = false; f.pool.stop("ses_local", true, ++f.now) }
+            Json.toElement(true)
+        }
+        send(2)
+        assertEquals(listOf(false to true, true to false), f.dispatches)
+        assertEquals("/session/ses_local/abort", f.calls.last().path)
+        assertTrue(f.pool.stopped("ses_local"))
+    }
+
+    @Test fun `held Stop survives a rejected prompt and a slow accepted prompt requested before it`() {
+        val f = Fixture()
+        val path = "/session/ses_local/prompt_async"
+        f.pool.stop("ses_local", true, 1)
+        f.responder = { _, _, _ -> error("rejected") }
+        assertThrows(IllegalStateException::class.java) { f.send("POST", path, Json.obj("messageID" to "bad")) }
+        assertTrue(f.prompts.isEmpty())
+        assertTrue(f.pool.stopped("ses_local"))
+        f.responder = { _, _, _ ->
+            f.pool.stop("ses_local", true, ++f.now)
+            Json.toElement(true)
+        }
+        f.send("POST", path, Json.obj("messageID" to "person"))
+        assertTrue(f.pool.stopped("ses_local"))
+        assertEquals(listOf("ses_local" to "person"), f.prompts)
+    }
+
+    @Test fun `held Stop precedes interrupt and prompt forwards its identity while old abort stays unheld`() {
+        val f = Fixture()
+        f.responder = { _, path, _ ->
+            if (path.endsWith("/abort")) assertTrue(f.stops.isNotEmpty())
+            Json.toElement(true)
+        }
+        f.send("POST", "/session/ses_local/abort")
+        f.send("POST", "/session/ses_local/abort", Json.obj("hold" to true))
+        assertEquals(listOf("ses_local" to false, "ses_local" to true), f.stops)
+        assertTrue("ses_local" in f.pool.held())
+        f.send("POST", "/session/ses_local/prompt_async", Json.obj("messageID" to "msg_user", "parts" to emptyList<String>()))
+        assertEquals(listOf("ses_local" to "msg_user"), f.prompts)
+        assertTrue(f.pool.held().isEmpty())
+        assertTrue(f.lastBody.toString().contains("137 or 143"))
+    }
+
+    @Test(timeout = 3000) fun `held Stop still interrupts when the shared write stalls or fails`() {
+        val f = Fixture()
+        val pending = java.util.concurrent.CompletableFuture<Void>()
+        f.savingStop = pending
+        val path = "/session/ses_local/abort"
+        f.send("POST", path, Json.obj("hold" to true))
+        assertFalse(pending.isDone)
+        pending.completeExceptionally(IllegalStateException("Read only"))
+        f.send("POST", path, Json.obj("hold" to true))
+        assertEquals(2, f.calls.count { it.method == "POST" && it.path == path })
     }
 
     @Test fun `a sending session opens its folder and shows the chat only when the view asks`() {
@@ -232,7 +449,23 @@ class RestProxyRoutingTest {
         assertEquals(1, fixture.calls.count { it.method == "POST" })
         assertEquals("Continue", fixture.lastBody.asObjectOrNull().arr("parts")!!.first().asObjectOrNull().str("text"))
         assertEquals("build", fixture.lastBody.asObjectOrNull().str("agent"))
-        assertNotNull(fixture.lastBody.asObjectOrNull().str("messageID"))
+        assertTrue(fixture.lastBody.asObjectOrNull().str("messageID")!!.matches(Regex("msg_[0-9a-f]{12}[a-zA-Z0-9]{8}VrAuto")))
+        val plain = session.deepCopy()
+        for ((selected, scheduled, same) in listOf(Triple("low", "minimal", true), Triple(null, "default", true), Triple("high", "minimal", false))) {
+            session.add("model", Json.obj("providerID" to "fixture", "modelID" to "gpt-5.5", "variant" to selected))
+            val variant = entry.deepCopy().apply { add("model", Json.obj("providerID" to "fixture", "modelID" to "gpt-5.5", "variant" to scheduled)) }
+            assertEquals("$selected $scheduled", same, fixture.proxy.prepareQuotaContinuation(variant) { false } != null)
+        }
+        session = plain
+        val prepared = fixture.proxy.prepareQuotaContinuation(entry) { false }!!
+        fixture.inspect = { path, options ->
+            if (path.endsWith("/prompt_async")) {
+                ContinuationPool(temporary.root.toPath().resolve("session-marks")).stop("ses_local", true)
+                options.admitPrompt!!.invoke { options.beforePrompt!!.invoke(); fail("Stop arrived before native admission") }
+            }
+        }
+        assertThrows(varro.server.StoppedBeforeAdmissionException::class.java) { prepared() }
+        fixture.inspect = { _, _ -> }
 
         for (state in listOf("busy", "permission", "inbox", "error", "model", "moved", "archived", "revert")) {
             val original = session.deepCopy()
@@ -255,6 +488,19 @@ class RestProxyRoutingTest {
         assertThrows(java.util.concurrent.CancellationException::class.java) {
             fixture.proxy.prepareQuotaContinuation(entry) { true }
         }
+        fixture.pool.prompted("ses_local", "person", Long.MAX_VALUE)
+        var stopped = false
+        val late = fixture.proxy.prepareQuotaContinuation(entry) { stopped }!!
+        fixture.responder = { _, route, _ ->
+            if (route.endsWith("/prompt_async")) {
+                stopped = true
+                fixture.pool.stop("ses_local", false)
+            }
+            Json.obj()
+        }
+        late()
+        assertEquals("/session/ses_local/abort", fixture.calls.last().path)
+        assertNull(fixture.lastBody)
     }
 
     @Test fun `prompt forwarding applies the current rejection setting without changing existing system text`() {

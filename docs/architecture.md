@@ -66,14 +66,45 @@ pending confirmations and late control results, even if the URL and job ID match
 Polling and event-stream health changes keep controls on the same connection valid.
 Missing routes and V1 remain explicit unsupported states.
 
-`QuotaContinuations.kt` keeps project-local opt-ins in a separate fsynced,
-atomically replaced journal beside queued dispatches. `RestProxy.kt` checks
+`ContinuationPool.kt` shares `session-marks/continuations.json` with VS Code
+and Varro Remote. Under the shared file lock, OpenJet imports the old project
+journal once and retires it after saving. `QuotaContinuations.kt` shows and
+runs only entries for this project's open roots. `RestProxy.kt` checks
 fresh session location, model and agent, history, activity, permissions,
 questions and the V2 inbox before preparing a Continue. Admission removes the
-entry durably before sending. A failed journal write delays only that entry for
-30 seconds, even across wakeups. Read-only preparation can resume after reconnect;
-an uncertain prompt never replays. Activity and selection changes cancel pending
-entries, and project disposal stops their timers.
+entry durably before sending, so only one host can send it. The session, failed
+message and reset time must still match. A failed write delays only that entry
+for 30 seconds. Preparation failures get three attempts, 30 seconds apart,
+before the host reports the error and consumes the entry. Read-only preparation
+can resume after reconnect. The host never replays an uncertain send.
+
+`POST /varro/session/:id/retry` reserves or claims a retry against the last
+message on the server. A clean assistant finish rules out a retry. A claim
+names the reservation's `messageId` as `failed`. The host waits up to 20 seconds,
+checks the last message again after waiting, then checks the due time under the
+file lock with 50 ms tolerance. Hosts share three attempts at 5, 10 and 20 seconds.
+A matching `unsent` spends that attempt. The budget starts over after a person's
+prompt or when a new failure occurs at least 30 minutes after the last attempt's
+`at`. Assistant progress leaves the budget intact.
+
+Stop takes effect locally at receipt. The host waits up to 250 ms for the
+shared write before interrupting. Projects poll every two seconds and read
+the file before automatic queue claims. Retries, queued prompts, scheduled
+Continues and V1 interrupted recovery check again immediately before the HTTP
+POST. If the file is unreadable, the host withholds the send. If another app
+stopped the chat during the POST, the host repeats the interrupt with the
+original `hold` setting. V2 handles interrupted recovery itself.
+
+With `hold: true`, Stop also ends related Ralph runs and parks queued prompts.
+The queue journal records the Stop time as `heldAt`. A view can resume a
+message only by returning that timestamp. Replaying the same Stop leaves a
+resumed message alone. Revoking a lease prevents a pending POST but preserves
+the completion record of a prompt already sent.
+
+Automatic prompt IDs end in `VrAuto`. Their server events never clear a Stop.
+The host records accepted user and queued prompts using the request time,
+so a late response cannot undo a newer Stop. Starting or resuming Ralph
+clears its manager's Stop. Each child checks cancellation before posting.
 
 `OutdatedServiceMonitor.kt` separately inspects the private current-user default
 service registration, authenticates only to its loopback URL and checks its HTTP

@@ -23,12 +23,25 @@ class QueuedDispatches(private val path: Path, initialMessages: JsonArray) {
         require(incoming.all { value -> value.asObjectOrNull()?.let {
             !it.has("followupTitle") || Followups.title(it.str("followupTitle")) != null
         } == true }) { "Invalid queued follow-up title" }
+        require(incoming.all { value ->
+            val item = value.asJsonObject
+            !item.has("heldAt") || item.num("heldAt")?.let { it % 1 == 0.0 && kotlin.math.abs(it) <= 9_007_199_254_740_991.0 } == true
+        }) { "Invalid queued Stop time" }
         val current = messages()
+        val previous = current.map { it.asJsonObject }.associateBy { it.str("id") }
         val next = JsonArray()
         current.filter { owner(it.asJsonObject) != viewId }.forEach(next::add)
         incoming.map { it.asJsonObject }.filter { owner(it) == viewId }.distinctBy { it.str("id") }.forEach { item ->
+            val existing = previous[item.str("id")]
+            if (existing != null && owner(existing) != viewId) return@forEach
             val admission = dispatches().obj(item.str("id").orEmpty())
             if (admission.str("status") != "sent") next.add(item.deepCopy().apply {
+                // A snapshot can change the pause only if the view saw this exact Stop.
+                val heldAt = existing.long("heldAt")
+                if (heldAt != null && item.long("heldAt") != heldAt) {
+                    addProperty("heldAt", heldAt)
+                    if (existing.bool("paused") == true) addProperty("paused", true) else remove("paused")
+                }
                 if (admission != null) addProperty("paused", true)
             })
         }
@@ -50,7 +63,37 @@ class QueuedDispatches(private val path: Path, initialMessages: JsonArray) {
         return messages()
     }
 
-    @Synchronized fun claim(viewId: String, sessionId: String, itemId: String, steer: Boolean): Long? {
+    @Synchronized fun pauseSessions(stops: Map<String, Long>): Boolean {
+        var changed = false
+        for (value in state.arr("messages")!!) {
+            val item = value.asJsonObject
+            val id = item.str("sessionId") ?: continue
+            val at = stops[id] ?: continue
+            if (item.long("heldAt") == at) continue
+            item.addProperty("heldAt", at)
+            item.addProperty("paused", true)
+            // Keep the durable admission until its owner reports whether the POST got through.
+            if (claims[id].str("itemId") == item.str("id")) claims.remove(id)
+            changed = true
+        }
+        if (changed) save()
+        return changed
+    }
+
+    @Synchronized fun mayPost(viewId: String, sessionId: String, itemId: String, lease: Long): Boolean {
+        val claim = claims[sessionId] ?: return false
+        return claim.str("viewId") == viewId && claim.str("itemId") == itemId && claim.long("lease") == lease &&
+            dispatches().obj(itemId).long("lease") == lease
+    }
+
+    fun claim(viewId: String, sessionId: String, itemId: String, steer: Boolean, refresh: () -> Unit = {}): Long? {
+        // The shared Stop may have just made this chat idle. Read outside the queue monitor:
+        // adopting a change can pause several queues and persist their new state.
+        if (!steer) refresh()
+        return claimCurrent(viewId, sessionId, itemId, steer)
+    }
+
+    @Synchronized private fun claimCurrent(viewId: String, sessionId: String, itemId: String, steer: Boolean): Long? {
         claims[sessionId]?.let {
             return if (it.str("viewId") == viewId && it.str("itemId") == itemId && it.bool("steer") == steer) it.long("lease") else null
         }
@@ -83,7 +126,7 @@ class QueuedDispatches(private val path: Path, initialMessages: JsonArray) {
         if (item.text("messageId") != null && item.str("messageId") != body.str("messageID")) return false
         if (request.str("method")?.uppercase() == "GET") return request.str("path")?.substringBefore('?') == "/session/$sessionId/message"
         if (request.str("method")?.uppercase() != "POST") return false
-        val messageId = body.text("messageID") ?: "msg_${java.util.UUID.randomUUID().toString().replace("-", "")}".also {
+        val messageId = body.text("messageID") ?: (if (claim.bool("steer") == true) OpenCodeId.message() else OpenCodeId.automaticMessage()).also {
             body.addProperty("messageID", it)
         }
         dispatches().add(itemId, Json.obj("sessionId" to sessionId, "messageId" to messageId,

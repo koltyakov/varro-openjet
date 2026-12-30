@@ -39,6 +39,34 @@ class PromptAdmissionsTest {
         }, RequestOptions()) }
     private fun OpenCodeV2Adapter.stop() = background { request("POST", "/session/one/abort", Json.obj(), RequestOptions()) }
 
+    @Test fun `a holding Stop follows a failed interrupt even when their reservations overlap`() {
+        val admissions = PromptAdmissions()
+        val weak = admissions.reserveStop("one")
+        val strong = admissions.reserveStop("one")
+        val entered = CountDownLatch(1)
+        val release = CountDownLatch(1)
+        val first = background { weak.run<Unit> { entered.countDown(); release.arrive(); error("offline") } }
+        entered.arrive()
+        val second = background { strong.run(whole = true) { assertEquals(0L, release.count); "held" } }
+        release.countDown()
+        assertEquals("offline", first.failure().message)
+        assertEquals("held", second.settled())
+    }
+
+    @Test fun `final check can revoke a prompt after V2 setup before the native POST`() {
+        val calls = CopyOnWriteArrayList<String>()
+        val adapter = OpenCodeV2Adapter({ _, path, _, options ->
+            options.beforePrompt?.invoke()
+            calls += path
+            OpenCodeResponse(reply)
+        }, OpenCodeV2SessionState(temporary.newFolder().toPath()))
+        assertThrows(StoppedBeforeAdmissionException::class.java) {
+            adapter.request("POST", "/session/one/prompt_async", Json.obj("messageID" to "msg"),
+                RequestOptions(beforePrompt = { throw StoppedBeforeAdmissionException() }))
+        }
+        assertEquals(listOf("/api/session/one"), calls.toList())
+    }
+
     @Test fun `every kind of send still preparing is withheld when stopped`() {
         for (kind in listOf("prompt_async", "command", "steer", "queue")) {
             val preparing = CountDownLatch(1); val release = CountDownLatch(1)

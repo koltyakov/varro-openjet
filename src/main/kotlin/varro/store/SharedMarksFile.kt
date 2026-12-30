@@ -17,10 +17,12 @@ import kotlin.concurrent.withLock
  * upstream `shared-marks-store.ts`; both hosts read and write the same files.
  *
  * The file is authoritative. [body] is a snapshot for quick reads, and every change rereads the
- * file under its cross-process lock first. Fields this version does not know are kept.
+ * file under its cross-process lock first. Unknown fields are kept unless [parse] projects them out.
  */
 internal class SharedMarksFile(
     private val path: Path,
+    private val parse: (JsonObject) -> JsonObject = { it },
+    initialRead: Boolean = true,
     /** Runs outside every lock. `external` is true for changes made by another process. */
     private val changed: (previous: JsonObject, current: JsonObject, external: Boolean) -> Unit,
 ) {
@@ -28,12 +30,24 @@ internal class SharedMarksFile(
     private val journal = JsonJournal(path)
     private val updates = ReentrantLock()
     private var stamp: Any? = null
-    @Volatile private var snapshot = Json.obj()
+    @Volatile private var snapshot = parse(Json.obj())
 
-    init { runCatching { reload() }.onFailure { log.warn("Could not read $path: ${it.message}") } }
+    init { if (initialRead) runCatching { reload() }.onFailure { log.warn("Could not read $path: ${it.message}") } }
 
     /** Callers must not modify it. */
     val body: JsonObject get() = snapshot
+
+    /** Admission must not skip a refresh because another thread is writing, or use a stale file on error. */
+    fun refreshRequired(force: Boolean = false) {
+        val previous: JsonObject
+        val current = updates.withLock {
+            if (!force && stamp(strict = true) == stamp) return
+            previous = snapshot
+            reload()
+            snapshot
+        }
+        publish(previous, current, external = true)
+    }
 
     /** Picks up another process's change. A file that cannot be read keeps the last known marks. */
     fun refresh() {
@@ -52,7 +66,7 @@ internal class SharedMarksFile(
     }
 
     /** Saves [change]'s edits. Nothing is saved when it throws, or when the file is unsupported. */
-    fun <T> update(change: (JsonObject) -> T): T {
+    fun <T> update(afterSave: () -> Unit = {}, change: (JsonObject) -> T): T {
         val previous: JsonObject
         var saved: JsonObject
         var next: JsonObject
@@ -73,6 +87,8 @@ internal class SharedMarksFile(
                         stamp = stamp()
                         next = draft
                     }
+                    // A migrating project retires its journal before another host can take the entry.
+                    afterSave()
                     value
                 }
             } finally { release() }
@@ -89,20 +105,21 @@ internal class SharedMarksFile(
     private fun reload() {
         val current = stamp()
         val contents = try { Files.readString(path) } catch (_: NoSuchFileException) { null }
-        snapshot = if (contents == null) Json.obj() else {
+        snapshot = if (contents == null) parse(Json.obj()) else {
             val body = Json.parseOrNull(contents).asObjectOrNull()
             // Never replace a file this version cannot understand.
             check(body.num("version") == VERSION.toDouble()) { "Unsupported Varro state file: $path" }
-            body!!
+            parse(body!!)
         }
         stamp = current
     }
 
     /** Each atomic replacement changes the file's identity, so an equal time and size is not enough. */
-    private fun stamp(): Any? = try {
+    private fun stamp(strict: Boolean = false): Any? = try {
         Files.readAttributes(path, java.nio.file.attribute.BasicFileAttributes::class.java)
             .let { listOf(it.fileKey(), it.lastModifiedTime(), it.size()) }
-    } catch (_: java.io.IOException) { null }
+    } catch (_: NoSuchFileException) { null }
+    catch (failure: java.io.IOException) { if (strict) throw failure else null }
 
     companion object {
         const val VERSION = 1

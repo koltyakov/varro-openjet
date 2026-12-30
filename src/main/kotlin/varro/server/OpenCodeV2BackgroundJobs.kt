@@ -3,9 +3,11 @@ package varro.server
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import varro.protocol.*
+import java.util.concurrent.Callable
+import java.util.concurrent.Executors
 
 /** Reads the server-wide job registry and assigns work using native session ancestry. */
-internal class OpenCodeV2BackgroundJobs {
+internal class OpenCodeV2BackgroundJobs(private val waitForStop: (Long) -> Unit = Thread::sleep) {
     private var version: String? = null
     private var unavailable = false
     private var generation = 0L
@@ -60,41 +62,129 @@ internal class OpenCodeV2BackgroundJobs {
         return grouped
     }
 
-    /** Stop a selected process (including a service), or all non-service jobs in a waiting session's tree. */
-    fun cancel(sessionID: String, shellID: String?, load: (String) -> JsonElement, post: (String) -> Unit,
-        isService: (JsonObject) -> Boolean): Set<String> {
+    /** Null means that only shell deletion is available. */
+    private fun listRunningJobs(sessionID: String, scope: String, load: (String) -> JsonElement): List<JsonObject>? {
         synchronized(this) {
-            val release = version ?: return emptySet()
+            val release = version ?: return null
             val comparison = OpenCodeCli.compareVersions(release, "2.4.0")
-            if (unavailable || comparison < 0 || (comparison == 0 && '-' in release)) return emptySet()
+            if (unavailable || comparison < 0 || (comparison == 0 && '-' in release)) return null
         }
-        val scope = if (shellID == null) "descendants=true" else "kind=shell"
         val target = "/api/experimental/job?sessionID=${OpenCodeV2Adapter.encode(sessionID)}&$scope&status=running"
-        val jobs = try { parse(load(target)).filter { it.str("status") == "running" } } catch (failure: Exception) {
-            // A deleted session or unavailable route leaves the shell-only fallback.
-            if (failure.message.orEmpty().startsWith("404 ")) return emptySet()
+        return try { parse(load(target)).filter { it.str("status") == "running" } } catch (failure: Exception) {
+            if (failure.message.orEmpty().startsWith("404 ")) return null
             throw failure
         }
-        val handled = mutableSetOf<String>()
-        var failure: Exception? = null
-        val selected = jobs.filter { job ->
-            if (shellID != null) job.str("kind") == "shell" && job.str("sessionID") == sessionID && job.str("shellID") == shellID
-            else if (job.str("kind") == "shell" && isService(job)) {
-                // A service first discovered during Stop must also bypass the shell DELETE fallback.
-                handled += job.str("shellID")!!
-                false
-            } else true
-        }
-        for (job in selected) {
-            try {
-                post("/api/experimental/job/${OpenCodeV2Adapter.encode(job.str("id")!!)}/cancel")
-                if (job.str("kind") == "shell") handled += job.str("shellID")!!
-            } catch (error: Exception) {
-                if (!error.message.orEmpty().startsWith("404 ") && failure == null) failure = error
+    }
+
+    /** Explicit process stops include services, notify the agent and never interrupt the chat. */
+    fun cancelShellJob(sessionID: String, shellID: String, load: (String) -> JsonElement, post: (String) -> Unit): Boolean {
+        val job = listRunningJobs(sessionID, "kind=shell", load)?.firstOrNull {
+            it.str("kind") == "shell" && it.str("sessionID") == sessionID && it.str("shellID") == shellID
+        } ?: return false
+        return unlessMissing { post("/api/experimental/job/${OpenCodeV2Adapter.encode(job.str("id")!!)}/cancel") }
+    }
+
+    private inline fun unlessMissing(action: () -> Unit): Boolean = try {
+        action()
+        true
+    } catch (failure: Exception) {
+        if (!failure.message.orEmpty().startsWith("404 ")) throw failure
+        false
+    }
+
+    /** Shell identity survives the disappearance of the native job. */
+    private data class Work(val name: String, val job: String?, val shell: String?) {
+        val id get() = shell ?: job!!
+    }
+
+    private fun listStoppableWork(sessionID: String, jobs: List<JsonObject>?, tracked: OpenCodeV2BackgroundWork,
+        services: (String) -> JsonObject): List<Work> {
+        val choices = mutableMapOf<String, JsonObject>()
+        fun service(owner: String, shell: String, persistent: Boolean = false) =
+            choices.getOrPut(owner) { services(owner) }.isShellService(shell, persistent)
+        val listed = mutableSetOf<String>()
+        val running = mutableListOf<Work>()
+        for (job in jobs.orEmpty()) {
+            val shell = job.str("shellID")?.takeIf { job.str("kind") == "shell" }
+            if (shell != null) {
+                listed.add(shell)
+                if (service(job.str("sessionID")!!, shell, job.bool("persistent") == true)) continue
             }
+            val id = job.str("id")!!
+            running.add(Work(tracked.describeJob(job) ?: id, id, shell))
         }
-        failure?.let { throw it }
-        return handled
+        for (shell in tracked.shellIDs(sessionID)) {
+            if (shell !in listed && !service(sessionID, shell)) running.add(Work(tracked.commandOf(shell) ?: shell, null, shell))
+        }
+        return running
+    }
+
+    private fun stopWork(work: Work, post: (String) -> Unit, deleteShell: (String) -> Unit) {
+        // A non-quiet job cancellation sends "Cancelled" to the agent and wakes it back up.
+        if (work.job != null) {
+            val path = "/api/experimental/job/${OpenCodeV2Adapter.encode(work.job)}/cancel?quiet=true"
+            if (unlessMissing { post(path) }) return
+        }
+        if (work.shell != null) unlessMissing { deleteShell(work.shell) }
+    }
+
+    fun stopSession(sessionID: String, tracked: OpenCodeV2BackgroundWork, services: (String) -> JsonObject,
+        load: (String) -> JsonElement, post: (String) -> Unit, deleteShell: (String) -> Unit, continued: () -> Boolean) {
+        fun interrupt() = runCatching {
+            post("/api/session/${OpenCodeV2Adapter.encode(sessionID)}/interrupt?resume=false")
+        }.exceptionOrNull()
+
+        var interruptError = interrupt()
+        val attempted = mutableSetOf<String>()
+        var waited = false
+        val surviving = mutableListOf<String>()
+        var failure: Throwable? = null
+        try {
+            // One last command may have started between interruption and cancellation.
+            for (pass in 0..3) {
+                if (continued()) return
+                val jobs = listRunningJobs(sessionID, "descendants=true", load)
+                val running = listStoppableWork(sessionID, jobs, tracked, services)
+                if (continued()) return
+                val pending = running.filter { it.id !in attempted }
+                // A deleted tracked shell can linger until its exit event arrives.
+                val left = running.filter { it.job != null || it.id !in attempted }
+                if (left.isEmpty()) break
+                if (pass == 3 || (pending.isEmpty() && waited)) {
+                    left.mapTo(surviving) { it.name }
+                    break
+                }
+                if (pending.isEmpty()) {
+                    waited = true
+                    waitForStop(250)
+                    continue
+                }
+                // Give sibling jobs a chance to stop even if one cancellation stalls. Bound
+                // simultaneous HTTP requests when an overloaded session left a large job tree.
+                val results = Executors.newFixedThreadPool(4, Thread.ofVirtual().factory()).use { executor ->
+                    executor.invokeAll(pending.map { work ->
+                        Callable { runCatching { if (!continued()) stopWork(work, post, deleteShell) } }
+                    }).map { it.get() }
+                }
+                if (continued()) return
+                interruptError = interrupt()
+                for ((index, result) in results.withIndex()) {
+                    val work = pending[index]
+                    attempted.add(work.id)
+                    result.onFailure { error ->
+                        surviving.add(work.name)
+                        if (failure == null) failure = error
+                    }
+                }
+                if (failure != null || jobs == null) break
+            }
+        } catch (error: Exception) { failure = error }
+        if (continued()) return
+        interruptError?.let { throw it }
+        if (surviving.isNotEmpty()) error("The agent was stopped, but this is still running: ${surviving.joinToString()}" +
+            failure?.message?.let { " ($it)" }.orEmpty())
+        failure?.let { error("The agent was stopped, but its commands could not be checked: ${it.message}") }
+        tracked.clearSession(sessionID)
     }
 
     private fun parse(response: JsonElement): List<JsonObject> = OpenCodeV2Adapter.objects(response).onEach { job ->

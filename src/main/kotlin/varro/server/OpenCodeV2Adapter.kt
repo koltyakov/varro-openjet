@@ -19,7 +19,12 @@ internal class OpenCodeV2Adapter(
     private val sampleTree: ((Long) -> List<ProcessSample>?)? = null,
     /** Runs status refreshes that events request off the event-stream thread. */
     private val runAsync: (Runnable) -> Unit = { backgroundRefreshes.execute(it) },
-    clock: () -> Long = System::currentTimeMillis,
+    waitForStop: (Long) -> Unit = Thread::sleep,
+    private val delayGuard: (Long, Runnable) -> Unit = { delay, task ->
+        java.util.concurrent.CompletableFuture.delayedExecutor(delay, java.util.concurrent.TimeUnit.MILLISECONDS, backgroundRefreshes)
+            .execute(task)
+    },
+    private val clock: () -> Long = System::currentTimeMillis,
 ) {
     /** In-flight stale-wait refreshes per session; their own publication reports the result. */
     private val verifyingWaits = ConcurrentHashMap<String, Int>()
@@ -40,7 +45,15 @@ internal class OpenCodeV2Adapter(
         val staleCredentialID: String? = null)
     private val oauth = ConcurrentHashMap<String, OAuthAttempt>()
     private val backgroundWork = OpenCodeV2BackgroundWork(clock)
-    private val backgroundJobs = OpenCodeV2BackgroundJobs()
+    private val backgroundJobs = OpenCodeV2BackgroundJobs(waitForStop)
+    private class StopGuard(val startedAt: Long) {
+        @Volatile var until = Long.MAX_VALUE
+        val interrupts = java.util.concurrent.atomic.AtomicInteger()
+        /** A request in progress that ends this Stop if it succeeds. */
+        @Volatile var continuing: java.util.concurrent.CompletableFuture<Unit>? = null
+    }
+    private val stopGuards = ConcurrentHashMap<String, StopGuard>()
+    @Volatile var isStopped: (String) -> Boolean = { true }
     private var backgroundGeneration = 0L
     private val backgroundServices = OpenCodeV2BackgroundServices(annotations, backgroundWork, classifyBackgroundProcess,
         backgroundChanged?.let { publish -> { id: String, directory: String? -> publish(id, directory, null) } },
@@ -78,6 +91,7 @@ internal class OpenCodeV2Adapter(
     }
 
     fun reset() {
+        stopGuards.clear()
         stepFiles.reset()
         synchronized(backgroundWork) { backgroundGeneration++; backgroundJobs.reset(); backgroundWork.reset() }
         nativeChatCatalog = false; nativeModelExclusions = false; steeringResumeKeepsQueue = false; apiCapabilities = null; childTasks.reset(); backgroundServices.reset(); permissions.clear(); forms.clear(); contexts.clear(); inputTypes.clear(); failures.clear(); parents.clear(); oauth.clear()
@@ -93,6 +107,7 @@ internal class OpenCodeV2Adapter(
         val eventDirectory = event.obj("location").str("directory")
         backgroundWork.observe(type, data, eventDirectory)
         val sessionID = data.str("sessionID")
+        if (sessionID != null) guardStop(type, sessionID, data, event.long("created"))
         sessionID?.let(backgroundWork::takeVerification)?.let { verifyBackgroundWait(sessionID, it.directory ?: eventDirectory) }
         val context = sessionID?.let { id -> contexts.compute(id) { _, old -> (old?.deepCopy() ?: Json.obj()).apply {
             (event.obj("location") ?: data.obj("location")).str("directory")?.let { addProperty("directory", it) }
@@ -153,7 +168,8 @@ internal class OpenCodeV2Adapter(
         fun scoped(target: String) = target + if (directory == null) "" else "${if ('?' in target) '&' else '?'}location%5Bdirectory%5D=${encode(directory)}"
         fun raw(verb: String, target: String, payload: JsonElement? = null): JsonElement? {
             options.checkCancelled()
-            return wire(verb, target, payload, options.copy(unscoped = true, captureNextCursor = false)).data
+            // Setup, history and /wait must never run the final prompt admission check.
+            return wire(verb, target, payload, options.copy(unscoped = true, captureNextCursor = false, beforePrompt = null)).data
         }
         fun data(verb: String, target: String, payload: JsonElement? = null): JsonElement {
             val result = raw(verb, target, payload).asObjectOrNull()
@@ -396,14 +412,6 @@ internal class OpenCodeV2Adapter(
         }
         Regex("^/session/([^/]+)(?:/(.*))?$").matchEntire(route)?.let { match ->
             val id = decode(match.groupValues[1]); val endpoint = "/api/session/${encode(id)}"; val action = match.groupValues[2]
-            fun cancelJobs(shellID: String? = null): Set<String> {
-                val choices = mutableMapOf<String, JsonObject>()
-                return backgroundJobs.cancel(id, shellID, { data("GET", it) }, { raw("POST", it, Json.obj()) }) { job ->
-                    val owner = job.str("sessionID")!!
-                    choices.getOrPut(owner) { backgroundServices.read(owner) }
-                        .isShellService(job.str("shellID")!!, job.bool("persistent") == true)
-                }
-            }
             if (action == "followup-usage" && method == "GET") {
                 require(body == null) { "Follow-up usage does not accept a body" }
                 val usage = OpenCodeV2FollowupUsage.read(
@@ -469,7 +477,8 @@ internal class OpenCodeV2Adapter(
                 check(shell.str("id") == shellID && shell.obj("metadata").str("sessionID") == id) { "404 Background process not found" }
                 if (method == "DELETE") {
                     // Deleting a shell while its native job is running reports a failure to the agent.
-                    if (shellID !in cancelJobs(shellID)) raw("DELETE", scoped(target))
+                    if (!backgroundJobs.cancelShellJob(id, shellID, { data("GET", it) }, { raw("POST", it, Json.obj()) }))
+                        raw("DELETE", scoped(target))
                     backgroundServices.forget(shellID)
                     backgroundWork.observe("shell.deleted", Json.obj("id" to shellID), directory)
                     notifyBackgroundChange(id, directory)
@@ -514,6 +523,7 @@ internal class OpenCodeV2Adapter(
                     return result(session(data("GET", endpoint).asJsonObject, options))
                 }
             }
+            if (method == "POST" && action in setOf("summarize", "unrevert")) stopGuards.remove(id)
             when (action) {
                 "children" -> {
                     val children = JsonArray()
@@ -533,14 +543,28 @@ internal class OpenCodeV2Adapter(
                     return result(children)
                 }
                 "message" -> if (method == "GET") return messages(id, directory, query, options)
-                "abort" -> return admissions.reserveStop(id, options.isCancelled).run(options::checkCancelled) {
-                    if (backgroundWork.isWaiting(id)) {
-                        val handledShells = cancelJobs()
-                        backgroundWork.shellIDs(id).filterNot { it in handledShells }.forEach { raw("DELETE", scoped("/api/shell/${encode(it)}")) }
-                        backgroundWork.clearSession(id)
+                "abort" -> {
+                    val hold = input.bool("hold") == true
+                    return admissions.reserveStop(id, options.isCancelled).run(options::checkCancelled, whole = hold) {
+                        if (hold || backgroundWork.isWaiting(id)) {
+                            val guard = StopGuard(clock())
+                            stopGuards.entries.removeIf { it.value.until < guard.startedAt }
+                            stopGuards[id] = guard
+                            // The Stop may not have reached the shared file, so only its removal means something.
+                            val shared = isStopped(id)
+                            try {
+                                backgroundJobs.stopSession(id, backgroundWork, backgroundServices::read,
+                                    { data("GET", it) }, { raw("POST", it, Json.obj()) },
+                                    { raw("DELETE", scoped("/api/shell/${encode(it)}")) },
+                                    continued = {
+                                        guard.continuing?.join()
+                                        if (shared && !isStopped(id)) stopGuards.remove(id, guard)
+                                        stopGuards[id] !== guard
+                                    })
+                            } finally { guard.until = clock() + 30_000 }
+                        } else raw("POST", "$endpoint/interrupt?resume=false", Json.obj())
+                        result(true)
                     }
-                    raw("POST", "$endpoint/interrupt?resume=false", Json.obj())
-                    result(true)
                 }
                 "summarize" -> { raw("POST", "$endpoint/compact", Json.obj()); return result(true) }
                 "resume-steering" -> if (method == "POST") {
@@ -555,7 +579,7 @@ internal class OpenCodeV2Adapter(
                     }) {
                         "Cannot resume steering separately while OpenCode has queued prompts. Review and clear the queue in OpenCode, then retry."
                     }
-                    raw("POST", "$endpoint/interrupt?resume=true", Json.obj())
+                    continueWith(id) { raw("POST", "$endpoint/interrupt?resume=true", Json.obj()) }
                     return result(true)
                 }
                 "fork" -> return result(session(data("POST", "$endpoint/fork", Json.obj("before" to input.get("messageID"))).asJsonObject, options))
@@ -635,7 +659,11 @@ internal class OpenCodeV2Adapter(
                 // Captured before waiting for this session's earlier submission.
                 val started = admissions.capture()
                 fun admit(post: () -> JsonElement?): JsonElement? {
-                    val native = { admissions.admit(id, started, options::checkCancelled) { untilDelivered(id, input.str("messageID"), post) } }
+                    val native = {
+                        admissions.admit(id, started, options::checkCancelled) {
+                            continueWith(id) { untilDelivered(id, input.str("messageID"), post) }
+                        }
+                    }
                     return if (options.admitPrompt == null) native() else options.admitPrompt.invoke(native) as JsonElement?
                 }
                 return synchronized(submissionLock(id)) {
@@ -680,7 +708,11 @@ internal class OpenCodeV2Adapter(
                     if (metadata.size() > 0) payload.add("metadata", metadata)
                     if (input.bool("noReply") == true) payload.addProperty("resume", false)
                     if (action == "command") payload.add("name", input.get("command"))
-                    val admitted = admit { raw("POST", "$endpoint/${if (action == "command") "command" else "prompt"}", payload) }
+                    val target = "$endpoint/${if (action == "command") "command" else "prompt"}"
+                    val admitted = admit {
+                        options.checkCancelled()
+                        wire("POST", target, payload, options.copy(unscoped = true, captureNextCursor = false)).data
+                    }
                     if (action in setOf("prompt_async", "command") || input.bool("noReply") == true) return@synchronized result(admitted)
                     raw("POST", "/api/experimental/session/${encode(id)}/wait", Json.obj())
                     val message = objects(data("GET", "$endpoint/message?limit=50&order=desc")).firstOrNull { it.str("type") == "assistant" } ?: error("OpenCode finished without an assistant message")
@@ -710,6 +742,43 @@ internal class OpenCodeV2Adapter(
             return result(true)
         }
         error("OpenCode v2 does not support this Varro operation: $method $route")
+    }
+
+    /** The guard waits for [send], and stays if it fails. A Stop meanwhile has a guard of its own. */
+    private fun <T> continueWith(id: String, send: () -> T): T {
+        val guard = stopGuards[id] ?: return send()
+        val continuing = java.util.concurrent.CompletableFuture<Unit>()
+        guard.continuing = continuing
+        try { return send().also { stopGuards.remove(id, guard) } } finally { continuing.complete(Unit) }
+    }
+
+    /** Late results can wake the agent after the interrupt was acknowledged. Never block SSE,
+     * and discard a queued interrupt if new input or a transport reset overtook it. */
+    private fun guardStop(type: String, id: String, data: JsonObject, created: Long?) {
+        val guard = stopGuards[id] ?: return
+        if (clock() > guard.until) { stopGuards.remove(id, guard); return }
+        if (created != null && created < guard.startedAt) return
+        if (type == "session.inbox.enqueued") {
+            if (varro.host.OpenCodeId.isAutomatic(data.str("inboxID"))) return
+            val item = data.obj("item")
+            if (item.str("type") != "synthetic" || item.obj("payload").obj("metadata").str("source") == "goal")
+                stopGuards.remove(id, guard)
+        } else if (type == "session.execution.started" && guard.interrupts.getAndIncrement() < 5) {
+            fun interrupt() {
+                if (stopGuards[id] !== guard || clock() > guard.until) return
+                // Reading the shared file can itself be overtaken by new input.
+                if (!isStopped(id) || stopGuards[id] !== guard || clock() > guard.until) return
+                runCatching {
+                    wire("POST", "/api/session/${encode(id)}/interrupt?resume=false", Json.obj(),
+                        RequestOptions(unscoped = true, isCancelled = { stopGuards[id] !== guard }))
+                }.onFailure { com.intellij.openapi.diagnostic.logger<OpenCodeV2Adapter>().warn("Could not stop a resumed chat", it) }
+            }
+            // Waiting must not occupy a refresh thread.
+            val task = Runnable { guard.continuing?.thenRun(::interrupt) ?: interrupt() }
+            runCatching { delayGuard(300, task) }.onFailure {
+                com.intellij.openapi.diagnostic.logger<OpenCodeV2Adapter>().warn("Could not schedule a chat interrupt", it)
+            }
+        }
     }
 
     /**
@@ -869,6 +938,8 @@ internal class OpenCodeV2Adapter(
             messages.add(projected)
         }
         while (parents.size > 4096) parents.keys.firstOrNull()?.let(parents::remove)
+        // The page held only the idle record of a failure that the preceding assistant message shows.
+        if (messages.isEmpty() && cursor != null) return messages(id, directory, query + ("before" to cursor), options)
         val ids = messages.map { it.obj("info").str("id") }.toMutableSet()
         inbox.sortedBy { it.obj("time").long("created") ?: 0 }.forEach { item ->
             if (item.str("type") == "synthetic" &&

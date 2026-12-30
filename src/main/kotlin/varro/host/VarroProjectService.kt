@@ -36,6 +36,7 @@ import varro.store.VarroStore
 import varro.store.VarroModelStore
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.CompletableFuture
+import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
@@ -296,6 +297,11 @@ class VarroProjectService(private val project: Project) : Disposable {
             selections.updateMode(child, Json.obj("mode" to mode, "preconfigured" to true), selectionDirectory(child))
         },
         prepareTurn = sessionRules::prepareTurn,
+        onStarted = { id, at -> saveContinuations { continuations.prompted(id, null, at) } },
+        postPrompt = { path, body, directory, check ->
+            check()
+            server.transport.request("POST", path, body, varro.server.RequestOptions(directory = directory, beforePrompt = check))
+        },
     )
 
     private val promptCacheObserver = PromptCacheObserver(sharedPromptCacheLearner, readOpenCodeWarming = {
@@ -310,20 +316,82 @@ class VarroProjectService(private val project: Project) : Disposable {
     }
     private val quotaJournal = varro.store.JsonJournal(java.nio.file.Path.of(
         com.intellij.openapi.application.PathManager.getConfigPath(), "varro", project.locationHash, "quota-continuations.json"))
-    private val projectProxyDelegate = lazy {
+    private val continuationWorker = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { runnable ->
+        Thread(runnable, "varro-continuations").apply { isDaemon = true }
+    }
+    private val pendingHolds = java.util.concurrent.ConcurrentHashMap<String, Long>()
+    private fun openContinuationRoots() = transferRoots().mapNotNull(WorkspacePaths::normalizeIdentity).toSet()
+    private val continuationRoots = AtomicReference(openContinuationRoots())
+    private val continuations: ContinuationPool = ContinuationPool(varro.store.SharedSessionMarks.defaultDirectory(),
+        onHeld = ::holdStoppedSessions, onScheduled = ::scheduledChanged, onStopped = ::stopSchedule)
+    private val projectProxyDelegate: Lazy<RestProxy> = lazy {
         RestProxy(project, server, store, context, hostServices, marks, {}, selections = selections,
-            transfers = transfers, grants = sessionGrants, catalog = sessionCatalog,
+            transfers = transfers, grants = sessionGrants, catalog = sessionCatalog, continuations = continuations,
             titleFallback = titleFallback, setupGuides = setupGuides, promptAdmissions = promptAdmissions)
     }
-    private val quotaContinuations = QuotaContinuations(
-        quotaJournal.read(Json.obj()).arr("entries") ?: JsonArray(),
-        save = { quotaJournal.write(Json.obj("entries" to it)) },
+    private val quotaContinuations: QuotaContinuations = QuotaContinuations(
+        pool = continuations,
+        owns = { directory -> WorkspacePaths.normalizeIdentity(directory) in continuationRoots.get() },
         connected = { (lastStatus.get() as? ServerStatus.Running)?.eventStream == varro.server.EventStreamState.HEALTHY },
         prepare = { entry, cancelled -> projectProxyDelegate.value.prepareQuotaContinuation(entry, cancelled) },
         changed = { broadcast("quota-continuations/sync", it) },
         report = { notify("Scheduled Continue: $it", NotificationType.WARNING) },
         executor = auxiliaryExecutor,
     )
+    private fun scheduledChanged() { quotaContinuations.poolChanged() }
+    private fun stopSchedule(id: String) { quotaContinuations.stopSession(id) }
+
+    private fun holdStoppedSessions(stops: Map<String, Long>) {
+        if (project.isDisposed || stops.isEmpty()) return
+        runCatching { if (queue.pauseSessions(stops)) syncQueue() }
+            .onFailure { log.warn("Could not save paused prompts", it) }
+        runCatching { ralph.stopRunsOf(stops.keys) }.onFailure { log.warn("Could not stop Ralph", it) }
+    }
+
+    private fun saveContinuations(change: () -> Unit) = CompletableFuture.runAsync({
+        runCatching(change).onFailure { log.warn("Could not update automatic continuations", it) }
+    }, continuationWorker)
+
+    private fun stopContinuations(id: String, hold: Boolean, at: Long): CompletableFuture<Void> {
+        val saved = saveContinuations(continuations.beginStop(id, hold, at))
+        quotaContinuations.stopSession(id)
+        if (hold) {
+            pendingHolds[id] = at
+            updateMarks {
+                try { if (pendingHolds[id] == at) holdStoppedSessions(mapOf(id to at)) }
+                finally { pendingHolds.remove(id, at) }
+            }
+        }
+        return saved
+    }
+
+    private fun promptAdmitted(id: String, message: String?, at: Long) {
+        quotaContinuations.suppress(id)
+        saveContinuations {
+            continuations.prompted(id, message, at)
+            quotaContinuations.cancelSession(id)
+        }
+    }
+
+    private fun updateContinuations(event: varro.server.ParsedServerEvent) {
+        val info = event.properties.obj("info")
+        when (event.type) {
+            "session.deleted" -> {
+                val id = info.str("id") ?: event.properties.str("sessionID") ?: return
+                quotaContinuations.stopSession(id)
+                saveContinuations { continuations.forget(id) }
+            }
+            "session.status" -> if (event.properties.obj("status").str("type") in setOf("busy", "retry")) {
+                val id = event.properties.str("sessionID") ?: return
+                if (continuations.scheduled(id) != null) {
+                    quotaContinuations.suppress(id)
+                    saveContinuations { quotaContinuations.cancelSession(id) }
+                }
+            }
+            "message.updated", "session.next.prompt.admitted" ->
+                ContinuationPool.personPrompt(event.type, event.properties, ::promptAdmitted)
+        }
+    }
     private var schedulesDialog: SchedulesDialog? = null
     @Volatile private var inspector: ContextInspectorDialog? = null
 
@@ -368,6 +436,7 @@ class VarroProjectService(private val project: Project) : Disposable {
     fun stopOutdatedService() { outdatedServices.stopFromUser() }
 
     init {
+        server.transport.setStopCheck { id -> !project.isDisposed && continuations.sync() && continuations.stopped(id) }
         server.transport.onSessionObserved = { session, order ->
             setupGuides.observe(server.url(), session)
             sessionGrants.observe(session)
@@ -387,6 +456,16 @@ class VarroProjectService(private val project: Project) : Disposable {
         store.migrateBrowserSessionSelections()
         server.hasHostWork = { ralph.isActive() || queue.hasPending() || queue.messages().size() > 0 }
         store.queuedMessages = queue.messages()
+        var migrated = false
+        continuationWorker.scheduleWithFixedDelay({
+            runCatching {
+                continuations.refresh()
+                if (!migrated) {
+                    continuations.migrate(quotaJournal)
+                    migrated = true
+                }
+            }.onFailure { log.warn("Could not refresh automatic continuations", it) }
+        }, 0, 2, TimeUnit.SECONDS)
         val removeSelectionListener = store.addSelectionListener { selection ->
             when (selection) {
                 VarroStore.SessionSelection.PERMISSION_MODE ->
@@ -431,7 +510,11 @@ class VarroProjectService(private val project: Project) : Disposable {
         // Every callback into this service is wired here, after all properties
         // exist. Passing these to a collaborator's constructor instead would let
         // it fire while this object was still half-built.
-        context.addListener { snapshot -> broadcast("context/update", snapshot) }
+        context.addListener { snapshot ->
+            broadcast("context/update", snapshot)
+            val roots = openContinuationRoots()
+            if (continuationRoots.getAndSet(roots) != roots) auxiliaryExecutor.execute { scheduledChanged() }
+        }
 
         server.onStatus { status ->
             val previous = lastStatus.getAndSet(status)
@@ -444,7 +527,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 hostServices.clearProviderQuotaCache()
             }
             broadcast("server/status", status.toJson())
-            quotaContinuations.wake()
+            auxiliaryExecutor.execute { quotaContinuations.wake() }
             if (previous::class != status::class ||
                 (previous is ServerStatus.Running && status is ServerStatus.Running &&
                     (previous.url != status.url || previous.apiVersion != status.apiVersion))) schedules.statusChanged()
@@ -454,7 +537,11 @@ class VarroProjectService(private val project: Project) : Disposable {
                 ApplicationManager.getApplication().executeOnPooledThread {
                     queue.recover(::readQueuedHistoryPage)
                     syncQueue()
-                    ralph.reattach()
+                    runCatching {
+                        continuations.refresh()
+                        holdStoppedSessions(continuations.held())
+                        if (!project.isDisposed) ralph.reattach()
+                    }.onFailure { log.warn("Could not restore Ralph runs", it) }
                 }
             }
         }
@@ -514,6 +601,9 @@ class VarroProjectService(private val project: Project) : Disposable {
         )
         proxies[host] = RestProxy(project, server, store, context, hostServices, marks, host::post, titleFallback = titleFallback, setupGuides = setupGuides,
             admitQueuedDispatch = { request -> queue.admit(viewId, request) },
+            queuedDispatchCurrent = { session, item, lease ->
+                host.isReady && !pendingHolds.containsKey(session) && queue.mayPost(viewId, session, item, lease)
+            },
             completeQueuedDispatch = { request, success, rejected ->
                 queue.complete(request, success, rejected)
                 syncQueue()
@@ -528,7 +618,9 @@ class VarroProjectService(private val project: Project) : Disposable {
             grants = sessionGrants,
             catalog = sessionCatalog,
             openContextInspector = ::openContextInspector,
-            onPromptRequested = quotaContinuations::cancelSession,
+            continuations = continuations,
+            onPromptAdmitted = ::promptAdmitted,
+            onStopRequested = ::stopContinuations,
             historyChanged = ::historyChanged,
             folders = sessionFolders,
             promptAdmissions = promptAdmissions,
@@ -797,13 +889,7 @@ class VarroProjectService(private val project: Project) : Disposable {
     private fun deliverServerEvent(parsed: varro.server.ParsedServerEvent) {
         if (project.isDisposed) return
         val info = parsed.properties.obj("info")
-        when {
-            parsed.type == "session.status" && parsed.properties.obj("status").str("type") in setOf("busy", "retry") ->
-                parsed.properties.str("sessionID")?.let(quotaContinuations::cancelSession)
-            parsed.type == "message.updated" && info.str("role") == "user" ->
-                info.str("sessionID")?.let(quotaContinuations::cancelSession)
-            parsed.type == "session.deleted" -> (info.str("id") ?: parsed.properties.str("sessionID"))?.let(quotaContinuations::cancelSession)
-        }
+        updateContinuations(parsed)
         val eventDirectory = parsed.workspaceDirectory
         val projectDirectory = project.guessProjectDir()?.path ?: project.basePath
         val payload = JsonObject().apply {
@@ -962,6 +1048,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                     host?.post("pinned-sessions/sync", Json.obj("sessionIds" to pinnedSessionIds()))
                     host?.post("todo-sessions/sync", Json.obj("sessionIds" to todoSessionIds()))
                     updateMarks { marks.refresh(); store.migrateMarks(marks::import) }
+                    saveContinuations { continuations.refresh() }
                     broadcastQueue()
                     host?.post("quota-continuations/sync", quotaContinuations.list())
                     schedulesChanged(schedules.state)
@@ -1211,7 +1298,17 @@ class VarroProjectService(private val project: Project) : Disposable {
                     val sessionId = payload.str("sessionId") ?: return
                     val itemId = payload.str("itemId") ?: return
                     val viewId = host?.viewId ?: return
-                    val lease = queue.claim(viewId, sessionId, itemId, payload.str("mode") == "steer")
+                    val lease = runCatching {
+                        queue.claim(viewId, sessionId, itemId, payload.str("mode") == "steer") {
+                            continuations.sync()
+                            pendingHolds[sessionId]?.let { holdStoppedSessions(mapOf(sessionId to it)) }
+                            check(host.isReady && !isCancelled()) { "Queue owner disconnected" }
+                        }
+                    }.onFailure { log.warn("Could not check held prompts", it) }.getOrNull()
+                    if (isCancelled() || !host.isReady) {
+                        if (lease != null) queue.release(viewId, sessionId, itemId, lease)
+                        return
+                    }
                     host.post(
                         "queued-messages/claim-result",
                         Json.obj(
@@ -2001,6 +2098,7 @@ class VarroProjectService(private val project: Project) : Disposable {
 
     override fun dispose() {
         quotaContinuations.close()
+        continuationWorker.shutdown()
         if (projectProxyDelegate.isInitialized()) projectProxyDelegate.value.dispose()
         closeInspector()
         schedules.close()
@@ -2022,7 +2120,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             "files/pick", "files/drop", "files/drop-content", "pdfs/store", "images/store", "files/search",
             "database/attach", "file/read", "vscode/open", "server/restart/check", "server/setup",
             "permission-mode/update", "session-model/update", "session-plan-state/update",
-            "quota-continuation/update",
+            "quota-continuation/update", "queued-messages/claim",
         )
         const val TOOL_WINDOW_ID = "Varro"
         const val NOTIFICATION_GROUP = "Varro Notifications"

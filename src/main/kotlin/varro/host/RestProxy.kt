@@ -74,7 +74,12 @@ class RestProxy internal constructor(
         { varro.settings.VarroSettings.getInstance().chatAutoRenameUntitledSessions }, store::hideSession),
     private val setupGuides: SessionSetupGuides = SessionSetupGuides(),
     private val openContextInspector: (ContextInspection) -> Unit = { error("Context inspector unavailable") },
-    private val onPromptRequested: (String) -> Unit = {},
+    private val continuations: ContinuationPool? = null,
+    private val onPromptAdmitted: (String, String?, Long) -> Unit = { _, _, _ -> },
+    private val onStopRequested: (String, Boolean, Long) -> java.util.concurrent.Future<*>? = { _, _, _ -> null },
+    private val queuedDispatchCurrent: (String, String, Long) -> Boolean = { _, _, _ -> false },
+    private val now: () -> Long = System::currentTimeMillis,
+    private val waitForClaim: (Long) -> Unit = Thread::sleep,
     private val historyChanged: (Boolean) -> Unit = {},
     private val folders: SessionFolders = SessionFolders.Unavailable,
     /** Shared by every view of the project, so a Stop in one orders the sends of another. */
@@ -98,13 +103,18 @@ class RestProxy internal constructor(
         titleFallback: SessionTitleFallback,
         setupGuides: SessionSetupGuides,
         openContextInspector: (ContextInspection) -> Unit = { error("Context inspector unavailable") },
-        onPromptRequested: (String) -> Unit = {},
+        continuations: ContinuationPool,
+        onPromptAdmitted: (String, String?, Long) -> Unit = { _, _, _ -> },
+        onStopRequested: (String, Boolean, Long) -> java.util.concurrent.Future<*>? = { _, _, _ -> null },
+        queuedDispatchCurrent: (String, String, Long) -> Boolean = { _, _, _ -> false },
         historyChanged: (Boolean) -> Unit = {},
         folders: SessionFolders = SessionFolders.Unavailable,
         promptAdmissions: PromptAdmissions = PromptAdmissions(),
     ) : this(ServerBackend(server), ProjectWorkspace(project, context), store, services, marks, postResponse, admitQueuedDispatch,
         completeQueuedDispatch, selections, isPermissionAutomationLeaseCurrent, transfers, grants, catalog,
-        titleFallback = titleFallback, setupGuides = setupGuides, openContextInspector = openContextInspector, onPromptRequested = onPromptRequested,
+        titleFallback = titleFallback, setupGuides = setupGuides, openContextInspector = openContextInspector, onPromptAdmitted = onPromptAdmitted,
+        queuedDispatchCurrent = queuedDispatchCurrent,
+        continuations = continuations, onStopRequested = onStopRequested,
         historyChanged = historyChanged, folders = folders, promptAdmissions = promptAdmissions)
 
     /** The OpenCode server as the proxy uses it. Tests supply a recording fake. */
@@ -276,7 +286,12 @@ class RestProxy internal constructor(
     private val activeRequests = RequestTasks()
     private val disposed = AtomicBoolean(false)
     private val trash = SessionTrash(store, request = { method, path, body, directory ->
-        backend.request(method, path, body, RequestOptions(directory = directory)).data
+        val options = RequestOptions(directory = directory)
+        fun dispatch() = backend.request(method, path, body, options).data
+        if (method == "POST" && path.endsWith("/abort")) {
+            val id = requireNotNull(ApiRoutes.parse(method, path)).segments[1]
+            stopSession(id, StopRequest(promptAdmissions.reserveStop(id), now()), true, options, ::dispatch)
+        } else dispatch()
     }, journal = varro.store.JsonJournal(workspace.trashJournal()), legacyUnarchive = { backend.apiVersion == 1 }, marks = marks, inScope = ::isInHistory)
 
     /** Whether the open roots or the selected history scope cover [session]'s folder. */
@@ -332,15 +347,21 @@ class RestProxy internal constructor(
             return
         }
         val session = if (method == "POST") ApiRoutes.parse(method, path)?.segments?.takeIf { it.size == 3 && it[0] == "session" } else null
-        var stop: PromptAdmissions.Reservation? = null
+        val requestedAt = now()
+        var stop: StopRequest? = null
         val send = session?.takeIf { it[2] in PROMPT_ACTIONS }?.let {
-            Send(it[1], preparing[payload.obj("body").str("messageID").orEmpty()] ?: promptAdmissions.capture())
+            val message = payload.obj("body").str("messageID")
+            Send(it[1], preparing[message.orEmpty()] ?: promptAdmissions.capture(), requestedAt,
+                message?.takeIf { id -> continuations?.isClaimed(id) == true },
+                payload.obj("queuedMessageDispatch"), payload.bool("interruptedRecovery") == true)
         }
         try {
             activeRequests.submit(payload.text("cancelKey"), executor, admit = { ticket ->
-                if (session?.get(2) == "abort") stop = promptAdmissions.reserveStop(session[1], ticket::isCancelled)
-                stop
-            }) { ticket -> handleRequest(payload, ticket, send, stop) }
+                if (session?.get(2) == "abort") stop = StopRequest(promptAdmissions.reserveStop(session[1], ticket::isCancelled), requestedAt)
+                stop?.reservation
+            }) { ticket ->
+                handleRequest(payload, ticket, send, stop, session?.takeIf { it[2] == "resume-steering" }?.get(1), requestedAt)
+            }
         } catch (failure: Exception) {
             respond(id, error = failure.message ?: "Request could not be scheduled")
         }
@@ -349,7 +370,11 @@ class RestProxy internal constructor(
     fun handleRequest(payload: JsonObject) = submitRequest(payload, java.util.concurrent.Executor { it.run() })
 
     /** A prompt or command, with the point its view started preparing it. */
-    private class Send(val sessionId: String, val started: Long)
+    private class Send(val sessionId: String, val started: Long, val requestedAt: Long,
+        val retry: String?, val queue: JsonObject?, val recovery: Boolean) {
+        val automatic get() = retry != null || queue != null || recovery
+    }
+    private class StopRequest(val reservation: PromptAdmissions.Reservation, val requestedAt: Long)
     private val preparing = ConcurrentHashMap<String, Long>()
 
     /** A view reports a send before its first wait, so a Stop during preparation withholds it. */
@@ -361,7 +386,8 @@ class RestProxy internal constructor(
     /** The reloaded page has none of the sends its predecessor was preparing. */
     fun forgetPreparingPrompts() = preparing.clear()
 
-    private fun handleRequest(payload: JsonObject, ticket: RequestTasks.Ticket, send: Send?, stop: PromptAdmissions.Reservation?) {
+    private fun handleRequest(payload: JsonObject, ticket: RequestTasks.Ticket, send: Send?, stop: StopRequest?,
+        resume: String?, requestedAt: Long) {
         val id = payload.int("id") ?: return
         val method = payload.str("method")?.uppercase() ?: return
         val path = payload.str("path") ?: return
@@ -419,12 +445,13 @@ class RestProxy internal constructor(
             val data = if (path.startsWith(ApiRoutes.NAMESPACE)) {
                 handleVarroRequest(method, forwardedPath, payload.get("body"), transferDirectory, cancelled)
             } else {
-                forward(method, forwardedPath, payload.get("body"), payload.obj("queuedMessageDispatch") != null, transferDirectory, send, stop) {
+                forward(method, forwardedPath, payload.get("body"), transferDirectory, send, stop) {
                     checkPermissionLease()
                     cancelled()
                 }
             }
             success = true
+            if (resume != null && data == Json.toElement(true)) onPromptAdmitted(resume, null, requestedAt)
             if (admitted) completeQueuedDispatch(payload, true, false)
             if (!cancelled()) respond(id, data = data)
         } catch (failure: Exception) {
@@ -489,9 +516,9 @@ class RestProxy internal constructor(
 
     // --- OpenCode forwarding --------------------------------------------------
 
-    private fun forward(method: String, path: String, body: JsonElement?, queuedDispatch: Boolean = false, transferDirectory: String? = null,
-        send: Send? = null, stop: PromptAdmissions.Reservation? = null, isCancelled: () -> Boolean = { false }): JsonElement? {
-        return try { forwardRequest(method, path, body, queuedDispatch, transferDirectory, send, stop, isCancelled) }
+    private fun forward(method: String, path: String, body: JsonElement?, transferDirectory: String?,
+        send: Send?, stop: StopRequest?, isCancelled: () -> Boolean): JsonElement? {
+        return try { forwardRequest(method, path, body, transferDirectory, send, stop, isCancelled) }
         catch (failure: StoppedBeforeAdmissionException) { throw failure }
         catch (failure: Exception) {
             val directory = transferDirectory ?: ApiRoutes.parse(method, path)?.query?.get("directory")?.firstOrNull() ?: backend.workspaceDirectory().orEmpty()
@@ -499,8 +526,8 @@ class RestProxy internal constructor(
         }
     }
 
-    private fun forwardRequest(method: String, path: String, body: JsonElement?, queuedDispatch: Boolean, transferDirectory: String?,
-        send: Send?, stop: PromptAdmissions.Reservation?, isCancelled: () -> Boolean): JsonElement? {
+    private fun forwardRequest(method: String, path: String, body: JsonElement?, transferDirectory: String?,
+        send: Send?, stop: StopRequest?, isCancelled: () -> Boolean): JsonElement? {
         val request = ApiRoutes.parse(method, path)
         require(!(method == "POST" && request?.segments?.firstOrNull() == "question" &&
             body.asObjectOrNull().str("kind") == "native-form" && backend.apiVersion != 2)) { "Native forms require OpenCode V2" }
@@ -591,7 +618,6 @@ class RestProxy internal constructor(
         val options = RequestOptions(isCancelled = isCancelled, directory = sessionDirectory)
         send?.let { promptAdmissions.check(it.sessionId, it.started, options::checkCancelled) }
         val outgoing = if (method == "POST" && sessionId != null && request.segments.size == 3 && request.segments[2] in PROMPT_ACTIONS) {
-            onPromptRequested(sessionId)
             val directory = transferDirectory ?: request.query["directory"]?.firstOrNull() ?: sessionDirectory ?: backend.workspaceDirectory()
             selections.rules.prepareTurn(sessionId, directory)
             withPromptGuidance(body, sessionId, directory)
@@ -602,17 +628,35 @@ class RestProxy internal constructor(
             titleFallback.onExplicitRename(sessionId)
         }
         fun dispatch(scoped: RequestOptions = options) = backend.request(method, path, outgoing, scoped).data
-        fun <T> admit(send: Send, post: () -> T): T = promptAdmissions.admit(send.sessionId, send.started, options::checkCancelled) {
-            // The interrupt barrier can outlive the request and its permission lease.
+        fun beforePrompt(send: Send) {
+            if (send.automatic) {
+                val pool = checkNotNull(continuations)
+                val id = send.sessionId
+                if (send.retry != null && !pool.mayContinue(id, send.retry)) throw StoppedBeforeAdmissionException()
+                if (send.recovery && !pool.mayStart(id)) throw StoppedBeforeAdmissionException()
+                send.queue?.let { queue ->
+                    // A person wrote it, so an unreadable file alone does not block it, as in VS Code.
+                    pool.sync()
+                    if (!queuedDispatchCurrent(id, queue.str("itemId")!!, queue.long("lease")!!)) throw StoppedBeforeAdmissionException()
+                }
+            }
             options.checkCancelled()
-            post()
+        }
+        fun <T> admit(send: Send, post: () -> T): T {
+            val response = promptAdmissions.admit(send.sessionId, send.started, options::checkCancelled, post)
+            // The adapter has released its own barrier. A follow-up interrupt cannot wait on itself.
+            if (send.automatic) interruptIfStopped(send.sessionId, send.requestedAt,
+                transferDirectory ?: request?.query?.get("directory")?.firstOrNull() ?: sessionDirectory)
+            if (send.retry == null && !send.recovery)
+                onPromptAdmitted(send.sessionId, body.asObjectOrNull().str("messageID"), send.requestedAt)
+            return response
         }
         val result = when {
-            stop != null -> stop.run(options::checkCancelled) { dispatch() }
+            stop != null -> stopSession(requireNotNull(sessionId), stop, body.asObjectOrNull().bool("hold") == true, options) { dispatch() }
             send == null -> dispatch()
             // V2 session setup and `/wait` must not hold an interrupt; only its admission POST is ordered.
-            backend.apiVersion == 2 -> dispatch(options.copy(admitPrompt = { post -> admit(send, post) }))
-            else -> admit(send) { dispatch() }
+            backend.apiVersion == 2 -> dispatch(options.copy(admitPrompt = { post -> admit(send, post) }, beforePrompt = { beforePrompt(send) }))
+            else -> admit(send) { dispatch(options.copy(beforePrompt = { beforePrompt(send) })) }
         }
         if (method == "GET" && request?.pathname == "/mcp") {
             // Only a host-owned editor connection can mark a tool as eligible for automatic lookup.
@@ -638,6 +682,27 @@ class RestProxy internal constructor(
         return result
     }
 
+    private fun <T> stopSession(id: String, stop: StopRequest, hold: Boolean, options: RequestOptions, dispatch: () -> T): T {
+        val deadline = System.nanoTime() + 250_000_000L
+        val saved = runCatching { onStopRequested(id, hold, stop.requestedAt) }
+            .onFailure { log.warn("Could not share Stop", it) }.getOrNull()
+        return stop.reservation.run(options::checkCancelled, whole = hold) {
+            try { saved?.get(maxOf(0, deadline - System.nanoTime()), java.util.concurrent.TimeUnit.NANOSECONDS) }
+            catch (_: java.util.concurrent.TimeoutException) { /* Keep writing in the background. */ }
+            catch (failure: Exception) { log.warn("Could not share Stop", failure) }
+            dispatch()
+        }
+    }
+
+    private fun interruptIfStopped(id: String, since: Long, directory: String?) {
+        // The prompt was accepted. Failure to confirm a follow-up interrupt must never replay it.
+        try {
+            val stop = continuations?.stopSince(id, since) ?: return
+            backend.request("POST", "/session/${encode(id)}/abort", if (stop.hold) Json.obj("hold" to true) else null,
+                RequestOptions(directory = directory))
+        } catch (failure: Exception) { log.warn("Could not check or interrupt an automatic prompt", failure) }
+    }
+
     /** Keeps a V1 approval from overriding the user's deny rules in this and other sessions of the project. */
     private fun limitApproval(path: String, body: JsonElement?, options: RequestOptions): JsonElement? {
         if (backend.apiVersion != 1) return body
@@ -648,7 +713,7 @@ class RestProxy internal constructor(
 
     private fun withPromptGuidance(body: JsonElement?, id: String, directory: String?): JsonElement? {
         val processGuidance = if (backend.apiVersion == 2)
-            """A background shell result with state="cancelled" and the message "Cancelled" means the process was stopped intentionally. Older servers may report a manual stop as Shell.NotFoundError. In either case, do not investigate, restart, or replace the process unless the user asks. Continue unrelated work."""
+            """A background shell result with state="cancelled" and the message "Cancelled" means the process was stopped intentionally. Older servers may report a manual stop as Shell.NotFoundError. In either case, do not investigate, restart, or replace the process unless the user asks. Continue unrelated work. A command that ended with a signal, or with exit code 137 or 143, was killed from outside unless you stopped it yourself. Someone or the system may have stopped it on purpose, for example because the machine was overloaded. It is not a test or build failure. You may run it once more, with less load if possible. If it is killed again, do not run it or a variant of it in any form, including through a subagent. Stop, report what was killed, and ask the user how to proceed."""
         else ""
         return CitationPaths.withGuidance(body, directory, rejectionGuidance(), processGuidance,
             setupGuides.prompt(backend.url(), id, directory, services::globalConfigDirectory))
@@ -656,6 +721,7 @@ class RestProxy internal constructor(
 
     /** Read-only checks return a single-use send, after QuotaContinuations durably consumes the entry. */
     internal fun prepareQuotaContinuation(entry: JsonObject, cancelled: () -> Boolean): (() -> Unit)? {
+        val started = promptAdmissions.capture()
         val value = QuotaContinuations.parse(entry) ?: error("Invalid scheduled Continue")
         val id = value.str("sessionId")!!
         val directory = value.str("directory") ?: return null
@@ -663,8 +729,9 @@ class RestProxy internal constructor(
         val agent = value.str("agent")!!
         requestDirectories.require(id, directory)
         val key = backend.requestGeneration() to backend.url()
+        fun disconnected() = disposed.get() || !backend.isRunning() || key != (backend.requestGeneration() to backend.url())
         val options = RequestOptions(directory = directory, timeoutMs = 15_000, maxResponseBytes = 2 * 1024 * 1024,
-            isCancelled = { cancelled() || disposed.get() || !backend.isRunning() || key != (backend.requestGeneration() to backend.url()) })
+            isCancelled = { cancelled() || disconnected() })
         fun read(path: String) = backend.request("GET", path, options = options).data
         val path = "/session/${encode(id)}"
         val session = read(path).asObjectOrNull() ?: return null
@@ -677,7 +744,7 @@ class RestProxy internal constructor(
         for ((selected, providerKey, modelKey) in listOf(Triple(native, "providerID", "modelID"), Triple(stored, "provider", "model"))) {
             if (selected != null && (selected.str(providerKey) != model.str("providerID") ||
                 selected.str(modelKey) != model.str("modelID") ||
-                selected.str("variant").orEmpty() != model.str("variant").orEmpty())) return null
+                !ModelVariant.same(model.str("modelID"), selected, model))) return null
         }
         if (listOfNotNull(session.str("agent"), saved.str("agent")).any { it != agent }) return null
         val statuses = read("/session/status").asObjectOrNull() ?: error("Cannot verify idle sessions")
@@ -704,7 +771,7 @@ class RestProxy internal constructor(
             listOf("agent" to agent, "providerID" to model.str("providerID"), "modelID" to model.str("modelID")).any { (field, expected) ->
                 info.str(field)?.let { it != expected } == true
             } || !(error.int("statusCode") == 429 || QuotaContinuations.exhausted(error.str("message").orEmpty()))) return null
-        val body = Json.obj("messageID" to "msg_${java.util.UUID.randomUUID().toString().replace("-", "")}",
+        val body = Json.obj("messageID" to OpenCodeId.automaticMessage(),
             "agent" to agent, "model" to Json.obj("providerID" to model.str("providerID"), "modelID" to model.str("modelID")),
             "parts" to listOf(Json.obj("type" to "text", "text" to "Continue"))).apply {
             model.str("variant")?.let { addProperty("variant", it) }
@@ -717,8 +784,22 @@ class RestProxy internal constructor(
                 selections.rules.prepareTurn(id, directory)
                 options.checkCancelled()
                 val outgoing = withPromptGuidance(body, id, directory)
-                backend.request("POST", "$path/prompt_async", outgoing, options.copy(timeoutMs = 35_000,
-                    deadlineNanos = null))
+                val posting = AtomicBoolean(false)
+                fun beforePrompt() {
+                    if (continuations?.mayStart(id) != true) throw StoppedBeforeAdmissionException()
+                    options.checkCancelled()
+                    // Once posted, observe the response even if Stop cancels the preparation token.
+                    posting.set(true)
+                }
+                val send = options.copy(timeoutMs = 35_000, deadlineNanos = null, beforePrompt = ::beforePrompt,
+                    isCancelled = { disconnected() || (!posting.get() && cancelled()) })
+                if (backend.apiVersion == 2) {
+                    backend.request("POST", "$path/prompt_async", outgoing, send.copy(
+                        admitPrompt = { post -> promptAdmissions.admit(id, started, options::checkCancelled, post) }))
+                } else promptAdmissions.admit(id, started, options::checkCancelled) {
+                    backend.request("POST", "$path/prompt_async", outgoing, send)
+                }
+                interruptIfStopped(id, 0, directory)
             }
         }
     }
@@ -1220,7 +1301,7 @@ class RestProxy internal constructor(
         val sessionId = ApiRoutes.varroSessionId(request.pathname)
             ?: throw IllegalArgumentException("Malformed session endpoint")
         val action = request.segments.last()
-        if (action in setOf("permission-mode", "rename-if-untitled", "delete")) transfers?.checkWritable(sessionId)
+        if (action in setOf("permission-mode", "rename-if-untitled", "delete", "retry")) transfers?.checkWritable(sessionId)
 
         return when (action) {
             "location" -> locations.location(sessionId, directory, transfers?.get(sessionId), store.sessionHistoryScope,
@@ -1279,6 +1360,8 @@ class RestProxy internal constructor(
                 Json.array(marks.setTodo(sessionId, todo))
             }
 
+            "retry" -> retry(sessionId, body.asObjectOrNull(), directory, isCancelled)
+
             "reorder-pin" -> {
                 // The client sends the session this one was dropped onto; the move
                 // is "put source where target currently is".
@@ -1302,6 +1385,54 @@ class RestProxy internal constructor(
 
             else -> throw IllegalArgumentException("Unsupported session action: $action")
         }
+    }
+
+    private fun retry(id: String, body: JsonObject?, directory: String?, cancelled: () -> Boolean): JsonElement {
+        val pool = checkNotNull(continuations) { "Automatic retries unavailable" }
+        val claim = body.str("claim")
+        val reserved = body.str("failed")
+        val unsent = body.str("unsent")
+        require(ContinuationPool.valid(id) && (body?.has("claim") != true || ContinuationPool.valid(claim)) &&
+            (body?.has("failed") == true) == (claim != null) && (claim == null || ContinuationPool.valid(reserved)) &&
+            (body?.has("unsent") != true || ContinuationPool.valid(unsent)) && (claim == null || unsent == null)) {
+            "Invalid retry request"
+        }
+        require(id !in store.hiddenSessionIds && !trash.isHidden(id)) { "404 Session not found" }
+        val generation = backend.requestGeneration()
+        val options = RequestOptions(directory = directory ?: sessionScope(id), isCancelled = {
+            check(generation == backend.requestGeneration()) { "Connection changed while reserving retry" }
+            cancelled()
+        })
+        val path = "/session/${encode(id)}"
+        val session = backend.request("GET", path, options = options).data.asObjectOrNull()
+        val canonical = session.text("directory")
+        require(session.str("id") == id && canonical != null && !InternalHelperSessions.isHidden(session!!) &&
+            (directory == null || WorkspacePaths.isSame(directory, canonical)) &&
+            (authorizedGrant(id, canonical) || FileReferences.authorizeDirectory(id, canonical, workspaceRoots(),
+                store.sessionHistoryScope, { session }, { root ->
+                    SessionCatalog.currentProject({ url, dir ->
+                        backend.request("GET", url, options = options.copy(directory = dir)).data
+                    }, root)
+                }))) { "404 Session not found" }
+        // Views may have missed the failure or may not even have loaded this transcript.
+        fun latest(): String? {
+            val messages = backend.request("GET", "$path/message?limit=1", options = options.copy(directory = canonical)).data
+            options.checkCancelled()
+            val info = messages.asArrayOrNull()?.lastOrNull().asObjectOrNull().obj("info")
+            if (info.str("role") == "assistant" && info.str("finish") == "stop" && !info.hasNonNull("error")) return null
+            return info.str("id")?.takeIf(ContinuationPool::valid)
+        }
+        val failed = latest()
+        if (claim == null) return if (failed == null) Json.obj("state" to "exhausted") else pool.reserveRetry(id, failed, unsent, now())
+        if (failed == null || failed != reserved) return Json.toElement(false)
+        if (!pool.sync()) return Json.toElement(false)
+        val early = (pool.retryAt(id, failed) ?: return Json.toElement(false)) - now()
+        if (early > 0) {
+            waitForClaim(minOf(early, 20_000L))
+            options.checkCancelled()
+            if (latest() != failed) return Json.toElement(false)
+        }
+        return Json.toElement(pool.claimRetry(id, failed, claim, now()))
     }
 
     // --- Recycle bin ----------------------------------------------------------

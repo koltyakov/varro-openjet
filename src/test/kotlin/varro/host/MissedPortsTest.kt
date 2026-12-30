@@ -150,9 +150,17 @@ class MissedPortsTest {
         val sessions = linkedMapOf("root" to Json.obj("id" to "root", "directory" to "/workspace", "time" to JsonObject()),
             "child" to Json.obj("id" to "child", "parentID" to "root", "directory" to "/workspace", "time" to Json.obj("archived" to 50)))
         val deleted = mutableListOf<String>()
+        val interrupted = mutableListOf<String>()
         val trash = SessionTrash(store, { method, path, body, _ ->
             val id = path.split('/')[2]
             when {
+                path == "/session/status" -> Json.obj("root" to Json.obj("type" to "busy"), "child" to Json.obj("type" to "retry"),
+                    "other" to Json.obj("type" to "busy"))
+                path.endsWith("/abort") -> {
+                    assertEquals(Json.obj("hold" to true), body)
+                    interrupted.add(id)
+                    Json.toElement(true)
+                }
                 method == "DELETE" -> { deleted.add(id); Json.toElement(true) }
                 path.endsWith("/children") -> Json.array(if (id == "root") listOf(sessions["child"]) else emptyList())
                 method == "PATCH" -> sessions[id]!!.apply { add("time", body.asObjectOrNull().obj("time")) }.deepCopy()
@@ -160,6 +168,7 @@ class MissedPortsTest {
             }
         }, { 1000 })
         trash.recycle("root", "/workspace")
+        assertEquals(listOf("root", "child"), interrupted)
         assertTrue(trash.isHidden("root"))
         assertTrue(trash.isHidden("child"))
         assertFalse(trash.isHidden("other"))
@@ -258,6 +267,7 @@ class MissedPortsTest {
             val trash = SessionTrash(VarroStore(), { method, path, body, _ ->
                 val id = path.split('/')[2]
                 when {
+                    path == "/session/status" -> Json.obj()
                     path.endsWith("/children") -> {
                         if (change == "offline" && clock > 100 && id == "child") error("503 offline")
                         Json.array(records.values.filter { it.str("parentID") == id })
@@ -425,6 +435,36 @@ class MissedPortsTest {
 
     private fun config() = Json.obj("managerSessionId" to "manager", "workspaceDirectory" to "/workspace",
         "planDocPath" to "plan.md", "iterations" to 1, "promptTemplate" to "Implement {{planContent}}", "permissionMode" to "full")
+
+    @Test fun `Ralph start and resume clear the manager Stop and cancellation wins during native setup`() {
+        val pool = ContinuationPool(temporary.root.toPath())
+        val idle = java.util.concurrent.LinkedBlockingQueue<String>()
+        val starts = mutableListOf<String>()
+        val posts = AtomicInteger()
+        lateinit var runner: RalphRunner
+        runner = RalphRunner(JsonObject(), "/workspace", {}, { state ->
+            if (state.arr("activeIds")!!.isEmpty && state.obj("runs").obj("manager").str("status") == "stopped") idle.add("done")
+        }, { _, path, _, _ ->
+            if (path == "/session") Json.obj("id" to "child") else JsonArray()
+        }, { _, _ -> "- [ ] Work" }, onStarted = { id, at ->
+            starts.add(id)
+            pool.prompted(id, null, at)
+        }, postPrompt = { _, _, _, check ->
+            runner.stopRunsOf(setOf("manager"))
+            check()
+            posts.incrementAndGet()
+        })
+        try {
+            for (action in listOf("start", "resume")) {
+                pool.stop("manager", true, 1)
+                runner.handle("ralph/$action", Json.obj("managerSessionId" to "manager", "config" to config()))
+                assertEquals("done", idle.poll(5, TimeUnit.SECONDS))
+                assertFalse(pool.stopped("manager"))
+            }
+            assertEquals(listOf("manager", "manager"), starts)
+            assertEquals(0, posts.get())
+        } finally { runner.close() }
+    }
 
     @Test fun `Ralph executes primary verification and repair with durable prompt ids`() {
         val saved = AtomicReference(JsonObject())

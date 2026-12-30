@@ -21,6 +21,11 @@ class RalphRunner(
     private val prepareTurn: (sessionId: String, directory: String) -> Unit = { _, _ -> },
     private val pollMs: Long = 1000,
     private val timeoutMs: Long = 30 * 60 * 1000,
+    private val onStarted: (String, Long) -> Unit = { _, _ -> },
+    private val postPrompt: (String, JsonObject, String, () -> Unit) -> Unit = { path, body, directory, check ->
+        check()
+        request("POST", path, body, directory)
+    },
 ) : AutoCloseable {
     private val runs = initial.deepCopy()
     private val active = ConcurrentHashMap<String, AtomicBoolean>()
@@ -44,6 +49,7 @@ class RalphRunner(
 
     @Synchronized fun handle(type: String, payload: JsonObject?) {
         if (closed) return
+        val requestedAt = System.currentTimeMillis()
         val id = payload.text("managerSessionId")
         when (type) {
             "ralph/start" -> {
@@ -60,6 +66,7 @@ class RalphRunner(
                 runs.add(managerId, Json.obj("config" to config, "status" to "running", "currentIteration" to 0,
                     "iterations" to JsonArray(), "updatedAt" to System.currentTimeMillis()))
                 save()
+                onStarted(managerId, requestedAt)
                 launch(managerId)
             }
             "ralph/pause", "ralph/stop" -> id?.let { cancel(it, type == "ralph/pause") }
@@ -78,6 +85,7 @@ class RalphRunner(
                 run.remove("note")
                 run.addProperty("status", "running")
                 save()
+                onStarted(it, requestedAt)
                 launch(it)
             }
             "ralph/update-model" -> id?.let {
@@ -97,6 +105,18 @@ class RalphRunner(
             }
         }
         publish(snapshot())
+    }
+
+    @Synchronized fun stopRunsOf(ids: Set<String>) {
+        if (closed) return
+        for ((manager, value) in runs.entrySet()) {
+            val run = value.asJsonObject
+            if (run.str("status") !in setOf("running", "paused")) continue
+            if (manager in ids || run.arr("iterations")?.any {
+                    val iteration = it.asObjectOrNull()
+                    iteration.str("childSessionId") in ids || iteration.arr("repairSessionIds")?.strings()?.any(ids::contains) == true
+                } == true) cancel(manager, false)
+        }
     }
 
     @Synchronized fun reattach() {
@@ -223,7 +243,10 @@ class RalphRunner(
     private fun turn(id: String, child: String, iteration: JsonObject, prompt: String, cancelled: AtomicBoolean): JsonArray {
         check(cancelled)
         val existing = iteration.text("promptId")
-        if (existing == null) prepareTurn(child, directory(id))
+        if (existing == null) {
+            prepareTurn(child, directory(id))
+            check(cancelled)
+        }
         val promptId = existing ?: "msg_${java.util.UUID.randomUUID().toString().replace("-", "")}".also {
             iteration.addProperty("promptId", it)
             iteration.addProperty("promptStartedAt", System.currentTimeMillis())
@@ -233,9 +256,9 @@ class RalphRunner(
             check(cancelled)
             val config = config(id)
             val model = config.obj("model")
-            call(id, "POST", "/session/$child/prompt_async", Json.obj("messageID" to promptId,
+            postPrompt("/session/$child/prompt_async", Json.obj("messageID" to promptId,
                 "model" to model, "variant" to model.str("variant"), "agent" to config.str("agent"),
-                "parts" to Json.array(listOf(Json.obj("type" to "text", "text" to prompt)))))
+                "parts" to Json.array(listOf(Json.obj("type" to "text", "text" to prompt)))), directory(id)) { check(cancelled) }
         }
         val deadline = (iteration.long("promptStartedAt") ?: System.currentTimeMillis()) + timeoutMs
         while (System.currentTimeMillis() < deadline) {

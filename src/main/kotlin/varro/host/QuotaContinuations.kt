@@ -10,8 +10,8 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 /** Consume a durable opt-in before sending. An ambiguous send is never retried. */
 internal class QuotaContinuations(
-    initial: JsonArray,
-    private val save: (JsonArray) -> Unit,
+    private val pool: ContinuationPool,
+    private val owns: (String) -> Boolean,
     private val connected: () -> Boolean,
     private val prepare: (JsonObject, () -> Boolean) -> (() -> Unit)?,
     private val changed: (JsonArray) -> Unit,
@@ -19,53 +19,92 @@ internal class QuotaContinuations(
     private val executor: ScheduledExecutorService,
     private val now: () -> Long = System::currentTimeMillis,
 ) : AutoCloseable {
-    private var entries = initial.mapNotNull { parse(it.asObjectOrNull())?.takeIf { row -> row.long("resetAt") != null } }
-    private val checking = mutableMapOf<String, AtomicBoolean>()
-    private val cancelled = mutableSetOf<String>()
-    private val retryAt = mutableMapOf<String, Long>()
+    private data class Key(val session: String, val message: String)
+    private fun key(entry: JsonObject) = Key(entry.str("sessionId")!!, entry.str("messageId")!!)
+    private fun local(entry: JsonObject) = owns(entry.str("directory")!!)
+    private val checking = mutableMapOf<Key, AtomicBoolean>()
+    private val taking = mutableSetOf<Key>()
+    private val cancelled = mutableSetOf<Key>()
+    private val retryAt = mutableMapOf<Key, Long>()
+    private val failedPreparations = mutableMapOf<Key, Int>()
     private var timer: ScheduledFuture<*>? = null
     @Volatile private var closed = false
 
-    @Synchronized fun list() = Json.array(entries.map { it.deepCopy() })
+    fun list() = Json.array(pool.scheduled().filter(::local).map { it.deepCopy() })
 
-    @Synchronized fun update(value: JsonObject) {
-        val update = parse(value) ?: error("Invalid scheduled Continue")
-        val id = update.str("sessionId")!!
-        val current = entries.firstOrNull { it.str("sessionId") == id }
-        if (update.long("resetAt") == null) {
-            if (current?.str("messageId") != update.str("messageId")) return
-            cancelled.add(id)
-            checking[id]?.set(true)
-        } else {
-            if (current != null || closed) return
-            require(update.long("resetAt")!! > now()) { "The quota reset time has already passed." }
-            cancelled.remove(id)
+    fun poolChanged() {
+        val waiting = pool.scheduled().mapTo(mutableSetOf(), ::key)
+        synchronized(this) {
+            if (closed) return
+            checking.forEach { (key, token) -> if (key !in waiting && key !in taking) token.set(true) }
+            retryAt.keys.retainAll(waiting)
+            failedPreparations.keys.retainAll(waiting)
+            cancelled.retainAll(waiting)
         }
-        persist(entries.filter { it !== current } + if (update.long("resetAt") == null) emptyList() else listOf(update))
+        changed(list())
         wake()
     }
 
-    @Synchronized fun cancelSession(id: String) {
-        if (id !in checking && entries.none { it.str("sessionId") == id }) return
-        checking[id]?.set(true)
-        cancelled.add(id)
-        val entry = entries.firstOrNull { it.str("sessionId") == id } ?: return
-        runCatching { persist(entries.filter { it !== entry }) }.onFailure { report(it.message ?: "Could not save cancellation") }
+    // Never hold the scheduler monitor across file I/O. Stop and disposal must be able to flag
+    // preparation immediately even when another application owns the file lock.
+    fun update(value: JsonObject) {
+        val update = parse(value) ?: error("Invalid scheduled Continue")
+        val key = key(update)
+        if (update.long("resetAt") == null) {
+            synchronized(this) { checking[key]?.set(true) }
+            pool.refresh()
+            val current = pool.scheduled(key.session) ?: return
+            if (key(current) != key || !local(current)) return
+            cancel(current)
+        } else {
+            if (closed || pool.scheduled(key.session) != null) return
+            require(local(update)) { "The session directory is not open." }
+            require(update.long("resetAt")!! > now()) { "The quota reset time has already passed." }
+            synchronized(this) { cancelled.remove(key) }
+            pool.schedule(update)
+        }
         wake()
     }
 
-    @Synchronized fun selectionChanged(id: String, model: JsonObject? = null, agent: String? = null) {
-        val entry = entries.firstOrNull { it.str("sessionId") == id } ?: return
+    @Synchronized fun suppress(id: String) {
+        val entry = pool.scheduled(id)?.takeIf(::local) ?: return
+        val key = key(entry)
+        cancelled.add(key)
+        checking[key]?.set(true)
+    }
+
+    /** Unlike ordinary activity, Stop also cancels an admission already taken out of the pool. */
+    @Synchronized fun stopSession(id: String) {
+        suppress(id)
+        checking.forEach { (key, token) -> if (key.session == id) token.set(true) }
+    }
+
+    private fun cancel(entry: JsonObject) {
+        val key = key(entry)
+        synchronized(this) { cancelled.add(key); checking[key]?.set(true) }
+        pool.take(key.session, key.message, entry.long("resetAt"))
+        // Leave suppression in place only on failure. Another host may schedule this error again.
+        synchronized(this) { cancelled.remove(key); retryAt.remove(key); failedPreparations.remove(key) }
+    }
+
+    fun cancelSession(id: String) {
+        val entry = pool.scheduled(id)?.takeIf(::local) ?: return
+        runCatching { cancel(entry) }.onFailure { report(it.message ?: "Could not save cancellation") }
+        wake()
+    }
+
+    fun selectionChanged(id: String, model: JsonObject? = null, agent: String? = null) {
+        val entry = pool.scheduled(id)?.takeIf(::local) ?: return
         if ((model != null && model != entry.obj("model")) || (agent != null && agent != entry.str("agent"))) cancelSession(id)
     }
 
-    private fun dueAt(entry: JsonObject) = maxOf(entry.long("resetAt")!!, retryAt[entry.str("sessionId")] ?: 0L)
+    private fun dueAt(entry: JsonObject) = maxOf(entry.long("resetAt")!!, retryAt[key(entry)] ?: 0L)
+    private fun waiting() = pool.scheduled().filter { key(it) !in checking && key(it) !in cancelled && local(it) }
 
     @Synchronized fun wake() {
         timer?.cancel(false)
         if (closed || !connected()) return
-        val waiting = entries.filter { it.str("sessionId") !in checking && it.str("sessionId") !in cancelled }
-        val due = waiting.minOfOrNull(::dueAt) ?: return
+        val due = waiting().minOfOrNull(::dueAt) ?: return
         timer = executor.schedule({ runDue() }, maxOf(0, due - now()), TimeUnit.MILLISECONDS)
     }
 
@@ -73,46 +112,44 @@ internal class QuotaContinuations(
     fun runDue() {
         val work = synchronized(this) {
             if (closed || !connected()) return
-            entries.filter { dueAt(it) <= now() && it.str("sessionId") !in checking && it.str("sessionId") !in cancelled }
-                .map { entry -> entry to AtomicBoolean(false).also { checking[entry.str("sessionId")!!] = it } }
+            waiting().filter { dueAt(it) <= now() }
+                .map { entry -> entry to AtomicBoolean(false).also { checking[key(entry)] = it } }
         }
         for ((entry, token) in work) {
-            val id = entry.str("sessionId")!!
+            val key = key(entry)
             try {
+                if (closed || token.get() || !connected() || !local(entry)) continue
                 val send = try { prepare(entry.deepCopy()) { closed || token.get() || !connected() } }
                 catch (failure: Exception) {
-                    if (!token.get() && connected()) report(failure.message ?: "Could not prepare scheduled Continue")
+                    if (closed || token.get() || !connected()) continue
+                    val failures = synchronized(this) {
+                        val count = failedPreparations.merge(key, 1, Int::plus)!!
+                        if (count < 3) retryAt[key] = now() + 30_000
+                        count
+                    }
+                    if (failures < 3) continue
+                    report(failure.message ?: "Could not prepare scheduled Continue")
                     null
                 }
-                val claimed = synchronized(this) {
-                    if (closed || token.get() || !connected()) return@synchronized false
-                    if (entries.none { it === entry } || id in cancelled) return@synchronized false
-                    // fsync and atomic publication happen before any prompt admission.
-                    try { persist(entries.filter { it !== entry }) }
-                    catch (failure: Exception) {
-                        if (entries.any { it === entry }) retryAt[id] = now() + 30_000
-                        throw failure
-                    }
-                    true
+                if (closed || token.get() || !connected() || !local(entry)) continue
+                synchronized(this) { taking.add(key) }
+                val claimed = try { pool.take(key.session, key.message, entry.long("resetAt")) }
+                catch (failure: Exception) {
+                    synchronized(this) { retryAt[key] = now() + 30_000 }
+                    throw failure
                 }
-                if (claimed && !token.get() && connected() && send != null) {
-                    synchronized(this) { checking.remove(id, token) }
-                    send()
-                }
-            } catch (failure: Exception) { report(failure.message ?: "Scheduled Continue failed") }
+                synchronized(this) { retryAt.remove(key); failedPreparations.remove(key) }
+                if (claimed && send != null && pool.mayStart(key.session) &&
+                    !closed && !token.get() && connected() && local(entry)) send()
+            } catch (failure: Exception) {
+                if (!token.get() && !closed) report(failure.message ?: "Scheduled Continue failed")
+            }
             finally {
-                synchronized(this) { checking.remove(id, token); wake() }
+                synchronized(this) { taking.remove(key); checking.remove(key, token); wake() }
             }
         }
     }
 
-    private fun persist(next: List<JsonObject>) {
-        val array = Json.array(next)
-        save(array)
-        entries = next
-        retryAt.keys.retainAll(next.map { it.str("sessionId")!! }.toSet())
-        changed(array.deepCopy())
-    }
     @Synchronized override fun close() {
         closed = true
         timer?.cancel(false)
@@ -122,8 +159,7 @@ internal class QuotaContinuations(
     companion object {
         fun parse(value: JsonObject?): JsonObject? {
             value ?: return null
-            fun valid(text: String?) = text != null && text.length in 1..512 &&
-                text.none { it.code <= 0x1f || it.code == 0x7f } && text !in setOf("__proto__", "constructor", "prototype")
+            fun valid(text: String?) = ContinuationPool.valid(text)
             if (!valid(value.str("sessionId")) || !valid(value.str("messageId"))) return null
             if (value.get("resetAt")?.isJsonNull == true)
                 return Json.obj("sessionId" to value.str("sessionId"), "messageId" to value.str("messageId"), "resetAt" to null)
@@ -135,7 +171,7 @@ internal class QuotaContinuations(
                 !valid(model.str("providerID")) || !valid(model.str("modelID")) ||
                 (model.has("variant") && !valid(model.str("variant")))) return null
             return Json.obj("sessionId" to value.str("sessionId"), "messageId" to value.str("messageId"),
-                "directory" to directory, "resetAt" to reset.toLong(), "agent" to value.str("agent"),
+                "resetAt" to reset.toLong(), "directory" to directory, "agent" to value.str("agent"),
                 "model" to Json.obj("providerID" to model.str("providerID"), "modelID" to model.str("modelID")).apply {
                     model.str("variant")?.let { addProperty("variant", it) }
                 })

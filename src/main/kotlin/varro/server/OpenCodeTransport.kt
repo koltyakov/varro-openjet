@@ -65,6 +65,8 @@ data class RequestOptions(
     val quietFailures: Boolean = false,
     /** V2 calls this at the native admission POST, after session setup and before `/wait`. */
     val admitPrompt: ((post: () -> Any?) -> Any?)? = null,
+    /** Final check on the thread that will actually post, after both admission barriers. */
+    val beforePrompt: (() -> Unit)? = null,
 ) {
     fun checkCancelled() {
         if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
@@ -130,6 +132,8 @@ class OpenCodeTransport(
         sessionStateDirectory?.let(::OpenCodeV2SessionState) ?: OpenCodeV2SessionState(),
         BackgroundProcessJudge({ model, options -> backgroundJudgeModel(model, options) }, ::request)::classify,
         ::publishBackgroundStatus, ::sampleShell)
+
+    internal fun setStopCheck(check: (String) -> Boolean) { v2.isStopped = check }
 
     private fun sampleShell(pid: Long): List<ProcessSample>? {
         val (url, candidate) = localServerCandidate ?: return null
@@ -488,7 +492,13 @@ class OpenCodeTransport(
         }
         builder.method(normalizedMethod, publisher)
 
-        val future = client.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofInputStream())
+        val request = builder.build()
+        // Connection verification and encoding attachments can outlive the original claim.
+        if (options.beforePrompt != null) {
+            options.beforePrompt.invoke()
+            checkActive()
+        }
+        val future = client.sendAsync(request, HttpResponse.BodyHandlers.ofInputStream())
         inFlight.add(future)
         val response = try {
             var received: HttpResponse<InputStream>? = null

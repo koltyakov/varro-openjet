@@ -16,6 +16,7 @@ internal class PromptAdmissions {
     private class Stop {
         val reservations = mutableSetOf<Reservation>()
         var result: CompletableFuture<Any?>? = null
+        var whole = false
     }
 
     private val lock = ReentrantLock()
@@ -65,20 +66,27 @@ internal class PromptAdmissions {
         private var dispatched = false
         internal fun isAbandoned() = !dispatched && isCancelled()
 
-        /** Interrupts after in-flight admissions settle. Concurrent Stops share one interrupt and its result. */
-        fun <T> run(checkCancelled: () -> Unit = {}, interrupt: () -> T): T {
+        /** A holding Stop must follow a weaker interrupt, even when that interrupt failed. */
+        fun <T> run(checkCancelled: () -> Unit = {}, whole: Boolean = false, interrupt: () -> T): T {
             try {
                 checkCancelled()
                 var owner = false
+                var previous: CompletableFuture<Any?>? = null
                 val result = lock.withLock {
                     // A cancelled reservation can already have been dropped by a waiting send.
                     stop.reservations.add(this)
                     stopping.putIfAbsent(id, stop)
                     dispatched = true
                     stopped[id] = maxOf(cutoff, stopped[id] ?: 0)
-                    stop.result ?: CompletableFuture<Any?>().also { stop.result = it; owner = true }
+                    stop.result?.takeIf { stop.whole || !whole } ?: CompletableFuture<Any?>().also {
+                        previous = stop.result
+                        stop.result = it
+                        stop.whole = whole
+                        owner = true
+                    }
                 }
                 if (owner) try {
+                    previous?.handle { _, _ -> Unit }?.get()
                     lock.withLock { while (id in posting) { checkCancelled(); await() } }
                     checkCancelled()
                     result.complete(interrupt())

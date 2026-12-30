@@ -34,8 +34,11 @@ class OpenCodeV2BackgroundJobsTest {
         var active = Json.obj()
         var jobFailure: String? = null
         var cancelFailure: String? = null
+        var interruptFailure: String? = null
+        var onCancel: ((String) -> Unit)? = null
         var ancestryFailure: String? = null
         var onJobs: (() -> Unit)? = null
+        var settle: (Long) -> Unit = {}
         val calls = mutableListOf<String>()
         val requests = mutableListOf<Pair<String, String>>()
         val sessions = mutableMapOf(
@@ -49,23 +52,30 @@ class OpenCodeV2BackgroundJobsTest {
             OpenCodeResponse(Json.obj("data" to when (val route = path.substringBefore('?')) {
                 "/api/session/active" -> active
                 "/api/shell" -> shells
-                "/api/shell/sh_one" -> selectedShell
+                "/api/shell/sh_one" -> {
+                    if (method == "DELETE") jobs = Json.array(emptyList<String>())
+                    selectedShell
+                }
                 "/api/experimental/job" -> {
                     val captured = jobs.deepCopy()
                     onJobs?.invoke()
                     jobFailure?.let { error(it) }
                     captured
                 }
-                "/api/session/ses_root/interrupt" -> true
+                "/api/session/ses_root/interrupt" -> interruptFailure?.let { error(it) } ?: true
                 else -> if (Regex("/api/experimental/job/[^/]+/cancel").matches(route)) {
                     cancelFailure?.let { error(it) }
+                    val id = route.split('/')[4]
+                    onCancel?.invoke(id) ?: synchronized(calls) {
+                        jobs = Json.array(jobs.asJsonArray.filter { it.asJsonObject.str("id") != id })
+                    }
                     null
                 } else {
                     ancestryFailure?.let { error(it) }
                     sessions[route.removePrefix("/api/session/")] ?: error("404 session not found")
                 }
             }))
-        }, OpenCodeV2SessionState(temporary.newFolder().toPath())).apply { setServerVersion("2.2.6") }
+        }, OpenCodeV2SessionState(temporary.newFolder().toPath()), waitForStop = { settle(it) }).apply { setServerVersion("2.2.6") }
         fun status(options: RequestOptions = RequestOptions(directory = "/repo")) = adapter.request("GET", "/session/status", null, options).data.asObjectOrNull()!!
         fun event(type: String, data: JsonObject) = adapter.events(Json.obj("type" to type, "data" to data, "location" to Json.obj("directory" to "/repo")))
     }
@@ -194,7 +204,7 @@ class OpenCodeV2BackgroundJobsTest {
         f.adapter.setServerVersion("2.6.1")
         assertEquals(true, f.status().obj("ses_root").bool("background"))
         assertNull(service())
-        assertEquals(listOf(list, cancel("job_shell"), interrupt), f.stop())
+        assertEquals(listOf(interrupt, list, quiet("job_shell"), interrupt, list), f.stop())
     }
 
     @Test fun `a persistent child job without a local shell does not keep ancestors busy`() {
@@ -208,7 +218,7 @@ class OpenCodeV2BackgroundJobsTest {
         f.adapter.setServerVersion("2.6.1")
         assertTrue(f.status().obj("ses_root").bool("background") == true)
         f.jobs = Json.array(listOf(job().apply { addProperty("persistent", true) }, job("video")))
-        assertEquals(listOf(list, cancel("job_video"), interrupt), f.stop())
+        assertEquals(listOf(interrupt, list, quiet("job_video"), interrupt, list), f.stop())
         assertEquals(listOf(readShell, shellJobs, cancel("job_shell")), f.stopProcess())
     }
 
@@ -302,10 +312,153 @@ class OpenCodeV2BackgroundJobsTest {
         return requests.drop(from)
     }
     private fun cancel(id: String) = "POST" to "/api/experimental/job/$id/cancel"
-    private fun Fixture.stop(): List<Pair<String, String>> {
+    private fun quiet(id: String) = "POST" to "${cancel(id).second}?quiet=true"
+    private fun Fixture.stop(hold: Boolean = true): List<Pair<String, String>> {
         val from = requests.size
-        assertEquals(true, adapter.request("POST", "/session/ses_root/abort", Json.obj(), RequestOptions(directory = "/repo")).data?.asBoolean)
+        assertEquals(true, adapter.request("POST", "/session/ses_root/abort", Json.obj("hold" to hold), RequestOptions(directory = "/repo")).data?.asBoolean)
         return requests.drop(from)
+    }
+
+    @Test fun `a turn interrupt leaves jobs alone unless waiting for background work`() {
+        val f = Fixture(listOf(job()))
+        f.adapter.setServerVersion("2.4.0")
+        assertEquals(listOf(interrupt), f.stop(false))
+        assertTrue(f.status().obj("ses_root").bool("background") == true)
+        assertEquals(listOf(interrupt, list, quiet("job_shell"), interrupt, list), f.stop(false))
+    }
+
+    @Test fun `a new prompt during listing or cancellation ends Stop before the next action`() {
+        for (listing in listOf(false, true)) {
+            val f = Fixture(listOf(job()))
+            f.adapter.setServerVersion("2.4.0")
+            fun prompt() {
+                f.event("session.inbox.enqueued", Json.obj("sessionID" to "ses_root", "inboxID" to "new",
+                    "item" to Json.obj("type" to "user")))
+            }
+            if (listing) f.onJobs = ::prompt else f.onCancel = { prompt() }
+            assertEquals(if (listing) listOf(interrupt, list) else listOf(interrupt, list, quiet("job_shell")), f.stop())
+        }
+    }
+
+    @Test fun `guard limits late wakeups ignores old events and ends on intentional input or expiry`() {
+        var now = 1000L
+        var stopped = true
+        val pending = ArrayDeque<Runnable>()
+        val calls = mutableListOf<String>()
+        val adapter = OpenCodeV2Adapter({ _, path, _, options ->
+            assertTrue(options.unscoped)
+            calls.add(path)
+            OpenCodeResponse(Json.obj())
+        }, OpenCodeV2SessionState(temporary.newFolder().toPath()), delayGuard = { delay, task ->
+            assertEquals(300L, delay)
+            pending.add(task)
+        }, clock = { now }).apply { isStopped = { stopped } }
+        fun stop() {
+            adapter.request("POST", "/session/ses_root/abort", Json.obj("hold" to true), RequestOptions())
+            calls.clear()
+        }
+        fun event(input: String? = null, created: Long = now, message: String = "msg_user") {
+            val item = Json.obj("type" to if (input == "goal") "synthetic" else input,
+                "payload" to Json.obj("metadata" to Json.obj("source" to input)))
+            adapter.events(Json.obj("type" to if (input == null) "session.execution.started" else "session.inbox.enqueued",
+                "created" to created, "data" to Json.obj("sessionID" to "ses_root", "inboxID" to message, "item" to item)))
+        }
+        fun drain() { while (pending.isNotEmpty()) pending.removeFirst().run() }
+        stop()
+        event(created = 999)
+        event("user", 999)
+        event("synthetic")
+        event("user", message = "msg_lateVrAuto")
+        repeat(8) { event() }
+        assertEquals(5, pending.size)
+        assertTrue(calls.isEmpty())
+        drain()
+        assertEquals(List(5) { interrupt.second }, calls)
+        stop()
+        event()
+        stopped = false
+        drain()
+        assertTrue(calls.isEmpty())
+        stopped = true
+        for (input in listOf("user", "compaction", "move", "goal")) {
+            stop()
+            event()
+            event(input)
+            event()
+            drain()
+            assertTrue(input, calls.isEmpty())
+        }
+        stop()
+        now += 30_001
+        event()
+        drain()
+        assertTrue(calls.isEmpty())
+    }
+
+    @Test fun `another app resuming during cancellation ends Stop but an unshared Stop finishes`() {
+        for (shared in listOf(true, false)) {
+            val f = Fixture(listOf(job()))
+            f.adapter.setServerVersion("2.4.0")
+            var stopped = shared
+            f.adapter.isStopped = { stopped }
+            f.onCancel = { stopped = false; f.jobs = Json.array(emptyList<String>()) }
+            assertEquals(listOf(interrupt, list, quiet("job_shell")) + if (shared) emptyList() else listOf(interrupt, list), f.stop())
+        }
+    }
+
+    @Test fun `the guard waits for a slow resume before it decides`() {
+        for (succeeds in listOf(true, false)) {
+            var interruptions = 0
+            val tasks = mutableListOf<Runnable>()
+            val adapter = OpenCodeV2Adapter({ _, path, _, _ ->
+                OpenCodeResponse(when {
+                    path.endsWith("/inbox") -> Json.obj("data" to listOf(Json.obj("id" to "msg", "type" to "user", "delivery" to "steer")))
+                    path.endsWith("resume=true") -> {
+                        tasks.single().run()
+                        assertEquals(1, interruptions)
+                        if (succeeds) null else error("offline")
+                    }
+                    else -> { interruptions++; null }
+                })
+            }, OpenCodeV2SessionState(temporary.newFolder().toPath()), delayGuard = { _, task -> tasks.add(task) })
+            adapter.request("POST", "/session/one/abort", Json.obj("hold" to true), RequestOptions())
+            adapter.events(Json.obj("type" to "session.execution.started", "data" to Json.obj("sessionID" to "one")))
+            runCatching { adapter.request("POST", "/session/one/resume-steering", null, RequestOptions()) }
+            assertEquals(if (succeeds) 1 else 2, interruptions)
+        }
+    }
+
+    @Test fun `only a successful steering resume releases the guard`() {
+        for (result in listOf("failed", "empty", "ok")) {
+            var interruptions = 0
+            val tasks = mutableListOf<Runnable>()
+            val adapter = OpenCodeV2Adapter({ _, path, _, _ ->
+                OpenCodeResponse(when {
+                    path.endsWith("/inbox") -> Json.obj("data" to if (result == "empty") emptyList() else
+                        listOf(Json.obj("id" to "msg", "type" to "user", "delivery" to "steer")))
+                    path.endsWith("resume=true") -> if (result == "failed") error("offline") else null
+                    else -> { interruptions++; null }
+                })
+            }, OpenCodeV2SessionState(temporary.newFolder().toPath()), delayGuard = { _, task -> tasks.add(task) })
+            adapter.request("POST", "/session/one/abort", Json.obj("hold" to true), RequestOptions())
+            adapter.events(Json.obj("type" to "session.execution.started", "data" to Json.obj("sessionID" to "one")))
+            fun resume() = adapter.request("POST", "/session/one/resume-steering", null, RequestOptions())
+            if (result == "failed") assertThrows(IllegalStateException::class.java) { resume() }
+            else assertEquals(result == "ok", resume().data!!.asBoolean)
+            tasks.single().run()
+            assertEquals(result, if (result == "ok") 1 else 2, interruptions)
+        }
+    }
+
+    @Test fun `job still listed after cancellation gets one settling window`() {
+        val f = Fixture(listOf(job()))
+        f.adapter.setServerVersion("2.4.0")
+        f.onCancel = {}
+        f.settle = { delay ->
+            assertEquals(250L, delay)
+            f.jobs = Json.array(emptyList<String>())
+        }
+        assertEquals(listOf(interrupt, list, quiet("job_shell"), interrupt, list, list), f.stop())
     }
     private fun Fixture.backgroundPending() = event("session.status.updated", Json.obj("sessionID" to "ses_root", "status" to Json.obj("type" to "idle")))
         .single().obj("properties").obj("status").bool("background") == true
@@ -359,7 +512,10 @@ class OpenCodeV2BackgroundJobsTest {
         val fixture = Fixture(listOf(job(), job("codemode"), job("video", "ses_child"), job("image", status = "completed")))
         fixture.adapter.setServerVersion("2.4.0")
         assertEquals(true, fixture.status().obj("ses_root").bool("background"))
-        assertEquals(listOf(list, cancel("job_shell"), cancel("job_codemode"), cancel("job_video"), interrupt), fixture.stop())
+        val calls = fixture.stop()
+        assertEquals(listOf(interrupt, list), calls.take(2))
+        assertEquals(listOf(quiet("job_codemode"), quiet("job_shell"), quiet("job_video")), calls.drop(2).dropLast(2).sortedBy { it.second })
+        assertEquals(listOf(interrupt, list), calls.takeLast(2))
         assertFalse(fixture.backgroundPending())
     }
 
@@ -370,7 +526,7 @@ class OpenCodeV2BackgroundJobsTest {
         val status = fixture.status().obj("ses_root")
         assertEquals(true, status.bool("background"))
         assertEquals(1L, status.long("backgroundServices"))
-        assertEquals(listOf(list, cancel("job_video"), interrupt), fixture.stop())
+        assertEquals(listOf(interrupt, list, quiet("job_video"), interrupt, list), fixture.stop())
         assertEquals(1, fixture.adapter.backgroundServiceCount("ses_root"))
     }
 
@@ -379,7 +535,7 @@ class OpenCodeV2BackgroundJobsTest {
             val fixture = Fixture(listOf(job(), job("video")))
             fixture.adapter.setServerVersion(version)
             assertEquals(true, fixture.status().obj("ses_root").bool("background"))
-            assertEquals(listOf(deleteShell, interrupt), fixture.stop())
+            assertEquals(listOf(interrupt, deleteShell, interrupt), fixture.stop())
         }
     }
 
@@ -389,13 +545,14 @@ class OpenCodeV2BackgroundJobsTest {
             fixture.adapter.setServerVersion("2.4.0")
             assertEquals(true, fixture.status().obj("ses_root").bool("background"))
             if (missing == "list") fixture.jobFailure = "404 Not Found" else fixture.cancelFailure = "404 Not Found"
-            val expected = if (missing == "list") listOf(list, deleteShell, interrupt) else listOf(list, cancel("job_shell"), deleteShell, interrupt)
+            val expected = if (missing == "list") listOf(interrupt, list, deleteShell, interrupt)
+                else listOf(interrupt, list, quiet("job_shell"), deleteShell, interrupt, list)
             assertEquals(expected, fixture.stop())
         }
     }
 
-    @Test fun `failed cancellation is reported instead of interrupting`() {
-        val fixture = Fixture(listOf(job("video")))
+    @Test fun `interrupt brackets all cancellations and reports failures by command`() {
+        val fixture = Fixture(listOf(job("video"), job()))
         fixture.adapter.setServerVersion("2.4.0")
         assertEquals(true, fixture.status().obj("ses_root").bool("background"))
         fixture.cancelFailure = "500 Storage is read-only"
@@ -404,15 +561,54 @@ class OpenCodeV2BackgroundJobsTest {
             fixture.adapter.request("POST", "/session/ses_root/abort", Json.obj(), RequestOptions(directory = "/repo"))
         }
         assertTrue(failure.message.orEmpty().contains("500 Storage is read-only"))
-        assertFalse(fixture.requests.drop(from).contains(interrupt))
+        assertTrue(failure.message.orEmpty().contains("npm test"))
+        val calls = fixture.requests.drop(from)
+        assertEquals(listOf(interrupt, list), calls.take(2))
+        assertEquals(listOf(quiet("job_shell"), quiet("job_video")), calls.drop(2).dropLast(1).sortedBy { it.second })
+        assertEquals(interrupt, calls.last())
+        assertTrue(fixture.backgroundPending())
     }
 
-    @Test fun `Stop only interrupts a running session without listing its jobs`() {
+    @Test fun `one slow cancellation does not block stopping other commands`() {
+        val fixture = Fixture(listOf(job("video"), job()))
+        fixture.adapter.setServerVersion("2.4.0")
+        val started = CountDownLatch(2)
+        fixture.onCancel = {
+            started.countDown()
+            check(started.await(2, TimeUnit.SECONDS)) { "A cancellation blocked its sibling" }
+            synchronized(fixture.calls) { fixture.jobs = Json.array(emptyList<String>()) }
+        }
+        fixture.stop()
+        assertEquals(0L, started.count)
+    }
+
+    @Test fun `Stop interrupts and cancels a running session too`() {
         val fixture = Fixture(listOf(job("video")))
+        fixture.shells = emptyList()
         fixture.adapter.setServerVersion("2.4.0")
         fixture.active = Json.obj("ses_root" to Json.obj("type" to "running"))
         assertEquals("busy", fixture.status().obj("ses_root").str("type"))
-        assertEquals(listOf(interrupt), fixture.stop())
+        assertEquals(listOf(interrupt, list, quiet("job_video"), interrupt, list), fixture.stop())
+    }
+
+    @Test fun `each side of Stop still runs when the other fails`() {
+        val fixture = Fixture(listOf(job()))
+        fixture.adapter.setServerVersion("2.4.0")
+        fixture.jobFailure = "503 unavailable"
+        assertTrue(assertThrows(Exception::class.java) { fixture.stop() }.message!!.contains("503 unavailable"))
+        assertEquals(listOf(interrupt, list), fixture.requests)
+        fixture.jobFailure = null
+        fixture.interruptFailure = "offline"
+        assertEquals("offline", assertThrows(Exception::class.java) { fixture.stop() }.message)
+        assertTrue(quiet("job_shell") in fixture.requests)
+    }
+
+    @Test fun `Stop catches late commands within three passes and names confirmed survivors`() {
+        val fixture = Fixture(listOf(job("video")))
+        fixture.adapter.setServerVersion("2.4.0")
+        fixture.onCancel = { fixture.jobs = Json.array(listOf(job())) }
+        assertTrue(assertThrows(Exception::class.java) { fixture.stop() }.message!!.contains("still running: npm test"))
+        assertEquals(listOf(interrupt, list, quiet("job_video"), interrupt, list, quiet("job_shell"), interrupt, list, list), fixture.requests)
     }
 
     @Test fun `older empty snapshot cannot replace a newer native job snapshot`() {

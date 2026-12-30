@@ -88,6 +88,7 @@ internal class OpenCodeV2BackgroundWork(private val now: () -> Long = System::cu
     @Synchronized fun takeVerification(sessionID: String) = verifications.remove(sessionID)
     @Synchronized fun hasShell(id: String) = shells.containsKey(id)
     @Synchronized fun shellIDs(sessionID: String) = shells.filterValues { it.sessionID == sessionID && !it.service }.keys.toList()
+    @Synchronized fun commandOf(shellID: String) = shells[shellID]?.command
     @Synchronized fun startedAt(sessionID: String) = pending(sessionID).mapNotNull { it.startedAt }.minOrNull()
     @Synchronized fun describe(sessionID: String) = leadWork(sessionID) ?: waiting[sessionID]?.work ?: BackgroundWorkSummary()
     fun command(sessionID: String) = describe(sessionID).command
@@ -176,12 +177,7 @@ internal class OpenCodeV2BackgroundWork(private val now: () -> Long = System::cu
                 }
             }
             val kind = job.str("kind")
-            Pending(native.directory, job.obj("time").num("started"), summary(when (kind) {
-                "shell" -> job.str("command")
-                "subagent" -> job.str("title") ?: job.str("description")
-                "codemode" -> job.str("title") ?: "Code Mode script"
-                else -> job.str("title") ?: job.str("path")
-            }), when (kind) {
+            Pending(native.directory, job.obj("time").num("started"), describeJob(job), when (kind) {
                 "shell" -> null
                 "subagent" -> "subagent"
                 else -> "task"
@@ -194,6 +190,13 @@ internal class OpenCodeV2BackgroundWork(private val now: () -> Long = System::cu
     }
 
     private fun summary(value: String?) = value?.take(512)?.replace(Regex("\\s+"), " ")?.trim()
+
+    fun describeJob(job: JsonObject) = summary(when (job.str("kind")) {
+        "shell" -> job.str("command")
+        "subagent" -> job.text("title") ?: job.str("description")
+        "codemode" -> job.text("title") ?: "Code Mode script"
+        else -> job.text("title") ?: job.str("path")
+    })
 
     private fun shell(info: JsonObject, sessionID: String, directory: String?, service: Boolean) = Shell(
         sessionID, directory, info.obj("time").num("started")?.takeIf { it.isFinite() },
