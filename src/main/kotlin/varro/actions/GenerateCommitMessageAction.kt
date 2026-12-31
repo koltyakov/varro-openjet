@@ -83,7 +83,7 @@ class GenerateCommitMessageAction : AnAction(), DumbAware {
                     try {
                         check()
                         val service = VarroProjectService.getInstance(project)
-                        val generator = CommitMessageService(project, service.server, service.settings)
+                        val generator = CommitMessageService(project, service)
 
                         val changes = readCommitPatch(root, ::check) ?: run {
                             check()
@@ -91,6 +91,7 @@ class GenerateCommitMessageAction : AnAction(), DumbAware {
                             return
                         }
 
+                        service.awaitServer(::check)
                         val rules = project.service<CommitMessageRules>().resolve(root, service.settings.commitMessageRules)
                         val recent = git(root, ::check, "log", "-n", "20", "--pretty=format:%s")
                             ?.lines()?.filter(String::isNotBlank).orEmpty()

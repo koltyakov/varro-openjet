@@ -25,6 +25,8 @@ internal class OpenCodeV2Adapter(
             .execute(task)
     },
     private val clock: () -> Long = System::currentTimeMillis,
+    /** Waits between two reads of the configured rules. */
+    private val pause: (Long) -> Unit = Thread::sleep,
 ) {
     /** In-flight stale-wait refreshes per session; their own publication reports the result. */
     private val verifyingWaits = ConcurrentHashMap<String, Int>()
@@ -33,6 +35,7 @@ internal class OpenCodeV2Adapter(
     private val formResponses = ConcurrentHashMap.newKeySet<String>()
     private val childTasks = OpenCodeV2ChildTasks()
     private val stepFiles = OpenCodeV2StepFiles()
+    private val runningToolTitles = java.util.concurrent.ConcurrentHashMap<String, String>()
     private val contexts = ConcurrentHashMap<String, JsonObject>()
     private val inputTypes = ConcurrentHashMap<String, String>()
     private val failures = ConcurrentHashMap<String, JsonObject>()
@@ -93,6 +96,7 @@ internal class OpenCodeV2Adapter(
     fun reset() {
         stopGuards.clear()
         stepFiles.reset()
+        runningToolTitles.clear()
         synchronized(backgroundWork) { backgroundGeneration++; backgroundJobs.reset(); backgroundWork.reset() }
         nativeChatCatalog = false; nativeModelExclusions = false; steeringResumeKeepsQueue = false; apiCapabilities = null; childTasks.reset(); backgroundServices.reset(); permissions.clear(); forms.clear(); contexts.clear(); inputTypes.clear(); failures.clear(); parents.clear(); oauth.clear()
     }
@@ -102,6 +106,7 @@ internal class OpenCodeV2Adapter(
         if (type == "server.connected") { apiCapabilities = null; backgroundJobs.reconnect() }
         val data = event.obj("data") ?: return emptyList()
         childTasks.observe(type, data)
+        observeToolTitle(type, data)
         val stepPart = stepFiles.observe(type, data, event.long("created"))
         if (type in setOf("shell.exited", "shell.deleted")) data.str("id")?.let(backgroundServices::forget)
         val eventDirectory = event.obj("location").str("directory")
@@ -112,7 +117,7 @@ internal class OpenCodeV2Adapter(
         val context = sessionID?.let { id -> contexts.compute(id) { _, old -> (old?.deepCopy() ?: Json.obj()).apply {
             (event.obj("location") ?: data.obj("location")).str("directory")?.let { addProperty("directory", it) }
             if (type == "session.agent.selected") add("agent", data.get("agent"))
-            if (type == "session.model.selected") add("model", data.get("model"))
+            if (type == "session.model.selected" && OpenCodeV2Projection.modelRef(data.obj("model")) != null) add("model", data.get("model"))
             if (type == "session.inbox.enqueued") data.str("inboxID")?.let {
                 val item = data.obj("item")
                 inputTypes[it] = if (item.str("type") == "synthetic" && OpenCodeV2Projection.goalKickoff(item.obj("payload")))
@@ -151,6 +156,23 @@ internal class OpenCodeV2Adapter(
             "properties" to Json.obj("part" to stepPart, "timestamp" to event.get("created")))) + projected
     }
 
+    private fun observeToolTitle(type: String, data: JsonObject) {
+        val key = listOf("sessionID", "assistantMessageID", "id").map { data.str(it) ?: return }.joinToString(":")
+        if (type == "session.tool.progress") OpenCodeV2Projection.toolTitle(data.get("metadata"))?.let { runningToolTitles[key] = it }
+        if (type in setOf("session.tool.success", "session.tool.failed", "session.tool.called")) runningToolTitles.remove(key)
+        while (runningToolTitles.size > 4096) runningToolTitles.keys.firstOrNull()?.let(runningToolTitles::remove)
+    }
+
+    /** Saved messages omit tool progress, so a refresh would otherwise drop a running tool's title. */
+    private fun addRunningToolTitles(message: JsonObject) {
+        if (runningToolTitles.isEmpty()) return
+        message.arr("parts").orEmpty().forEach { entry ->
+            val part = entry.asObjectOrNull()
+            val state = part.obj("state")?.takeIf { part.str("type") == "tool" && it.str("status") == "running" } ?: return@forEach
+            runningToolTitles["${part.str("sessionID")}:${part.str("messageID")}:${part.str("callID")}"]?.let { state.addProperty("title", it) }
+        }
+    }
+
     /** Server time the session's latest turn succeeded, until another one starts. */
     fun executionEndedAt(sessionID: String): Long? = contexts[sessionID].long("executionEndedAt")
 
@@ -175,6 +197,31 @@ internal class OpenCodeV2Adapter(
             val result = raw(verb, target, payload).asObjectOrNull()
             return result?.get("data") ?: error("Invalid OpenCode v2 response for ${target.substringBefore('?')}")
         }
+        fun configEntries(target: String): List<JsonElement> = raw("GET", target).let { it.asArrayOrNull() ?: it.asObjectOrNull().arr("data") }
+            ?.toList() ?: error("Invalid OpenCode v2 configuration response")
+        /** Auto rules would lift configured denials, so the denials have to follow them. */
+        fun sessionRules(permission: JsonElement?, location: String? = directory): List<varro.host.NativePermissionRule> {
+            val rules = AutoPermissionRules.native(permission)
+            if (AutoPermissionRules.findAuto(rules) < 0) return rules
+            val search = location?.let { "?location%5Bdirectory%5D=${encode(it)}" }.orEmpty()
+            val deadline = clock() + CONFIGURED_RULES_WAIT_MS
+            try {
+                while (true) {
+                    // Before the agents: a plugin list that is complete now covers the agents read after it.
+                    val plugins = objects(data("GET", "/api/plugin$search"))
+                    val config = configEntries("/api/config$search")
+                    val agents = AutoPermissionRules.agents(objects(data("GET", "/api/agent$search")))
+                    if (AutoPermissionRules.hasConfigured(agents, plugins, config))
+                        return AutoPermissionRules.add(rules, AutoPermissionRules.carried(agents))
+                    check(clock() < deadline) { "OpenCode did not add the configured rules to its agents in time" }
+                    pause(CONFIGURED_RULES_RETRY_MS)
+                }
+            } catch (stopped: InterruptedException) { throw stopped }
+            catch (failure: Exception) {
+                options.checkCancelled()
+                throw IllegalStateException("Could not read the deny rules in your OpenCode config, so Auto approve was not applied. Try again.", failure)
+            }
+        }
         fun result(value: Any?) = OpenCodeResponse(Json.toElement(value))
         if (method == "GET" && route == "/openapi.json") return result(raw("GET", "/openapi.json"))
         if (route.startsWith("/api/")) return result(raw(method, scoped(path), body))
@@ -184,8 +231,7 @@ internal class OpenCodeV2Adapter(
             "/instance/dispose" -> { raw("DELETE", scoped("/api/debug/location")); return result(true) }
             "/config", "/global/config" -> {
                 require(method == "GET") { "OpenCode v2 configuration updates must target a configuration file" }
-                val response = raw("GET", scoped("/api/config"))
-                val entries = response.asArrayOrNull() ?: response.asObjectOrNull().arr("data") ?: error("Invalid OpenCode v2 configuration response")
+                val entries = configEntries(scoped("/api/config"))
                 val config = Json.obj()
                 entries.forEach { it.asObjectOrNull().obj("info")?.let { entry -> merge(config, entry) } }
                 val agents = Json.obj()
@@ -332,7 +378,7 @@ internal class OpenCodeV2Adapter(
                 val payload = Json.obj("title" to input.get("title"), "id" to input.get("id"), "metadata" to input.get("metadata"),
                     "model" to OpenCodeV2Projection.modelRef(input.get("model")), "agent" to input.get("agent"),
                     "location" to directory?.let { Json.obj("directory" to it) })
-                if (input.hasNonNull("permission")) payload.add("permissions", OpenCodeV2Projection.rules(input.get("permission")))
+                if (input.hasNonNull("permission")) payload.add("permissions", AutoPermissionRules.toJson(sessionRules(input.get("permission"))))
                 val created = data("POST", "/api/session", payload).asJsonObject
                 input.str("parentID")?.let { annotations.update(created.str("id")!!, Json.obj("parentID" to it), checkCancelled = options::checkCancelled) }
                 return result(session(created, options))
@@ -460,6 +506,7 @@ internal class OpenCodeV2Adapter(
                     Json.obj().apply {
                         for (key in listOf("id", "status", "cwd", "pid", "exit", "signal", "time")) if (shell.hasNonNull(key)) add(key, shell.get(key))
                         addProperty("command", shell.str("command")?.take(16 * 1024).orEmpty())
+                        shell.obj("metadata").str("callID")?.let { addProperty("callID", it) }
                         if (choices.isShellService(shell.str("id").orEmpty(), shell.obj("metadata").bool("persistent") == true))
                             addProperty("service", true)
                         else if (shell.str("status") == "running")
@@ -510,9 +557,16 @@ internal class OpenCodeV2Adapter(
                     require(!changesArchive || !time.hasNonNull("archived") ||
                         time.num("archived")?.isFinite() == true) { "Invalid session archive timestamp" }
                     val nativeArchive = changesArchive && capabilities(options).sessionArchiving
-                    if (input.has("title") || input.has("permission") || nativeArchive) raw("PATCH", endpoint, Json.obj().apply {
+                    var permissions = if (input.has("permission")) AutoPermissionRules.native(input.get("permission")) else null
+                    if (permissions != null && AutoPermissionRules.findAuto(permissions) >= 0) {
+                        val stored = data("GET", endpoint).asJsonObject
+                        permissions = sessionRules(input.get("permission"), stored.obj("location").str("directory"))
+                            // Every send refreshes these rules. Most of the time nothing changed.
+                            .takeUnless { AutoPermissionRules.isStored(it, stored.arr("permissions")) }
+                    }
+                    if (input.has("title") || permissions != null || nativeArchive) raw("PATCH", endpoint, Json.obj().apply {
                         if (input.has("title")) add("title", input.get("title"))
-                        if (input.has("permission")) add("permissions", OpenCodeV2Projection.rules(input.get("permission")))
+                        permissions?.let { add("permissions", AutoPermissionRules.toJson(it)) }
                         if (nativeArchive) addProperty("archived", time.hasNonNull("archived"))
                     })
                     val patch = Json.obj()
@@ -641,6 +695,7 @@ internal class OpenCodeV2Adapter(
                 if (method == "GET") {
                     val message = data("GET", "$endpoint/$action").asJsonObject
                     val projected = OpenCodeV2Projection.message(message, id, directory.orEmpty(), parents[message.str("id")].orEmpty(), contexts[id] ?: Json.obj())
+                    addRunningToolTitles(projected)
                     if (OpenCodeV2StepFiles.eligible(message)) {
                         val placement = stepFiles.message(message.str("id")) ?: stepFiles.session(id) ?: try {
                             SessionPlacement.parse(data("GET", endpoint).asObjectOrNull())
@@ -814,7 +869,8 @@ internal class OpenCodeV2Adapter(
 
     private fun session(value: JsonObject, options: RequestOptions): JsonObject {
         value.text("id")?.let { id -> SessionPlacement.parse(value)?.let { stepFiles.remember(id, it) } }
-        val result = OpenCodeV2Projection.session(value)
+        val result = OpenCodeV2Projection.session(value.arr("permissions")
+            ?.let { rules -> value.deepCopy().apply { add("permissions", AutoPermissionRules.remove(rules)) } } ?: value)
         val state = annotations.read(value.str("id") ?: error("Invalid OpenCode session"))
         val time = (result.obj("time") ?: Json.obj()).deepCopy()
         state.obj("time")?.entrySet()?.forEach { time.add(it.key, it.value) }
@@ -935,10 +991,13 @@ internal class OpenCodeV2Adapter(
         val messages = mutableListOf<JsonObject>()
         ordered.forEach { message ->
             if (message.str("type") == "agent-switched") context.add("agent", message.get("agent"))
-            if (message.str("type") == "model-switched") context.add("model", message.get("model"))
+            // Earlier versions could save a blank model when retrying.
+            if (message.str("type") == "model-switched" && OpenCodeV2Projection.modelRef(message.get("model")) != null)
+                context.add("model", message.get("model"))
             if (!OpenCodeV2Projection.transcript(message) || (message.str("type") == "idle" && message.str("outcome") == "failed" && assistantFailed)) return@forEach
             val details = context.deepCopy().apply { failures[message.str("id")]?.entrySet()?.forEach { add(it.key, it.value) } }
             val projected = OpenCodeV2Projection.message(message, id, placements[message.str("id")]?.directory.orEmpty(), parent, details)
+            addRunningToolTitles(projected)
             if (needsStepFiles && stepFiles.session(id) != null) stepFiles.add(projected, message, id, placements[message.str("id")])
             if (OpenCodeV2Projection.userPrompt(message)) { parent = message.str("id").orEmpty(); assistantFailed = false }
             if (hasVisibleAssistantFailure(message)) assistantFailed = true
@@ -1270,6 +1329,10 @@ internal class OpenCodeV2Adapter(
          */
         private const val EMPTY_AGENT_CATALOG_READS = 5
         private const val EMPTY_AGENT_CATALOG_RETRY_MS = 200L
+
+        /** How long saving Auto rules waits for the configured rules. Stays below the request timeout. */
+        private const val CONFIGURED_RULES_WAIT_MS = 20_000L
+        private const val CONFIGURED_RULES_RETRY_MS = 200L
 
         /** Recent messages scanned for the user prompt that opens a requested reply's turn. */
         private const val DIFF_ANCHOR_SCAN_LIMIT = 200

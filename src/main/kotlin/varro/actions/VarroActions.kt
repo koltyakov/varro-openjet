@@ -152,6 +152,41 @@ class ChatHistoryShortcut private constructor(
     }
 }
 
+/**
+ * Cmd+Up moves to the start of the draft, as in other macOS text fields. The default keymap gives
+ * the key to **Jump to Navigation Bar**, and the IDE handles its shortcuts before the page sees them.
+ * A disabled binding leaves the key to the IDE, so this one applies only while a composer has focus.
+ */
+class DraftStartShortcut private constructor(
+    private val isComposerFocused: () -> Boolean,
+    private val moveToStart: () -> Unit,
+) : AnAction(), DumbAware {
+
+    override fun actionPerformed(event: AnActionEvent) = moveToStart()
+
+    override fun update(event: AnActionEvent) {
+        event.presentation.isEnabled = isComposerFocused()
+    }
+
+    override fun getActionUpdateThread(): ActionUpdateThread = ActionUpdateThread.BGT
+
+    companion object {
+        fun install(
+            component: javax.swing.JComponent,
+            parent: com.intellij.openapi.Disposable,
+            isComposerFocused: () -> Boolean,
+            isMac: Boolean = com.intellij.openapi.util.SystemInfo.isMac,
+            moveToStart: () -> Unit,
+        ) {
+            if (!isMac) return
+            DraftStartShortcut(isComposerFocused, moveToStart).registerCustomShortcutSet(
+                com.intellij.openapi.actionSystem.CustomShortcutSet(
+                    javax.swing.KeyStroke.getKeyStroke(java.awt.event.KeyEvent.VK_UP, java.awt.event.InputEvent.META_DOWN_MASK)),
+                component, parent)
+        }
+    }
+}
+
 /** `varro.server.restart` */
 class RestartServerAction : VarroAction() {
     // Restart runs preflight HTTP checks, process discovery and a graceful stop,
@@ -210,6 +245,14 @@ class OpenSchedulesAction : VarroAction() {
 
 class StopOutdatedServiceAction : VarroAction() {
     override fun perform(project: Project, service: VarroProjectService, event: AnActionEvent) = service.stopOutdatedService()
+}
+
+class ForgetTrustedServersAction : VarroAction() {
+    override fun perform(project: Project, service: VarroProjectService, event: AnActionEvent) = service.forgetTrustedServers()
+
+    override fun update(event: AnActionEvent) {
+        event.presentation.isEnabled = event.project?.getService(varro.store.VarroStore::class.java)?.trustedServers?.isNotEmpty() == true
+    }
 }
 
 class UsageAction : VarroAction() {

@@ -127,11 +127,11 @@ class AttentionNotificationsTest {
         var settings = AttentionNotifications.Settings(native = true, sounds = Kind.entries.toSet())
         val excluded = mutableSetOf<String>()
         val reads = mutableMapOf<String, Long>()
-        val titleReads = mutableListOf<String>()
+        val sessionReads = mutableListOf<String>()
         val state = AttentionNotifications({ settings }, { focused }, { it !in excluded }, { time }, readAt = { reads[it] },
-            loadTitle = { id -> titleReads.add(id); if (!holdTitles) titleLoaded(id) })
-        var holdTitles = false
-        fun titleLoaded(id: String): Unit = state.titleLoaded(id)
+            loadSession = { id -> sessionReads.add(id); if (!holdReads) sessionLoaded(id) })
+        var holdReads = false
+        fun sessionLoaded(id: String): Unit = state.sessionLoaded(id)
 
         fun session(id: String = "root", parent: String? = null, agent: String = "build") = state.observeSession(Json.obj(
             "id" to id, "title" to "Chat $id", "parentID" to parent,
@@ -168,24 +168,24 @@ class AttentionNotificationsTest {
 
     @Test fun `system notifications wait briefly for a missing title and take late events along`() {
         val f = Fixture()
-        f.holdTitles = true
+        f.holdReads = true
         f.ask()
         assertNull(f.deliver())
-        assertEquals(listOf("root"), f.titleReads)
+        assertEquals(listOf("root"), f.sessionReads)
         f.session("other")
         f.ask(id = "second", session = "other")
         assertNull(f.deliver(500))
         f.state.observeSession(Json.obj("id" to "root", "title" to "Loaded title"))
-        f.titleLoaded("root")
+        f.sessionLoaded("root")
         val delivery = f.deliver(0)!!
         assertEquals("Loaded title", delivery.title)
         assertTrue(delivery.message.contains("1 other chat"))
-        assertEquals(listOf("root"), f.titleReads)
+        assertEquals(listOf("root"), f.sessionReads)
     }
 
     @Test fun `a slow or failed title read never loses the notification`() {
         val slow = Fixture()
-        slow.holdTitles = true
+        slow.holdReads = true
         slow.ask()
         assertNull(slow.deliver())
         assertNull(slow.deliver(1_999))
@@ -194,7 +194,7 @@ class AttentionNotificationsTest {
         val failed = Fixture()
         failed.ask()
         assertEquals("Untitled chat", failed.deliver()?.title)
-        assertEquals(listOf("root"), failed.titleReads)
+        assertEquals(listOf("root"), failed.sessionReads)
     }
 
     @Test fun `sound-only and focused deliveries read no titles`() {
@@ -206,18 +206,18 @@ class AttentionNotificationsTest {
         f.ask(id = "focused")
         f.focused = true
         assertNull(f.deliver(10_000))
-        assertTrue(f.titleReads.isEmpty())
+        assertTrue(f.sessionReads.isEmpty())
     }
 
     @Test fun `a rename received during a title read wins over its result`() {
         val f = Fixture()
-        f.holdTitles = true
+        f.holdReads = true
         val order = varro.server.ReadOrder.next()
         f.ask()
         assertNull(f.deliver())
         f.event("session.updated", Json.obj("info" to Json.obj("id" to "root", "title" to "Renamed")))
         f.state.observeSession(Json.obj("id" to "root", "title" to "Old title"), readOrder = order)
-        f.titleLoaded("root")
+        f.sessionLoaded("root")
         assertEquals("Renamed", f.deliver(0)?.title)
     }
 
@@ -499,11 +499,13 @@ class AttentionNotificationsTest {
 
     @Test fun `fast completion waits for metadata rather than guessing root ancestry`() {
         val root = Fixture()
+        root.holdReads = true
         root.finish()
         assertNull(root.deliver())
         root.session()
         assertNotNull(root.deliver())
         val child = Fixture()
+        child.holdReads = true
         child.finish("child")
         child.session("child", "root")
         assertNull(child.deliver())
@@ -511,11 +513,87 @@ class AttentionNotificationsTest {
 
     @Test fun `partial rename metadata cannot turn an unknown child into a root`() {
         val f = Fixture()
+        f.holdReads = true
         f.event("session.updated", Json.obj("info" to Json.obj("id" to "child", "title" to "Renamed")))
         f.finish("child")
         assertNull(f.deliver())
         f.session("child", "root")
         assertNull(f.deliver())
+    }
+
+    /** After a reload only a partial update names the running session, without saying whether it has a parent. */
+    private fun reloaded(agent: String, native: Boolean) = Fixture().apply {
+        settings = AttentionNotifications.Settings(native, setOf(Kind.QUESTION, Kind.PERMISSION, if (agent == "plan") Kind.PLAN_READY else Kind.COMPLETED))
+        holdReads = true
+        event("session.updated", Json.obj("info" to Json.obj("id" to "running", "title" to "Review the fix")))
+        event("message.updated", Json.obj("info" to Json.obj("id" to "reply", "sessionID" to "running", "role" to "assistant", "agent" to agent)))
+        finish("running")
+        assertEquals(listOf("running"), sessionReads)
+        assertNull(deliver())
+    }
+
+    @Test fun `a subagent that ran through a reload announces its requests but not its finish`() {
+        for (agent in listOf("build", "plan")) for (native in listOf(false, true)) {
+            val f = reloaded(agent, native)
+            f.session("running", "root", agent)
+            f.sessionLoaded("running")
+            assertNull(f.deliver(10_000))
+            f.ask(Kind.QUESTION, "q", "running")
+            f.ask(Kind.PERMISSION, "p", "running")
+            f.state.revealPermission("p")
+            assertEquals("Your answer is needed; Permission approval needed", f.deliver()?.message)
+        }
+    }
+
+    @Test fun `a chat that ran through a reload is announced when its read succeeds, fails or stalls`() {
+        for (agent in listOf("build", "plan")) for (native in listOf(false, true)) for (outcome in listOf("read", "failed", "stalled")) {
+            val f = reloaded(agent, native)
+            when (outcome) {
+                "read" -> f.session("running", agent = agent)
+                "failed" -> f.sessionLoaded("running")
+                else -> {
+                    assertEquals(3_000L, f.state.nextDeadline())
+                    f.time += 1_699
+                    f.state.update()
+                    assertEquals(3_000L, f.state.nextDeadline())
+                    f.time += 1
+                    f.state.update()
+                }
+            }
+            val delivery = f.deliver()
+            assertEquals(outcome, if (agent == "plan") Kind.PLAN_READY.label else Kind.COMPLETED.label, delivery?.message)
+            assertEquals(listOf("running"), f.sessionReads)
+            assertNull(f.deliver(10_000))
+        }
+    }
+
+    @Test fun `a completion that joins while another is being checked gets its own lookup`() {
+        val f = Fixture()
+        f.holdReads = true
+        f.finish("first")
+        assertNull(f.deliver())
+        f.finish("late")
+        assertEquals(listOf("first", "late"), f.sessionReads)
+        f.session("first")
+        f.sessionLoaded("first")
+        f.session("late", "root")
+        f.sessionLoaded("late")
+        val delivery = f.deliver()
+        assertEquals("first", delivery?.sessionId)
+        assertEquals(Kind.COMPLETED.label, delivery?.message)
+        assertNull(f.deliver(10_000))
+    }
+
+    @Test fun `a failed read is not repeated for the title and does not block other chats`() {
+        val f = Fixture()
+        f.finish("unknown")
+        assertEquals("Untitled chat", f.deliver()?.title)
+        assertEquals(listOf("unknown"), f.sessionReads)
+        f.session()
+        f.ask(Kind.PERMISSION, "p", "gone")
+        f.sessionLoaded("gone")
+        f.finish()
+        assertEquals("root", f.deliver(10_000)?.sessionId)
     }
 
     @Test fun `automatically approved permission resumes completion even without another busy event`() {

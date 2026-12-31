@@ -318,6 +318,8 @@ class RestProxy internal constructor(
         fun promptCompletionModels(isCancelled: () -> Boolean): JsonObject
         fun completePrompt(body: JsonElement?, directory: String?, isCancelled: () -> Boolean): JsonObject
         fun testPromptCompletion(body: JsonElement?, isCancelled: () -> Boolean): JsonObject
+        fun polishDictation(body: JsonElement?, directory: String?, isCancelled: () -> Boolean): JsonObject
+        fun shellTitle(body: JsonElement?, directory: String?, isCancelled: () -> Boolean): JsonObject
         fun openPlanDocument(content: String, title: String?): String?
         fun pickWorkspaceFile(): JsonObject?
         fun readWorkspaceFile(path: String): JsonObject?
@@ -386,9 +388,11 @@ class RestProxy internal constructor(
     private val preparing = ConcurrentHashMap<String, Long>()
 
     /** A view reports a send before its first wait, so a Stop during preparation withholds it. */
-    fun trackPrompt(messageId: String, pending: Boolean) {
+    fun trackPrompt(messageId: String, pending: Boolean, previousMessageId: String? = null) {
         if (!pending) preparing.remove(messageId)
-        else if (preparing.size < MAX_PREPARING_PROMPTS) preparing.putIfAbsent(messageId, promptAdmissions.capture())
+        // A Stop in another view during the history check must also cover the steer under its new ID.
+        else if (preparing.size < MAX_PREPARING_PROMPTS)
+            preparing.putIfAbsent(messageId, previousMessageId?.let(preparing::get) ?: promptAdmissions.capture())
     }
 
     /** The reloaded page has none of the sends its predecessor was preparing. */
@@ -463,8 +467,13 @@ class RestProxy internal constructor(
             if (admitted) completeQueuedDispatch(payload, true, false)
             if (!cancelled()) respond(id, data = data)
         } catch (failure: Exception) {
-            rejected = failure is StoppedBeforeAdmissionException || Regex("^(400|401|403|404|405|413|415|422|429) ").containsMatchIn(failure.message.orEmpty())
+            rejected = failure is StoppedBeforeAdmissionException || failure is varro.server.HeldBeforeAdmissionException || isRejected(failure)
             log.warn("api/request failed: $method ${path.substringBefore('?')}: ${failure.message}")
+            // A view can claim the queued message again as soon as it reads this response.
+            if (admitted) {
+                admitted = false
+                runCatching { completeQueuedDispatch(payload, false, rejected) }.onFailure { log.warn("Could not release a queued message", it) }
+            }
             if (!cancelled()) {
                 respond(id, error = failure.message ?: "Request failed")
             }
@@ -528,6 +537,7 @@ class RestProxy internal constructor(
         send: Send?, stop: StopRequest?, isCancelled: () -> Boolean): JsonElement? {
         return try { forwardRequest(method, path, body, transferDirectory, send, stop, isCancelled) }
         catch (failure: StoppedBeforeAdmissionException) { throw failure }
+        catch (failure: varro.server.HeldBeforeAdmissionException) { throw failure }
         catch (failure: Exception) {
             val directory = transferDirectory ?: ApiRoutes.parse(method, path)?.query?.get("directory")?.firstOrNull() ?: backend.workspaceDirectory().orEmpty()
             WorkspaceDirectoryErrors.recover(method, path, directory, failure)
@@ -625,9 +635,17 @@ class RestProxy internal constructor(
         val sessionDirectory = sessionId?.takeIf { it != "status" }?.let(::sessionScope)
         val options = RequestOptions(isCancelled = isCancelled, directory = sessionDirectory)
         send?.let { promptAdmissions.check(it.sessionId, it.started, options::checkCancelled) }
+        var preparedTurn: SessionSend? = null
         val outgoing = if (method == "POST" && sessionId != null && request.segments.size == 3 && request.segments[2] in PROMPT_ACTIONS) {
             val directory = transferDirectory ?: request.query["directory"]?.firstOrNull() ?: sessionDirectory ?: backend.workspaceDirectory()
-            selections.rules.prepareTurn(sessionId, directory)
+            val message = body.asObjectOrNull()
+            val turn = SessionSend(message, isCommand = request.segments[2] == "command",
+                returnsHeld = message.str("messageID") != null, isCancelled = isCancelled).also { preparedTurn = it }
+            if (selections.rules.prepareTurn(sessionId, directory, turn) && turn.returnsHeld) {
+                send?.let { promptAdmissions.check(it.sessionId, it.started, options::checkCancelled) }
+                // The view, the queue and later checks all find a message by its ID, so its sender renews it.
+                throw varro.server.HeldBeforeAdmissionException()
+            }
             withPromptGuidance(body, sessionId, directory)
         } else if (method == "POST" && reply?.first() == "permission") {
             limitApproval(path, body, options.copy(directory = request.query["directory"]?.firstOrNull() ?: backend.workspaceDirectory()))
@@ -636,6 +654,7 @@ class RestProxy internal constructor(
             titleFallback.onExplicitRename(sessionId)
         }
         fun dispatch(scoped: RequestOptions = options) = backend.request(method, path, outgoing, scoped).data
+        var posted = false
         fun beforePrompt(send: Send) {
             if (send.automatic) {
                 val pool = checkNotNull(continuations)
@@ -649,6 +668,7 @@ class RestProxy internal constructor(
                 }
             }
             options.checkCancelled()
+            posted = true
         }
         fun <T> admit(send: Send, post: () -> T): T {
             val response = promptAdmissions.admit(send.sessionId, send.started, options::checkCancelled, post)
@@ -659,7 +679,7 @@ class RestProxy internal constructor(
                 onPromptAdmitted(send.sessionId, body.asObjectOrNull().str("messageID"), send.requestedAt)
             return response
         }
-        val result = when {
+        val result = try { when {
             stop != null -> stopSession(requireNotNull(sessionId), stop, body.asObjectOrNull().bool("hold") == true, options) { dispatch() }
             method == "POST" && (request?.pathname == "/session" ||
                 sessionId != null && request.segments.size == 3 && request.segments[2] == "fork") -> creations.track { dispatch() }
@@ -667,6 +687,10 @@ class RestProxy internal constructor(
             // V2 session setup and `/wait` must not hold an interrupt; only its admission POST is ordered.
             backend.apiVersion == 2 -> dispatch(options.copy(admitPrompt = { post -> admit(send, post) }, beforePrompt = { beforePrompt(send) }))
             else -> admit(send) { dispatch(options.copy(beforePrompt = { beforePrompt(send) })) }
+        } } catch (failure: Exception) {
+            // An uncertain send can still have started a turn.
+            preparedTurn?.takeIf { send != null && (!posted || startedNoTurn(failure)) }?.let { selections.rules.turnNotSent(sessionId!!, it) }
+            throw failure
         }
         if (method == "GET" && request?.pathname == "/mcp") {
             // Only a host-owned editor connection can mark a tool as eligible for automatic lookup.
@@ -791,9 +815,9 @@ class RestProxy internal constructor(
             requestDirectories.require(id, directory)
             if (id !in store.hiddenSessionIds && !trash.isHidden(id)) {
                 transfers?.checkWritable(id)
-                selections.rules.prepareTurn(id, directory)
-                options.checkCancelled()
-                val outgoing = withPromptGuidance(body, id, directory)
+                val turn = SessionSend(body, isCancelled = options.isCancelled)
+                if (selections.rules.prepareTurn(id, directory, turn))
+                    body.addProperty("messageID", OpenCodeId.renew(body.str("messageID")!!))
                 val posting = AtomicBoolean(false)
                 fun beforePrompt() {
                     if (continuations?.mayStart(id) != true) throw StoppedBeforeAdmissionException()
@@ -803,11 +827,18 @@ class RestProxy internal constructor(
                 }
                 val send = options.copy(timeoutMs = 35_000, deadlineNanos = null, beforePrompt = ::beforePrompt,
                     isCancelled = { disconnected() || (!posting.get() && cancelled()) })
-                if (backend.apiVersion == 2) {
-                    backend.request("POST", "$path/prompt_async", outgoing, send.copy(
-                        admitPrompt = { post -> promptAdmissions.admit(id, started, options::checkCancelled, post) }))
-                } else promptAdmissions.admit(id, started, options::checkCancelled) {
-                    backend.request("POST", "$path/prompt_async", outgoing, send)
+                try {
+                    options.checkCancelled()
+                    val outgoing = withPromptGuidance(body, id, directory)
+                    if (backend.apiVersion == 2) {
+                        backend.request("POST", "$path/prompt_async", outgoing, send.copy(
+                            admitPrompt = { post -> promptAdmissions.admit(id, started, options::checkCancelled, post) }))
+                    } else promptAdmissions.admit(id, started, options::checkCancelled) {
+                        backend.request("POST", "$path/prompt_async", outgoing, send)
+                    }
+                } catch (failure: Exception) {
+                    if (!posting.get() || startedNoTurn(failure)) selections.rules.turnNotSent(id, turn)
+                    throw failure
                 }
                 interruptIfStopped(id, 0, directory)
             }
@@ -1178,6 +1209,8 @@ class RestProxy internal constructor(
             pathname == ApiRoutes.Endpoints.PROMPT_COMPLETION_MODELS -> services.promptCompletionModels(isCancelled)
             pathname == ApiRoutes.Endpoints.PROMPT_COMPLETION -> services.completePrompt(body, q("directory"), isCancelled)
             pathname == ApiRoutes.Endpoints.PROMPT_COMPLETION_TEST -> services.testPromptCompletion(body, isCancelled)
+            pathname == ApiRoutes.Endpoints.DICTATION_POLISH -> services.polishDictation(body, q("directory"), isCancelled)
+            pathname == ApiRoutes.Endpoints.SHELL_TITLE -> services.shellTitle(body, q("directory"), isCancelled)
             pathname == ApiRoutes.Endpoints.MODEL_PRICING ->
                 modelPricing.get(q("providerID")!!, q("modelID")!!) ?: JsonNull.INSTANCE
 
@@ -1506,6 +1539,12 @@ class RestProxy internal constructor(
             recovery && apiVersion == 2 && method == "POST" &&
                 Regex("^/session/[^/]+/(?:prompt_async|message|command)$").matches(path.substringBefore('?'))
 
+        private val REJECTED = Regex("^(400|401|403|404|405|413|415|422|429) ")
+        internal fun isRejected(failure: Exception) = REJECTED.containsMatchIn(failure.message.orEmpty())
+
+        /** OpenCode refused the prompt, or no connection was made to send it. Any other failure is uncertain. */
+        internal fun startedNoTurn(failure: Exception) = isRejected(failure) ||
+            generateSequence<Throwable>(failure) { it.cause }.take(10).any { it is java.net.ConnectException }
         private val PROMPT_ACTIONS = setOf("prompt_async", "message", "command")
         private const val MAX_PREPARING_PROMPTS = 1_000
 

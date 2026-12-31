@@ -7,6 +7,7 @@ import org.junit.Test
 import varro.host.PermissionRule
 import varro.host.SessionPermissionRules
 import varro.host.SessionRules
+import varro.host.SessionSend
 import varro.protocol.*
 import java.net.ServerSocket
 import java.nio.file.Files
@@ -48,7 +49,13 @@ class OpenCodeV1IntegrationTest {
                 assertEquals(listOf("fixture", "model", "high"), session.obj("model").let { listOf(it.str("providerID"), it.str("id"), it.str("variant")) })
                 assertEquals(sent, messages())
             }
-            rules.prepareTurn(id, directory)
+            // Default installs the agent's rules, which must not follow the chat to another agent.
+            rules.installMode(id, "default", agent, directory)
+            assertTrue(agent.first() in stored())
+            assertFalse(rules.prepareTurn(id, directory, SessionSend(Json.obj("agent" to "build"))))
+            assertEquals(listOf(denial), stored().filterNot { it.permission.startsWith("varro-rule-reset") })
+            assertEquals(listOf(denial), rules.own(id, directory))
+            assertEquals(sent, messages())
             assertTrue(rules.limitV1Approval(id, "bash", listOf("rm *", "rmdir *"), directory))
             assertTrue(notices.single().startsWith("Allowed in this session."))
             assertFalse(rules.limitV1Approval(id, "bash", listOf("git status *"), directory))
@@ -56,6 +63,30 @@ class OpenCodeV1IntegrationTest {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
             while (sent.single() !in updates() && System.nanoTime() < deadline) Thread.sleep(50)
             assertEquals(sent.toSet(), updates().toSet())
+        } finally { request("DELETE", "/session/$id") }
+    }
+
+    /** V1 accepts a prompt for an unknown agent, then reports an error and no turn. The next message must not wait for one. */
+    private fun verifyFailedStart(transport: OpenCodeTransport, events: List<JsonElement>, workspace: Path) {
+        val directory = workspace.toString()
+        fun request(method: String, path: String, body: JsonElement? = null, scope: String? = directory) =
+            transport.request(method, path, body, RequestOptions(directory = scope)).data
+        val rules = SessionRules({ 1 }, request = ::request)
+        val id = request("POST", "/session", Json.obj("title" to "Failed start")).asObjectOrNull().str("id")!!
+        try {
+            val body = Json.obj("agent" to "varro-missing-agent", "parts" to listOf(Json.obj("type" to "text", "text" to "Fixture")))
+            rules.prepareTurn(id, directory, SessionSend(body))
+            request("POST", "/session/$id/prompt_async", body)
+            rules.installMode(id, "default", listOf(PermissionRule("*", "*", "allow")), directory)
+            fun reported(type: String) = events.mapNotNull(ServerEvents::parse).filter { it.type == type && it.properties.str("sessionID") == id }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60)
+            while (reported("session.error").isEmpty() && System.nanoTime() < deadline) Thread.sleep(50)
+            rules.turnFailed(id, reported("session.error").first().properties.obj("error"))
+            assertTrue(reported("session.status").none { it.properties.obj("status").str("type") == "busy" })
+            val started = System.nanoTime()
+            val next = Json.obj("agent" to "plan", "model" to Json.obj("providerID" to "fixture", "modelID" to "model"))
+            assertFalse(rules.prepareTurn(id, directory, SessionSend(next)))
+            assertTrue(System.nanoTime() - started < TimeUnit.SECONDS.toNanos(5))
         } finally { request("DELETE", "/session/$id") }
     }
 
@@ -94,8 +125,9 @@ class OpenCodeV1IntegrationTest {
             }.start()
         var process = launch()
         val events = CopyOnWriteArrayList<JsonElement>()
+        var listener: ((JsonElement) -> Unit)? = null
         val transport = OpenCodeTransport({ "http://127.0.0.1:$port" }, { workspace.toString() },
-            { ServerStatus.Running("http://127.0.0.1:$port", EventStreamState.HEALTHY) }, { false }, {}, events::add,
+            { ServerStatus.Running("http://127.0.0.1:$port", EventStreamState.HEALTHY) }, { false }, {}, { events.add(it); listener?.invoke(it) },
             { OpenCodeConnection.authorization("fixture-password") }, root.resolve("annotations"))
         try {
             val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(45)
@@ -136,6 +168,8 @@ class OpenCodeV1IntegrationTest {
             assertEquals(false, transport.request("GET", "/config").data.asObjectOrNull().obj("mcp").obj("fixture-docs").bool("enabled"))
             transport.startEventStream()
             verifySessionRules(transport, events, workspace)
+            verifyFailedStart(transport, events, workspace)
+            verifyRalphFailure(transport, workspace) { listener = it }
             val metadata = Json.obj("varro" to Json.obj("setup" to Json.obj("kind" to "mcp", "scope" to "project")))
             val session = transport.request("POST", "/session", Json.obj("title" to "Isolated V1 compatibility", "metadata" to metadata)).data.asObjectOrNull()!!
             val id = session.str("id")!!

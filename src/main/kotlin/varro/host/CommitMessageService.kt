@@ -2,6 +2,7 @@ package varro.host
 
 import com.google.gson.JsonArray
 import com.google.gson.JsonElement
+import com.google.gson.JsonObject
 import com.intellij.openapi.diagnostic.logger
 import com.intellij.openapi.project.Project
 import varro.protocol.Json
@@ -9,7 +10,6 @@ import varro.protocol.asObjectOrNull
 import varro.protocol.arr
 import varro.protocol.obj
 import varro.protocol.str
-import varro.server.OpenCodeServer
 import varro.server.OpenCodeResponse
 import varro.server.RequestOptions
 import varro.settings.VarroSettings
@@ -32,11 +32,16 @@ class CommitMessageService internal constructor(
     private val settings: VarroSettings,
     private val baseDirectory: () -> String?,
     private val apiVersion: () -> Int,
+    /** The sidebar chat's model. Its provider decides which small model is preferred. */
+    private val activeChatModel: () -> JsonObject? = { null },
+    isOpenAIPro: (directory: String?) -> Boolean = { false },
     private val request: (String, String, JsonElement?, RequestOptions) -> OpenCodeResponse,
 ) {
-    constructor(project: Project, server: OpenCodeServer, settings: VarroSettings) : this(
-        settings, { project.basePath }, { server.transport.apiVersion }, server.transport::request,
+    internal constructor(project: Project, service: VarroProjectService) : this(
+        service.settings, { project.basePath }, { service.server.transport.apiVersion }, service::activeChatModel,
+        service::isOpenAIPro, service.server.transport::request,
     )
+    private val textModel = TextModelSelection(request, isOpenAIPro)
     private val log = logger<CommitMessageService>()
 
     sealed interface Result {
@@ -56,9 +61,9 @@ class CommitMessageService internal constructor(
         options.checkCancelled()
         if (diff.isBlank()) return Result.NoChanges
 
-        val model = resolveModel(options)
+        // Without a model, OpenCode uses its default.
+        val model = textModel.resolve(activeChatModel(), "low", options, settings.commitMessageModel)
         options.checkCancelled()
-        if (model == null) return Result.Failed("No model is configured. Set one in Settings | Tools | Varro, or connect a provider.")
 
         val bounded = if (diff.length > MAX_DIFF_CHARS) {
             // A very large diff is truncated rather than refused: the subject line
@@ -74,8 +79,7 @@ class CommitMessageService internal constructor(
             val text = buildPrompt(bounded, recentMessages, rules)
             val generated = OneShotGeneration(request).generate(
                 apiVersion(), PromptTrace(request, { settings.chatPromptTrace }).prompt("commit-message", text, options),
-                Json.obj("providerID" to model.first, "modelID" to model.second),
-                options,
+                model, options,
             )
             val reply = generated ?: run {
                 options.checkCancelled()
@@ -104,28 +108,6 @@ class CommitMessageService internal constructor(
         }
     }
 
-    private fun resolveModel(options: RequestOptions): Pair<String, String>? {
-        val configured = settings.commitMessageModel.trim()
-        if (configured.isNotEmpty()) {
-            val provider = configured.substringBefore('/', "")
-            val model = configured.substringAfter('/', "")
-            if (provider.isNotEmpty() && model.isNotEmpty()) return provider to model
-        }
-
-        // Fall back to whatever OpenCode considers the default, so the feature
-        // works without any Varro-specific configuration.
-        return runCatching {
-            val record = request(
-                "GET",
-                "/model/default",
-                null, options,
-            ).data.asObjectOrNull()
-            val provider = record.str("providerID") ?: return@runCatching null
-            val model = record.str("modelID") ?: return@runCatching null
-            provider to model
-        }.getOrNull()
-    }
-
     private fun createHelperSession(options: RequestOptions): String? = runCatching {
         request(
             "POST",
@@ -135,14 +117,17 @@ class CommitMessageService internal constructor(
         ).data.asObjectOrNull()?.str("id")
     }.getOrNull()
 
-    private fun prompt(sessionId: String, text: String, model: Pair<String, String>, options: RequestOptions): String {
+    private fun prompt(sessionId: String, text: String, model: JsonObject?, options: RequestOptions): String {
         val response = request(
             "POST",
             "/session/${encode(sessionId)}/prompt_async",
             Json.obj(
-                "model" to Json.obj("providerID" to model.first, "modelID" to model.second),
                 "parts" to JsonArray().apply { add(Json.obj("type" to "text", "text" to text)) },
             ).apply {
+                if (model != null) {
+                    add("model", Json.obj("providerID" to model.get("providerID"), "modelID" to model.get("modelID")))
+                    model.str("variant")?.let { addProperty("variant", it) }
+                }
                 val trace = PromptTrace(request, { settings.chatPromptTrace }).prompt("commit-message", "", options, helperSessionID = sessionId)
                 if (trace.isNotEmpty()) addProperty("system", trace)
             },

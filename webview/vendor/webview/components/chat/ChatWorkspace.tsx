@@ -1,11 +1,14 @@
+import profileIcon from 'iconoir/icons/profile-circle.svg';
+import wifiWarningIcon from 'iconoir/icons/wifi-warning.svg';
 import { Show, Loading, createMemo, createSignal, lazy, onSettled, untrack } from 'solid-js';
 import { Portal } from '@solidjs/web';
 import { MessageList } from '../MessageList';
 import { ChatInput, type QuotaResetSection } from '../ChatInput';
 import { ActiveChatHeader, SessionPickerHeader } from './ChatHeader';
 import { WindowChatThemeToggle } from './WindowChatThemeToggle';
-import { SessionListView } from './SessionListView';
+import { activateSessionRow, SessionListView } from './SessionListView';
 import type { SessionIndicatorSets } from './SessionListView';
+import type { StatusSession } from './status-sessions';
 import type { SessionListFilter } from '../../lib/session-history';
 import type { SlowRequest } from '../../../shared/connection-notices';
 import { onMessage } from '../../lib/bridge';
@@ -23,11 +26,10 @@ import {
   state,
 } from '../../lib/state';
 import { isFunction } from '../../lib/runtime-values';
-import { wifiIcon } from '../../lib/ui-icons';
 import { SideQuestionDialog, type SideQuestionPlacement } from '../SideQuestionDialog';
 import { SideQuestionRow } from '../chat-input/SideQuestionRow';
 import { ManagedSubagentFooter } from './ManagedSubagentFooter';
-import { NoticeIcon } from '../Notice';
+import { ServiceSymbol } from '../ServiceStatus';
 import { SettingsPanelBoundary } from './SettingsPanelBoundary';
 import { SlowRequestsNotice, TransportNotice, TransportNoticeOverlay } from './TransportNotice';
 import {
@@ -113,6 +115,7 @@ function StandaloneSideQuestionRow(props: { isLast?: boolean }) {
 }
 
 function Conversation(props: {
+  atStartup: boolean;
   managedParentId: string | null;
   parentTitle: string | null;
   onReturnToParent(): void;
@@ -121,7 +124,7 @@ function Conversation(props: {
   const snapshots = createMessageSnapshots(() => state.messages);
   return (
     <MessageSnapshotsContext value={snapshots}>
-      <MessageList quotaResetSection={quotaResetSection()} />
+      <MessageList quotaResetSection={quotaResetSection()} atStartup={props.atStartup} />
       <Show
         when={props.managedParentId}
         fallback={<ComposerHost onQuotaResetSection={setQuotaResetSection} />}
@@ -172,6 +175,7 @@ export function ChatWorkspace(props: {
   completedSessionsCount: number;
   runningSessionsCount: number;
   pendingSessionsCount: number;
+  statusSessions: readonly StatusSession[];
   activePending: boolean;
   sessionSidebarFailedCount: number;
   sessionSidebarAttentionCount: number;
@@ -179,6 +183,7 @@ export function ChatWorkspace(props: {
   sessionSidebarCompletedCount: number;
   sessionSidebarRunningCount: number;
   sessionSidebarPendingCount: number;
+  sessionSidebarStatusSessions: readonly StatusSession[];
   activeTitle: string;
   activeBackTitle: string;
   showDesktopBackButton: boolean;
@@ -306,6 +311,15 @@ export function ChatWorkspace(props: {
       pendingCount={
         useSidebarCounts ? props.sessionSidebarPendingCount : props.pendingSessionsCount
       }
+      statusSessions={useSidebarCounts ? props.sessionSidebarStatusSessions : props.statusSessions}
+      onOpenStatusSession={(session, openInEditor) =>
+        activateSessionRow(
+          session,
+          null,
+          { embedded: useSidebarCounts, onActiveSessionReselect: showActiveSessionCue },
+          openInEditor
+        )
+      }
       showNewChatButton
       onMarkAllRead={markAllReadAction()}
       onBack={useSidebarCounts ? props.onOpenTopLevelSidebarSessions : props.onOpenParentSession}
@@ -337,6 +351,10 @@ export function ChatWorkspace(props: {
       completedCount={props.completedSessionsCount}
       runningCount={props.runningSessionsCount}
       pendingCount={props.pendingSessionsCount}
+      statusSessions={props.statusSessions}
+      onOpenStatusSession={(session, openInEditor) =>
+        activateSessionRow(session, null, {}, openInEditor)
+      }
       activePending={props.activePending}
       onBack={props.onOpenAllSessions}
       onOpenSubagents={props.onOpenSubagentSessions}
@@ -349,6 +367,12 @@ export function ChatWorkspace(props: {
       onCreateSession={props.onCreateSession}
     />
   );
+
+  // A transcript opened after the first render belongs to a chat switch, not to startup.
+  let startingUp = true;
+  onSettled(() => {
+    startingUp = false;
+  });
 
   const sessionSidebar = () => (
     <aside class="chat-session-sidebar" aria-label="Sessions">
@@ -399,6 +423,7 @@ export function ChatWorkspace(props: {
           when={activeRalphSessionId()}
           fallback={
             <Conversation
+              atStartup={startingUp}
               managedParentId={props.managedSubagentParentId}
               parentTitle={props.managedSubagentParentTitle}
               onReturnToParent={props.onReturnToManagedSubagentParent}
@@ -462,9 +487,9 @@ export function ChatWorkspace(props: {
       >
         <Show when={props.showReconnectBanner}>
           <TransportNotice
-            icon={wifiIcon}
-            title="Live updates are reconnecting"
-            message="Chat still works, but statuses may lag."
+            icon={wifiWarningIcon}
+            title="Reconnecting live updates"
+            message="Chat works. Statuses may lag."
             onDismiss={() => dismissConnectionNotice('reconnecting')}
           />
         </Show>
@@ -475,24 +500,22 @@ export function ChatWorkspace(props: {
 
       <Show when={props.showProviderSetupBanner}>
         <div
-          class={`chat-transport-banner chat-provider-setup-banner ${props.shouldRenderWorkspace ? 'chat-main-column' : ''}`}
+          class={`chat-transport-banner chat-provider-setup-banner service-notice ${props.shouldRenderWorkspace ? 'chat-main-column' : ''}`}
           role="status"
           aria-live="polite"
         >
-          <NoticeIcon tone="info" />
+          <ServiceSymbol icon={profileIcon} />
           <div class="chat-transport-copy">
             <span class="chat-transport-title">No providers connected</span>
-            <span class="chat-transport-message">
-              Connect a provider to choose a model and chat.
-            </span>
+            <span class="chat-transport-message">Connect a provider to start chatting.</span>
+            <button
+              type="button"
+              class="chat-provider-setup-action"
+              onClick={props.onConnectProvider}
+            >
+              Connect provider
+            </button>
           </div>
-          <button
-            type="button"
-            class="chat-provider-setup-action"
-            onClick={props.onConnectProvider}
-          >
-            Connect provider
-          </button>
         </div>
       </Show>
 

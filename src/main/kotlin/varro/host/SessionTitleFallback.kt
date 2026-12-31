@@ -13,7 +13,9 @@ internal class SessionTitleFallback(
     private val apiVersion: () -> Int,
     private val enabled: () -> Boolean,
     private val hide: (String) -> Unit,
+    isOpenAIPro: (directory: String?) -> Boolean = { false },
 ) {
+    private val textModel = TextModelSelection(request, isOpenAIPro)
     private val running = ConcurrentHashMap<String, AtomicBoolean>()
     private val attempts = ConcurrentHashMap<String, Int>()
     private val openings = linkedSetOf<String>()
@@ -48,7 +50,7 @@ internal class SessionTitleFallback(
                 val source = titleSource(messages.mapNotNull { it.asObjectOrNull() }) ?: return null
                 val images = source.images.isNotEmpty()
                 if (!images && !placeholder(original)) return null
-                val model = if (images) source.model else resolveModel(source.model, options)
+                val model = if (images) source.model else textModel.resolve(source.model, "none", options) ?: source.model
                 if (images && apiVersion() != 2 && model == null) return null
                 options.checkCancelled()
                 if (!enabled()) return null
@@ -131,27 +133,6 @@ internal class SessionTitleFallback(
             !BASE64.matches(url.substring(prefix.length))) return null
         return Json.obj("type" to "file", "mime" to mime, "url" to url).apply {
             part.text("filename")?.let { addProperty("filename", it) }
-        }
-    }
-
-    private fun resolveModel(currentModel: JsonObject?, options: RequestOptions): JsonObject? {
-        fun read(path: String) = try { request("GET", path, null, options).data.asObjectOrNull() }
-            catch (_: Exception) { options.checkCancelled(); null }
-        val small = read("/config").text("small_model")
-        if (small != null && small.indexOf('/') in 1 until small.lastIndex) {
-            return Json.obj("providerID" to small.substringBefore('/'), "modelID" to small.substringAfter('/'))
-        }
-        val route = currentModel ?: return null
-        val provider = read("/config/providers").elements("providers").mapNotNull { it.asObjectOrNull() }
-            .firstOrNull { it.str("id") == route.str("providerID") }
-        val variants = provider.obj("models").obj(route.str("modelID")!!).obj("variants")
-        val variant = variants?.entrySet()?.firstOrNull { (name, config) ->
-            val item = config.asObjectOrNull()
-            name.lowercase().replace(Regex("[-_]+"), " ") in setOf("none", "off", "disabled", "no reasoning", "no thinking") ||
-                listOf(item, item.obj("options")).any { (it.text("reasoningEffort") ?: it.text("reasoning_effort")).equals("none", true) }
-        }?.key ?: route.text("variant")
-        return Json.obj("providerID" to route.get("providerID"), "modelID" to route.get("modelID")).apply {
-            if (variant != null) addProperty("variant", variant)
         }
     }
 

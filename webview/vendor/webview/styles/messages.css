@@ -110,13 +110,14 @@
   z-index: var(--z-chrome-cover);
 }
 
-/* Final-answer markers and expanded activity guides paint into the track gutter. */
+/* Final-answer markers, expanded activity guides and running tool counts paint into the track gutter. */
 .interactive-list-track.virtualized
   .interactive-item-container:has(
     .assistant-turn-content-highlighted,
     .assistant-turn-content-planning,
     .assistant-message-flow-item-final,
-    .assistant-activity-details
+    .assistant-activity-details,
+    .active-tool-count-badge
   ) {
   contain: layout style;
 }
@@ -253,10 +254,9 @@
   }
 }
 
-.prompt-number-badge {
+.prompt-number-badge,
+.active-tool-count-badge {
   position: absolute;
-  top: -4px;
-  left: 0;
   z-index: var(--z-lifted);
   display: inline-flex;
   align-items: center;
@@ -278,10 +278,24 @@
   pointer-events: none;
 }
 
+.prompt-number-badge {
+  top: -4px;
+  left: 0;
+}
+
+.active-tool-count-badge {
+  right: -4px;
+  bottom: -4px;
+  border: 1px solid var(--color-vscode-card-border);
+  background: var(--color-vscode-sidebar);
+  box-shadow: none;
+  color: var(--color-vscode-fg);
+}
+
 .user-message-continuation .prompt-number-badge,
 .prompt-number-badge-continuation {
   background: #999;
-  color: #333;
+  color: black;
 }
 
 .assistant-turn-content {
@@ -1026,7 +1040,8 @@
 }
 
 .assistant-read-overlay-inner {
-  width: min(100%, var(--chat-content-max-width));
+  /* The overlay is portaled outside the chat, so read the chat preference directly. */
+  width: min(100%, var(--varro-chat-max-width));
   margin: 0 auto;
 }
 
@@ -2646,6 +2661,29 @@ body:is(.vscode-light, .vscode-high-contrast-light) .chat-empty-logo {
   border: 0;
 }
 
+.rendered-markdown .link-with-punctuation,
+.rendered-markdown .link-with-punctuation > code.citation-path,
+.rendered-markdown .link-with-opening {
+  white-space: nowrap;
+}
+
+/* Allow a long URL or a multi-word title to wrap after its icon and first glyph. */
+.rendered-markdown .link-with-opening > a {
+  white-space: normal;
+}
+
+/* Reserve the punctuation's actual width before eliding a long directory. */
+.rendered-markdown .path-with-punctuation {
+  display: inline-flex;
+  align-items: baseline;
+  max-width: 100%;
+  white-space: nowrap;
+}
+
+.rendered-markdown .path-with-punctuation > span {
+  min-width: 0;
+}
+
 /* Long paths elide their middle so the file name stays visible. The anchor stays inline,
    keeping its border at the text baseline. Overflow clip preserves the label baseline. */
 .rendered-markdown .path-middle-truncate {
@@ -2671,6 +2709,7 @@ body:is(.vscode-light, .vscode-high-contrast-light) .chat-empty-logo {
 }
 
 /* Flex items copy as blocks; inline layout keeps copied paths on one line. */
+.is-copying-truncated-paths .rendered-markdown .path-with-punctuation,
 .is-copying-truncated-paths .rendered-markdown .path-middle-truncate,
 .is-copying-truncated-paths .rendered-markdown .path-middle-truncate > * {
   display: inline;

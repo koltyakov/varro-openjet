@@ -648,7 +648,12 @@ class OpenCodeTransport(
 
     fun readHealthInfo(): HealthInfo = readHealthInfo(HEALTH_TIMEOUT_MS * 3) { false }
 
-    internal fun readHealthInfo(timeoutMs: Long, isCancelled: () -> Boolean): HealthInfo {
+    /** Finds out whether OpenCode answers, without showing a password to a server nobody approved. */
+    internal fun readAnonymousHealthInfo(): HealthInfo = probeHealth(HEALTH_TIMEOUT_MS * 3, authorize = false) { false }
+
+    internal fun readHealthInfo(timeoutMs: Long, isCancelled: () -> Boolean): HealthInfo = probeHealth(timeoutMs, authorize = true, isCancelled)
+
+    private fun probeHealth(timeoutMs: Long, authorize: Boolean, isCancelled: () -> Boolean): HealthInfo {
         val deadline = System.nanoTime() + java.util.concurrent.TimeUnit.MILLISECONDS.toNanos(timeoutMs)
         fun checkCurrent() {
             if (isCancelled() || disposed.get()) throw java.util.concurrent.CancellationException("OpenCode health probe cancelled")
@@ -676,7 +681,7 @@ class OpenCodeTransport(
             if (remaining <= 0) break
             val health = runCatching {
                 val builder = HttpRequest.newBuilder(URI.create("$url$path")).timeout(Duration.ofMillis(minOf(HEALTH_TIMEOUT_MS, remaining))).GET()
-                getAuthorization()?.let { builder.header("Authorization", it) }
+                if (authorize) getAuthorization()?.let { builder.header("Authorization", it) }
                 val response = await(client.sendAsync(builder.build(), HttpResponse.BodyHandlers.ofInputStream()))
                 val text = response.body().use { body ->
                     if (response.statusCode() !in 200..299) {

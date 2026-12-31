@@ -44,7 +44,7 @@ class OpenCodeProcess(
         if (serverStateDirectory == null) ServerOwnership(configuredPort())
         else ServerOwnership(configuredPort(), serverStateDirectory, serverStateDirectory)
     }
-    private var ownershipRegistered = false
+    @Volatile private var ownershipRegistered = false
     @Volatile private var serverPassword: String? = null
     @Volatile private var serverUsername = "opencode"
     private var credentialPort = 0
@@ -106,8 +106,14 @@ class OpenCodeProcess(
     fun verifyConnection(reconnect: Boolean = false) = ownership.verifyConnection(port, reconnect)
     val isCredentialOnly: Boolean get() = ownership.credentialOnly
     val registeredPid: Long? get() = ownership.registeredPid
+    internal val registeredListener: Long? get() = ownership.registeredListener(port)
+
+    /** Checks the private credentials again. They prove a Varro server whose process cannot be inspected. */
+    internal fun verifySavedCredentials(): Boolean = isCredentialOnly && runCatching { verifyConnection(reconnect = true) }.isSuccess
+    internal val holdsLaunchClaim: Boolean get() = ownership.holdsLaunchClaim
     fun registrationChanged(): Boolean = ownership.registrationChanged()
     fun beginLaunch(): Boolean = ownership.beginLaunch()
+    internal fun interruptedLaunch() = ownership.interruptedLaunch()
     fun endLaunch() = ownership.endLaunch()
     internal fun sharedFailure() = ownership.failure()
     internal fun replacementEvidence() = ownership.replacementEvidence()
@@ -123,12 +129,14 @@ class OpenCodeProcess(
         return true
     }
 
-    fun confirmOwnership(): Boolean {
+    fun confirmOwnership(isCancelled: () -> Boolean = { false }): Boolean {
         val pid = handler.get()?.process?.pid() ?: return false
         val registered = runCatching { ownership.register(port, pid, serverPassword, serverUsername, askAgentConfig.ownedPath) }
         ownershipRegistered = registered.getOrDefault(false)
         managed.set(ownershipRegistered)
         if (ownershipRegistered) return true
+        // Closing the project interrupts registration. Saved credentials would keep a server that nobody manages.
+        if (isCancelled()) return false
         val password = serverPassword
         if (password != null && ownership.retainConnection(port, password, serverUsername)) {
             handler.set(null)
@@ -141,6 +149,8 @@ class OpenCodeProcess(
 
     fun disconnect() {
         ownership.relinquish()
+        // An unconfirmed child stays with the thread that is starting it, which stops it.
+        if (isRunning && !ownershipRegistered) return
         managed.set(false)
         handler.set(null)
         ownershipRegistered = false
@@ -318,7 +328,13 @@ class OpenCodeProcess(
         }
     }
 
+    /** Disposal interrupts the start thread, which must still finish stopping its server. */
     private fun stopProcess(gracePeriodMs: Long) {
+        val interrupted = Thread.interrupted()
+        try { stopLaunched(gracePeriodMs) } finally { if (interrupted) Thread.currentThread().interrupt() }
+    }
+
+    private fun stopLaunched(gracePeriodMs: Long) {
         val processHandler = handler.getAndSet(null) ?: return
         managed.set(false)
         if (processHandler.isProcessTerminated) {

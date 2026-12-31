@@ -20,6 +20,7 @@ import com.intellij.openapi.util.Disposer
 import com.intellij.ui.jcef.JBCefBrowser
 import com.intellij.ui.jcef.JBCefJSQuery
 import varro.protocol.Json
+import varro.protocol.bool
 import varro.protocol.int
 import varro.protocol.long
 import varro.protocol.obj
@@ -95,6 +96,7 @@ class WebviewHost(
     private val disposed = AtomicBoolean(false)
     private val windowChatThemeReversed = AtomicBoolean(VarroSettings.getInstance().windowChatThemeReversed)
     private val chatFocused = AtomicBoolean(false)
+    private val composerFocused = AtomicBoolean(false)
     private var postedAttention: JsonObject? = null
     private val messages = java.util.concurrent.Executors.newSingleThreadExecutor { task ->
         Thread(task, "Varro messages $viewId").apply { isDaemon = true }
@@ -128,6 +130,9 @@ class WebviewHost(
         installAssetHandler()
         installLoadHandler()
         installThemeListeners()
+        varro.actions.DraftStartShortcut.install(component, this, { composerFocused.get() && isReady && component.isShowing }) {
+            post("host/draft-start")
+        }
         ProjectFileDropTarget.install(browser.component, this,
             canDropDatabase = { project.getService(DatabaseContextSource::class.java)?.canDrop(it) == true },
             databaseDrop = { attached ->
@@ -167,6 +172,11 @@ class WebviewHost(
 
     private fun dispatchMessage(message: JsonObject) {
         if (disposed.get()) return
+        // Shortcuts depend on this, so it does not wait behind other messages.
+        if (message.str("type") == "host/composer-focus") {
+            composerFocused.set(message.obj("payload").bool("focused") == true)
+            return
+        }
         val isOnScreen = presence.current()
         try {
             messages.execute {
@@ -345,6 +355,7 @@ class WebviewHost(
     private fun renderDocument(): String {
         outbound.documentLoading()
         presence.left()
+        composerFocused.set(false)
         if (ready.getAndSet(false)) onReadinessChanged()
         return runCatching {
             WebviewHtml.render(
@@ -373,6 +384,7 @@ class WebviewHost(
         starters.reset()
         metrics?.loading()
         presence.left()
+        composerFocused.set(false)
         if (ready.getAndSet(false)) onReadinessChanged()
         outbound.reset()
         drafts.reset()

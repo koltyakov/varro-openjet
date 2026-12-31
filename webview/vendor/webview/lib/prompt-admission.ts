@@ -1,4 +1,6 @@
 import { createSignal } from 'solid-js';
+import { HELD_BEFORE_ADMISSION } from '../../shared/opencode-endpoints';
+import { renewMessageID } from '../../shared/opencode-id';
 import { postMessage } from './bridge';
 import { getNewChatDraftGeneration } from './new-chat-draft';
 import { forgetStoppedSends } from './unconfirmed-send';
@@ -9,7 +11,11 @@ const preparing = new Map<string, { stopped: boolean; sessionId: string | null; 
 const stopping = new Map<string, { pending: Promise<void>; hold: boolean }>();
 const [revision, changed] = createSignal(0);
 
-export function beginPrompt(messageID: string, sessionID: string | null) {
+export function beginPrompt(
+  messageID: string,
+  sessionID: string | null,
+  previousMessageID?: string
+) {
   // A queued send may already have registered before claiming its dispatch lease.
   if (preparing.has(messageID)) return () => {};
   preparing.set(messageID, {
@@ -18,7 +24,10 @@ export function beginPrompt(messageID: string, sessionID: string | null) {
     draft: sessionID ? undefined : getNewChatDraftGeneration(),
   });
   changed((value) => value + 1);
-  postMessage({ type: 'session/send-pending', payload: { messageID, pending: true } });
+  postMessage({
+    type: 'session/send-pending',
+    payload: { messageID, pending: true, previousMessageID },
+  });
   return () => {
     preparing.delete(messageID);
     changed((value) => value + 1);
@@ -57,6 +66,29 @@ export function pendingDraftTarget() {
 
 export function promptStopped(messageID: string) {
   return preparing.get(messageID)?.stopped === true;
+}
+
+/**
+ * Sends a prompt, and again under a new ID each time the host held it until another turn ended.
+ * `renew` moves whatever tracks the prompt to the new ID. A Stop still finds it by the first one.
+ */
+export async function sendRenewing<T>(
+  messageID: string,
+  send: (messageID: string) => Promise<T>,
+  renew?: (messageID: string, previousID: string) => Promise<void>
+): Promise<T> {
+  for (let id = messageID; ;) {
+    try {
+      return await send(id);
+    } catch (err) {
+      const isHeld = err instanceof Error && err.message === HELD_BEFORE_ADMISSION;
+      if (!isHeld || promptStopped(messageID)) throw err;
+      const previousID = id;
+      id = renewMessageID(previousID);
+      await renew?.(id, previousID);
+      if (promptStopped(messageID)) throw err;
+    }
+  }
 }
 
 export function adoptPreparingPrompts(sessionID: string) {

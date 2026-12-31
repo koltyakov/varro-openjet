@@ -700,6 +700,8 @@ export const VARRO_API_ENDPOINTS = {
   promptCompletion: `${VARRO_API_NAMESPACE}/prompt-completion`,
   promptCompletionModels: `${VARRO_API_NAMESPACE}/prompt-completion/models`,
   promptCompletionTest: `${VARRO_API_NAMESPACE}/prompt-completion/test`,
+  dictationPolish: `${VARRO_API_NAMESPACE}/dictation-polish`,
+  shellTitle: `${VARRO_API_NAMESPACE}/shell-title`,
   modelPricing: `${VARRO_API_NAMESPACE}/model-pricing`,
   startupDiagnostics: `${VARRO_API_NAMESPACE}/startup-diagnostics`,
   providerLimit: `${VARRO_API_NAMESPACE}/provider-limit`,
@@ -1046,6 +1048,20 @@ export function isDesktopSessionPaneSide<T>(value: T): value is T & DesktopSessi
   return value === 'left' || value === 'right' || value === 'hidden';
 }
 
+export type ChatMaxWidth = 'narrow' | 'standard' | 'wide' | 'extraWide';
+
+export function isChatMaxWidth<T>(value: T): value is T & ChatMaxWidth {
+  return value === 'narrow' || value === 'standard' || value === 'wide' || value === 'extraWide';
+}
+
+export type ComposerMaxWidth = 'matchChat' | 'compact' | Exclude<ChatMaxWidth, 'extraWide'>;
+
+export function isComposerMaxWidth<T>(value: T): value is T & ComposerMaxWidth {
+  return (
+    value === 'matchChat' || value === 'compact' || (isChatMaxWidth(value) && value !== 'extraWide')
+  );
+}
+
 /** How plain Enter delivers a message while the session is busy; Cmd/Ctrl+Enter uses the other. */
 export type BusySendMode = 'queue' | 'steer';
 export type DraftScope = 'shared' | 'perSession';
@@ -1196,6 +1212,7 @@ export type InitialWebviewState = {
   expandThinking?: boolean;
   groupActiveEdits?: boolean;
   answerScrollGestures?: boolean;
+  autoHideScrollbar?: boolean;
   showChangedFiles?: boolean;
   showAutoApproveDots?: boolean;
   busySendMode?: BusySendMode;
@@ -1203,6 +1220,7 @@ export type InitialWebviewState = {
   remoteImages?: RemoteImageMode;
   promptCompletionModel?: string;
   followupsEnabled?: boolean;
+  shellTitlesEnabled?: boolean;
   followupModel?: string;
   debugShowQuotaWarning?: boolean;
   debugResetWarningDays?: number;
@@ -1211,6 +1229,8 @@ export type InitialWebviewState = {
   autoAttachActiveFile?: boolean;
   desktopSessionPaneSide?: DesktopSessionPaneSide;
   defaultPermissionMode?: PermissionMode;
+  chatMaxWidth?: ChatMaxWidth;
+  composerMaxWidth?: ComposerMaxWidth;
   chatFontSize: number;
   chatEditorFontSize: number;
   chatFontFamily: string;
@@ -1660,7 +1680,10 @@ export type WebviewMessage =
       };
     }
   | { type: 'api/cancel'; payload: { id: number; cancelKey: string } }
-  | { type: 'session/send-pending'; payload: { messageID: string; pending: boolean } }
+  | {
+      type: 'session/send-pending';
+      payload: { messageID: string; pending: boolean; previousMessageID?: string };
+    }
   | { type: 'ralph/start'; payload: { config: RalphConfig } }
   | { type: 'ralph/stop'; payload: { managerSessionId: string } }
   | { type: 'ralph/pause'; payload: { managerSessionId: string } }

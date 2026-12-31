@@ -206,6 +206,8 @@ The authenticated V2 HTTP PID must match the OS listener, with `/api/status` fal
 Recovery publishes a new owner and drops obsolete injected configuration. Generic private-credential
 attachment and PID-free companions remain read-only and do not rewrite ownership evidence.
 
+Servers of another OS user, or whose owner cannot be verified, need [approval](server-ownership.md#connection-approval) before the first authenticated request. They are attach-only.
+
 With automatic startup disabled and no managed process, the connection is attach-only. It uses the configured port and skips local service discovery, ownership recovery and CLI maintenance. Model routing reads the server's configuration, and summaries and usage reports use API history rather than local databases. Usage reports support up to 250 sessions through the API. File-based configuration, quota polling with local credentials, local CLI actions and local history import report that the action must run on the server host. Session permissions and API-backed Markdown transcript export remain available.
 
 Attach-only V2 connections can read OpenAI subscription quotas using the active
@@ -238,6 +240,8 @@ read does not fall back to a local account.
 | `util/opencode-request.ts` | `server/OpenCodeRequestScope.kt` |
 | `util/opencode-path-aliases.ts`, `local-session-directories.ts` | `server/OpenCodePathAliases.kt`, `server/RealPaths.kt`, `host/LocalSessionDirectories.kt` |
 | `commit-message-service.ts` | `host/CommitMessageService.kt` |
+| `dictation-polish-service.ts`, `shared/dictation-polish.ts` | `host/DictationPolishService.kt` |
+| `shell-title-service.ts`, `shared/shell-title.ts` | `host/ShellTitleService.kt` |
 | `provider-limit-service.ts`, `provider-limits/` | `host/ProviderQuotaBackend.kt` and `host/quota/` |
 | Workspace Memento stores | `store/VarroStore.kt`, `store/JsonJournal.kt` |
 | Shared model preferences | `store/VarroModelStore.kt` |
@@ -338,7 +342,7 @@ With a local Hex model, `HexRecording` streams audio from Hex's loopback API, an
 | State | Owner and storage |
 | --- | --- |
 | IDE settings and shared model preferences | Application-level `VarroSettings` and `VarroModelStore`, in the IDE configuration's `varro-openjet.xml` |
-| Session models, permission modes, plan state, unread state and project UI preferences | Project-level `VarroStore`, in the project's workspace file (`.idea/workspace.xml`). Earlier versions used the shared `.idea/varro-openjet.xml`, which is migrated on first load |
+| Session models, permission modes, plan state and project UI preferences | Project-level `VarroStore`, in the project's workspace file (`.idea/workspace.xml`). Earlier versions used the shared `.idea/varro-openjet.xml`, which is migrated on first load |
 | Shared session read times | Application-level `SessionReadStore`, in the IDE configuration's `varro-openjet-session-reads.xml` (not roamed). Monotonic per-session timestamps from `session-read-state/update`, bounded to the newest 8,192. Every project window receives changes as `session-read-state/sync` and suppresses completion alerts the read already covers |
 | Pinned chats, ToDo marks and Varro's recycle bin | Application-level `SharedSessionMarks`, in `session-marks/{pins,todos,trash}.json` under the shared native Varro state root, or under `$VARRO_TEST_STATE_ROOT`. Varro in VS Code reads and writes the same files |
 | Drafts and view snapshots | `VarroStore.viewStates`, keyed by view ID, through `host/view-state` |
@@ -480,7 +484,8 @@ connections cannot open remote paths as local projects.
 
 - **Layers.** The list holds the mode's rules, then the user's own. `SessionPermissionRules.split` is the only place that separates them, by content or by the start recorded in `metadata.varro.permissionRulesStart`. A mode change keeps the user's denials and resets their approvals.
 - **V1 appends.** V2 replaces the list, but V1 adds each update to it and copies old denials into new subagents. When a save removes a denial or an `external_directory` rule, `V1SessionRules` replaces the list through an empty `noReply` message and then deletes that message. The new rules are first stored in `metadata.varro.permissionRulesReplacement`, so a failure or restart can finish the change. `OpenCodeTransport` drops the event for that message.
-- **Sends wait.** `RestProxy` and `RalphRunner` call `prepareTurn` before a V1 prompt or command. It finishes any open replacement and fails the send when the rules are not confirmed. V2 sends make no extra request.
+- **Sends wait.** `RestProxy` and `RalphRunner` call `prepareTurn` before every prompt or command. On V1 it finishes any open replacement and removes agent rules that a change to Default left behind, because they would apply to whichever agent runs next. If a running turn blocks this, it retries for up to 10 seconds outside the lock, then fails the send. V1 before 1.18.15 never answers a message whose ID is older than the last reply, so a held message fails with `HeldBeforeAdmissionException` and its sender renews the ID.
+- **V2 Auto keeps denials.** Auto starts with `* -> ask`, which on its own lifts every configured denial. `AutoPermissionRules` therefore stores the denials that all agents share after the Auto rules, behind a `varro_auto_v1_<count>` marker. Only `OpenCodeV2Adapter` knows about them: it adds them on create and update and removes them from every session it returns. `prepareTurn` saves the Auto rules again before each send, so config changes apply. OpenCode can list agents before it has added the configured rules, so the adapter waits up to 20 seconds for them. If it cannot read them, the save or the send fails.
 - **V1 server approvals.** V1 checks its server-wide approvals after all session rules. When an `always` reply would override a session denial, `RestProxy` adds the approval to the asking session and replies `once`.
 
 `ProjectPermissionConfig` writes project rules to an existing `opencode.jsonc`, otherwise `opencode.json`. It edits only the effective permission property, preserving unrelated JSONC comments and formatting. Permission and provider-policy writers share per-path locks, prepare an atomic replacement, and reject a file changed externally before replacement.
@@ -493,7 +498,7 @@ Only ready views can own automatic permission handling, with the tool window pre
 
 `PermissionJudge` handles known read-only tools locally and can review other requests through a hidden child session with tools denied except structured output. It asks on invalid responses or review failures. The model selection checks the configured judge model, OpenCode's `small_model`, then a supplied fallback.
 
-Before other Auto reviewers, V2 shell and custom tool requests check fresh rules in the permission-owning session's directory. Grants must name a tool or server, and shell grants must scope the command. Every concrete resource needs a matching grant. Last-match `deny` rejects, and `ask` exceptions to an allowance require confirmation. Ordinary ask-by-default and unconfigured resources continue through the reviewers. Required confirmations always go to the user.
+Before other Auto reviewers, V2 requests are checked against the rules of the agent that asked, read in the permission-owning session's directory. Its assistant message names the agent. The last matching rule decides. `deny` rejects any tool. For shell and custom tools, an `allow` that names a tool or server, or scopes the shell command, approves the request, and an `ask` exception to a config allowance goes to the user. Allowances of other built-in tools still need a review. Ordinary ask-by-default and unconfigured resources continue through the reviewers. If the rules cannot be read within two seconds per request, the user decides. If the agent is unknown, config alone decides, and a grant needs every agent to allow it.
 
 The host checks the requesting assistant message against the resolved agent permissions from `/api/agent`. If the requesting agent is unknown, every agent must allow the request. Failed configuration checks ask the user. Effective configuration concatenates native permission arrays across sources. `NativePermissionRules` skips redundant project or global grants without crossing later overlapping ask or deny exceptions.
 
@@ -540,7 +545,7 @@ than becoming a fabricated empty list, so the composer can show only the agent r
 
 V2 pause markers live in `metadata.varro.pauses`, backed by the shared per-session annotation files. `SessionPauses` caps work periods at these markers in summaries and usage reports. REST summaries read current session metadata, and local usage reads V2 annotations alongside database records.
 
-`CommitMessageService` probes `/openapi.json` on V2 and prefers `/api/experimental/generate/text`, using the legacy `/api/experimental/generate` path only when the canonical path is absent. It uses the existing helper-session flow when the operation is absent or the server rejects the selected model before generation with the exact 400 unavailable or 404 model-not-found result. Provider errors, malformed replies and ambiguous failures do not trigger a second generation, including through the alias.
+`CommitMessageService` probes `/openapi.json` on V2 and prefers `/api/experimental/generate/text`, using the legacy `/api/experimental/generate` path only when the canonical path is absent. It uses the existing helper-session flow when the operation is absent or the server rejects the selected model before generation with the exact 400 unavailable or 404 model-not-found result. Provider errors, malformed replies and ambiguous failures do not trigger a second generation, including through the alias. `DictationPolishService` follows the same rules. It never logs the dictated text, stops after 90 seconds and rejects output that is empty or much longer than the dictation. `ShellTitleService` describes running commands and has no helper-session fallback. All views share one request per command, which ends after 15 seconds. It removes recognized credentials first and never logs the command.
 
 ## Authorization boundary
 

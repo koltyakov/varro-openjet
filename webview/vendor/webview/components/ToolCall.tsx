@@ -34,6 +34,7 @@ import {
   showFileDiffs,
 } from '../lib/state';
 import { formatDisplayPath, getLeafPathName, normalizePath } from '../lib/path-display';
+import { createActiveCommandTitle } from '../lib/active-command-title';
 import { useSecondClock } from '../lib/clock';
 import { formatCommandDisplay } from '../lib/command-display';
 import { formatCost, formatDuration, formatNumber, formatTokenCount } from '../lib/message-metrics';
@@ -73,6 +74,8 @@ import {
   type FollowupUsageView,
 } from '../lib/followup-usage';
 import { observeSubagentCard } from '../lib/subagent-visibility';
+import { openBackgroundProcessView } from '../lib/background-process-view';
+import { getBackgroundServiceForCall, observeServiceCard } from '../lib/background-services';
 import { createLineOverflow } from '../lib/line-overflow';
 import {
   getToolKind,
@@ -431,7 +434,9 @@ export function formatToolTitle(toolName: string, state: ToolPart['state']) {
     if (isString(url) && url.trim()) return url.trim();
   }
 
-  if (isCodeModeRun(toolName, state)) return formatCodeModeTitle(state);
+  if (isCodeModeRun(toolName, state)) {
+    return title && !isCodeModeTool(title) ? title : formatCodeModeTitle(state);
+  }
 
   // Running calls can carry the tool name as a placeholder title before output arrives.
   if (normalizedToolName === 'bash' && (!title || normalizeToolName(title) === 'bash')) {
@@ -2380,7 +2385,8 @@ function GenericToolCall(props: {
   const completedDurationLabel = () => formatVisibleToolDuration(completedDurationMs());
   const searchResultCount = () => getSearchResultCount(props.tool.tool, props.state);
   const pendingStartedAt = Date.now();
-  const hasRunningDuration = () => isTask() || isBash() || isApplyPatchTool(props.tool.tool);
+  const hasRunningDuration = () =>
+    isTask() || isBash() || isCodeMode() || isApplyPatchTool(props.tool.tool);
   const durationStartedAt = () => {
     if (!hasRunningDuration()) return null;
     if (props.state.status === 'running' || (props.state.status === 'completed' && isRunning()))
@@ -2456,8 +2462,67 @@ function GenericToolCall(props: {
     showHeaderCommandCopy() ? bashCommand() : undefined
   );
 
-  const bodyId = createUniqueId();
+  // A command still running as a background service opens the same details as its composer row.
+  const backgroundService = createMemo(() =>
+    isBash() ? getBackgroundServiceForCall(props.tool.sessionID, props.tool.callID) : undefined
+  );
+  const opensServiceDetails = () => !!backgroundService() && !isExpanded();
   let taskHeader: HTMLButtonElement | undefined;
+  const activeCommandTitle = createActiveCommandTitle(
+    () => {
+      const { state } = props;
+      // An open card shows its command, so a late title cannot move its content.
+      if (!isBash() || isExpanded()) return null;
+      if (state.status !== 'running' && !backgroundService()) return null;
+      const command = state.input?.command;
+      if (!isString(command)) return null;
+      const ownTitle = getStateTitle(state);
+      if (
+        ownTitle &&
+        normalizeToolName(ownTitle) !== 'bash' &&
+        normalizedComparableText(ownTitle) !== normalizedComparableText(command)
+      )
+        return null;
+      const background = !!backgroundService() || state.input?.background === true;
+      return {
+        command,
+        sessionID: props.tool.sessionID,
+        startedAt: background || state.status !== 'running' ? undefined : state.time.start,
+        waitingForPermission: props.waitingForPermission,
+      };
+    },
+    () => taskHeader
+  );
+  const headerTitle = () => activeCommandTitle() ?? props.title;
+  const activateHeader = () => {
+    const service = backgroundService();
+    // Details opened before the command became a service still close in place.
+    if (!service || isExpanded()) {
+      props.toggleExpand();
+      return;
+    }
+    const sessionID = props.tool.sessionID;
+    openBackgroundProcessView(
+      sessionID,
+      appState.sessions.find((session) => session.id === sessionID)?.directory,
+      service.id
+    );
+  };
+
+  const bodyId = createUniqueId();
+  const backgroundServiceID = createMemo(() => backgroundService()?.id);
+  createEffect(
+    () => ({
+      processID: backgroundServiceID(),
+      callID: props.tool.callID,
+      messageID: props.tool.messageID,
+      status: props.state.status,
+    }),
+    ({ processID, callID, messageID }) =>
+      processID && taskHeader
+        ? observeServiceCard(processID, { callID, messageID, element: taskHeader })
+        : undefined
+  );
   const observedTaskSessionId = createMemo(() => (isRunning() ? taskSessionId() : null));
   createEffect(observedTaskSessionId, (sessionId) => {
     const cleanups: Array<() => void> = [];
@@ -2479,10 +2544,13 @@ function GenericToolCall(props: {
           ref={(element) => {
             taskHeader = element;
           }}
-          onClick={props.toggleExpand}
-          disabled={!hasExpandableContent()}
-          aria-expanded={ariaBoolean(hasExpandableContent() ? isExpanded() : undefined)}
-          aria-controls={hasExpandableContent() ? bodyId : undefined}
+          onClick={activateHeader}
+          disabled={!hasExpandableContent() && !opensServiceDetails()}
+          aria-haspopup={opensServiceDetails() ? 'dialog' : undefined}
+          aria-expanded={ariaBoolean(
+            hasExpandableContent() && !opensServiceDetails() ? isExpanded() : undefined
+          )}
+          aria-controls={hasExpandableContent() && !opensServiceDetails() ? bodyId : undefined}
         >
           <ToolCallIcon
             toolName={props.tool.tool}
@@ -2500,12 +2568,13 @@ function GenericToolCall(props: {
           />
           <span
             ref={headerCommandLine.ref}
+            title={headerTitle() === props.title ? undefined : bashCommand()}
             class={`tool-invocation-title${taskAgentBadge() ? ' has-agent' : ''}${statusClass() === 'tool-status-running' && !isTask() ? ' shimmer-progress' : ''}`}
           >
             {/* The agent name truncates with its own ellipsis. When not even one letter
                 would fit, the badge wraps onto the title's clipped second line, so the icon
                 never shows alone and the title keeps its own ellipsis. */}
-            <Show when={taskAgentBadge()} fallback={props.title}>
+            <Show when={taskAgentBadge()} fallback={headerTitle()}>
               <span class="tool-invocation-title-text">{props.title}</span>
             </Show>
             <Show when={taskAgentBadge()}>
@@ -2561,7 +2630,10 @@ function GenericToolCall(props: {
               );
             }}
           </Show>
-          <Show when={completedDurationLabel()}>
+          <Show when={backgroundService()}>
+            <span class="chat-background-service-status">Running</span>
+          </Show>
+          <Show when={!backgroundService() && completedDurationLabel()}>
             <span class="tool-invocation-duration">{completedDurationLabel()}</span>
           </Show>
           <Show when={visibleRunningDurationLabel()}>
@@ -2596,7 +2668,7 @@ function GenericToolCall(props: {
                     : 'failed'}
             </span>
           </Show>
-          <Show when={hasExpandableContent()}>
+          <Show when={hasExpandableContent() || opensServiceDetails()}>
             <UiIcon
               source={navArrowRightIcon}
               class={`tool-invocation-chevron ${isExpanded() ? 'expanded' : ''}`}

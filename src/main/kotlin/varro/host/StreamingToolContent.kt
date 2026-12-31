@@ -4,9 +4,9 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import varro.protocol.*
 
-/** Routing-only state; original tool bodies stay in OpenCode rather than the browser store. */
+/** Keeps only routing, the running title and the input budget. Tool bodies stay in OpenCode rather than the browser store. */
 internal class StreamingToolContent {
-    private data class Tool(val name: String, val messageID: String?, var inputCharacters: Int)
+    private data class Tool(val name: String, val messageID: String?, val title: String?, var inputCharacters: Int)
     private val tools = LinkedHashMap<String, Tool>()
 
     @Synchronized fun clear() = tools.clear()
@@ -22,6 +22,9 @@ internal class StreamingToolContent {
         val previous = tools.remove(key)
         val tool = Tool(source.text("name") ?: source.text("tool") ?: previous?.name.orEmpty(),
             source.text("assistantMessageID") ?: previous?.messageID,
+            // Progress replaces its predecessor, and only the latest of a batch may be forwarded.
+            // Repeat the title so that a later update without one does not drop it.
+            source.text("title") ?: previous?.title.takeIf { type == "session.next.tool.progress" },
             if (type.endsWith("input.started")) 0 else previous?.inputCharacters ?: 0)
         tools[key] = tool
         while (tools.size > 1024) tools.remove(tools.keys.first())
@@ -72,6 +75,7 @@ internal class StreamingToolContent {
                     source.obj("structured").str(name)?.takeIf { it.length <= 256 }?.let { structured.addProperty(name, it) }
                 }
                 if (structured.size() > 0) properties.add("structured", structured)
+                tool.title?.let { properties.addProperty("title", it) }
             }
             "session.next.tool.success" -> {
                 val content = textContent(source.get("content"))
@@ -86,6 +90,7 @@ internal class StreamingToolContent {
                 val summary = state.obj("metadata")?.deepCopy() ?: Json.obj()
                 properties.add("provider", summary.remove("provider")); properties.add("result", summary.remove("result"))
                 properties.add("structured", summary)
+                tool.title?.let { properties.addProperty("title", it) }
             }
             "session.next.tool.failed" -> {
                 val metadata = source.obj("structured")?.deepCopy() ?: Json.obj()

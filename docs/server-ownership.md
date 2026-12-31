@@ -43,6 +43,68 @@ Explicit restart can transfer a live lease. Stopping the process holds the claim
 file and revalidates persisted ownership, so a retained child-process reference
 does not authorize termination after a transfer.
 
+### Connection approval
+
+`ServerConnectionAdmission` decides whether OpenJet may use a server, and `ServerOwnership`
+decides whether it may stop one. Approval never grants stop, restart or update rights, so
+an approved server is always attach-only.
+
+`ServerAccountInspector` compares the listener's account with the IDE's account. No visible
+process, several listeners on one port and a failed lookup all count as an unknown owner. If
+no process is visible and the port refuses connections, there is no server to ask about.
+
+| Server | Result |
+| --- | --- |
+| Matches a Varro lease, or was started by this window | Connects without an account lookup |
+| Same OS user | Connects |
+| Unknown owner, but private Varro credentials are verified | Connects |
+| Unknown owner | Asks, and asks again after a lost connection |
+| Another OS user | Asks, and asks again if the process changes |
+
+OpenJet inspects the server again after the answer and does not connect if its owner or
+process changed. Before approval it sends only a health request without credentials, except
+to servers found through a Varro or OpenCode registration. Requests on an approved
+connection repeat the check at most once per second. A connection to the user's own server
+is checked again only once its process has exited or the event stream was lost.
+
+An account lookup that times out is not an unknown owner. Saved consent does not cover it, and
+the question offers **Check again** instead of saving. A connection that was verified before
+never asks because of a timeout. Its requests fail until a lookup succeeds.
+
+**Always connect in this workspace** is stored in the project's workspace file as the exact
+URL with the owner's UID or SID, or with an unknown owner. It leaves out the process, so the
+server can restart. It replaces only the question; every check still runs. The choice is
+offered for a fixed port, and without automatic startup, where OpenJet always uses the same
+port. Otherwise a different server could later answer at the same address.
+
+A question releases the launch claim, so other windows can start a server meanwhile. It
+closes when the project closes or the connection is restarted. Background recovery never
+asks. After a rejection it can still connect to a Varro server that appears on its own.
+
+A rejected server stays rejected for everything that starts OpenCode implicitly, such as
+opening the chat. Restart and `VarroProjectService.awaitServer`, which commands use, pass
+`askAgain` and so ask once more. Background work must use `ensureServerStarted()` without it.
+
+### Interrupted startup
+
+A server becomes shared only once its lease is published. If the project closes before
+that, the thread starting the server stops it, and closing waits up to five seconds
+for this. A failed registration does not save credentials once the project is closing.
+
+If the IDE dies instead, its claim still names the launch. The claim gets the PID right
+after the spawn and the birth identity once it has been read, which can take a second on
+Windows. The next start settles such a claim before it connects to anything. It stops the
+recorded process and its descendants, because ending `cmd.exe` does not end the server
+behind it, and then starts a new server. Chats in the old server that another window had
+already reached are interrupted. Only a new start may do this. Periodic ownership checks
+leave an interrupted launch alone.
+
+A PID without a birth identity counts only if that process started no later than the claim
+was written. On macOS and Linux the launch token in the listener's environment also
+identifies it. A Windows claim without a PID identifies nothing, so its server keeps running
+and is used without stop rights. Current versions can leave such a claim only if they die
+within moments of the spawn. Older versions left them more often.
+
 Records use unique temporary files and atomic replacement, with retries for
 transient replacement failures. POSIX records are owner-readable and writable.
 Inspection failures preserve records. Malformed leases do not authorize recovery
@@ -63,4 +125,7 @@ restart. Idle maintenance uses the same checks.
 `ServerOwnershipTest` covers cross-host handoff, crashed-host recovery, legacy
 marker recovery, PID reuse, inspection failure, the macOS executable fallback, and
 100 eight-host election rounds with private-record rejection checks.
+`InterruptedLaunchTest` covers closing during startup and replacing a server left by a dead IDE.
+`ServerConnectionAdmissionTest` covers approval, rejection, saved consent and changed owners.
+`ServerConnectionApprovalTest` runs the same decisions through startup, requests and the event stream.
 `RestartPreflightTest` covers deleted directories and failed attention reads.

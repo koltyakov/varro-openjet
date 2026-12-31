@@ -183,6 +183,42 @@ class OpenCodeHostServices(
         return result
     }
 
+    private val textModel = TextModelSelection(server.transport::request, ::isOpenAIPro)
+
+    private val dictationPolish = DictationPolishService(
+        request = server.transport::request,
+        apiVersion = { server.transport.apiVersion },
+        awaitServer = ::awaitServer,
+        resolveModel = { chatModel, options -> textModel.resolve(chatModel, "low", options) },
+        hide = { id -> varro.store.VarroStore.getInstance(project).hideSession(id) },
+        cleanup = com.intellij.util.concurrency.AppExecutorUtil.getAppExecutorService(),
+    )
+
+    override fun polishDictation(body: JsonElement?, directory: String?, isCancelled: () -> Boolean): JsonObject =
+        dictationPolish.polish(body, directory ?: server.workspaceDirectory(), isCancelled)
+
+    private val shellTitles = ShellTitleService(
+        request = server.transport::request,
+        apiVersion = { server.transport.apiVersion },
+        isEnabled = { settings.chatShellTitlesEnabled },
+        resolveModel = { chatModel, options -> textModel.resolve(chatModel, "none", options) },
+        executor = com.intellij.util.concurrency.AppExecutorUtil.getAppExecutorService(),
+        baseDirectory = { globalConfigDirectory().toString() },
+    )
+
+    override fun shellTitle(body: JsonElement?, directory: String?, isCancelled: () -> Boolean): JsonObject =
+        shellTitles.generate(body, directory ?: server.workspaceDirectory(), isCancelled)
+
+    private fun awaitServer(isCancelled: () -> Boolean) {
+        val deadline = System.nanoTime() + 30_000_000_000L
+        while (server.currentStatus() !is varro.server.ServerStatus.Running) {
+            if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled")
+            check(System.nanoTime() - deadline < 0) { "OpenCode is not running." }
+            server.ensureStarted()
+            Thread.sleep(100)
+        }
+    }
+
     private val modelRouting = ModelRoutingService(
         settings = settings,
         readGlobalConfig = { requestGlobalConfig("GET") },
@@ -477,9 +513,9 @@ class OpenCodeHostServices(
             val session = server.transport.request("GET", "/session/${varro.server.OpenCodeV2Adapter.encode(id)}", options = options).data.asObjectOrNull()
             val directory = session.text("directory") ?: error("Cannot verify permission workspace")
             require(session.str("id") == id) { "Cannot verify permission session" }
-            // Configuration depends on the path OpenCode stored, which can be another spelling.
+            // Configuration depends on the path OpenCode stored, which can be another spelling. Each read has its own limit.
             fun read(path: String, limit: Int) = server.transport.request("GET", path,
-                options = options.copy(directory = directory, maxResponseBytes = limit.toLong(),
+                options = options.copy(directory = directory, maxResponseBytes = limit.toLong(), deadlineNanos = System.nanoTime() + 2_000_000_000L,
                     sessionLocation = id.takeIf { path == "/config" || path == "/api/agent" })).data
             ::read
         },
@@ -497,9 +533,13 @@ class OpenCodeHostServices(
         ChatReviewerModel.route(read("/config").str("small_model"))?.let { return it }
         return ChatReviewerModel.fromCatalog(read("/config/providers"), owning) {
             options.checkCancelled()
-            val status = providerQuotas.get("openai", null, options.directory)
-            status.str("status") == "available" && status.text("planName")?.trim()?.lowercase() in setOf("pro 5x", "pro 20x")
+            isOpenAIPro(options.directory)
         }
+    }
+
+    internal fun isOpenAIPro(directory: String?): Boolean {
+        val status = providerQuotas.get("openai", null, directory)
+        return status.str("status") == "available" && status.text("planName")?.trim()?.lowercase() in setOf("pro 5x", "pro 20x")
     }
 
     override fun judgePermission(body: JsonElement?): JsonObject = judge.judge(body)

@@ -212,5 +212,9 @@ class V1SessionRulesTest {
         val ids = List(50) { OpenCodeId.message(1_800_000_000_000) }
         assertEquals(ids.sorted(), ids)
         assertTrue(ids.all { it.matches(Regex("msg_[0-9a-f]{12}[0-9A-Za-z]{14}")) })
+        for (id in listOf(OpenCodeId.message(), OpenCodeId.automaticMessage())) {
+            assertTrue(OpenCodeId.renew(id) > id)
+            assertEquals(OpenCodeId.isAutomatic(id), OpenCodeId.isAutomatic(OpenCodeId.renew(id)))
+        }
     }
 }

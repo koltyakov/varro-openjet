@@ -100,6 +100,7 @@ internal object OpenCodeV2Events {
         }
         if (type in toolEvents) return next(properties.apply {
             add("callID", data.get("id")); add("structured", data.get("metadata"))
+            OpenCodeV2Projection.toolTitle(data.get("metadata"))?.let { addProperty("title", it) } ?: remove("title")
             val native = data.get("native")?.takeUnless { it.isJsonNull }
             add("provider", if (type == "session.tool.called") native ?: data.get("state") else data.get("state"))
             add("result", if (type == "session.tool.called") data.get("resultState") else native ?: data.get("resultState"))

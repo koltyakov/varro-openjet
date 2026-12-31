@@ -122,13 +122,15 @@ internal class AskAgentConfig(
             "permission" to Json.obj(
                 "*" to "deny", "read" to "allow", "glob" to "allow", "grep" to "allow",
                 "list" to "allow", "lsp" to "allow", "skill" to "allow", "webfetch" to "allow",
-                "websearch" to "allow", "question" to "allow",
+                "websearch" to "allow",
                 // OpenCode 2.7.0 replaced the webfetch tool with fetch() inside Code Mode. Every call a script
                 // makes still needs its own permission, so commands, edits and the OpenCode API stay denied.
                 "execute" to "allow",
                 // OpenCode tells the model not to call execute when no Code Mode tool is permitted. This
                 // read-only search of the model catalog keeps one available, so fetch() gets used.
                 "opencode_models" to "allow",
+                // Varro recognizes this agent by its rules in this order, also when VS Code started the server.
+                "question" to "allow",
             ),
         )
     }

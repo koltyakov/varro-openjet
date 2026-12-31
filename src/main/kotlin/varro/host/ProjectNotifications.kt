@@ -57,7 +57,7 @@ internal class ProjectNotifications(
     private val state = AttentionNotifications(::preferences, ::isFocused, ::inScope, dismiss = {
         runCatching { lastNotification?.expire() }.onFailure { log.warn("Could not dismiss Varro IDE notification", it) }
         lastNotification = null
-    }, readAt = { varro.store.SessionReadStore.getInstance().seenAt(it) }, loadTitle = ::loadTitle)
+    }, readAt = { varro.store.SessionReadStore.getInstance().seenAt(it) }, loadSession = ::loadDetails)
 
     init {
         app.messageBus.connect(this).subscribe(ApplicationActivationListener.TOPIC, object : ApplicationActivationListener {
@@ -177,8 +177,8 @@ internal class ProjectNotifications(
     }
 
     /** Shares a read already in flight. Delivery waits for the outcome, up to its own limit. */
-    private fun loadTitle(id: String) {
-        if (id !in loadingSessions && !readSession(id)) state.titleLoaded(id)
+    private fun loadDetails(id: String) {
+        if (id !in loadingSessions && !readSession(id)) state.sessionLoaded(id)
     }
 
     private fun readSession(id: String): Boolean {
@@ -187,7 +187,8 @@ internal class ProjectNotifications(
         val order = varro.server.ReadOrder.next()
         app.executeOnPooledThread {
             val session = runCatching {
-                server.transport.request("GET", "/session/$id", options = RequestOptions(isCancelled = { disposed })).data.asObjectOrNull()
+                server.transport.request("GET", "/session/$id", options = RequestOptions(timeoutMs = 2_000,
+                    maxResponseBytes = 2 * 1024 * 1024, quietFailures = true, isCancelled = { disposed })).data.asObjectOrNull()?.takeIf { it.text("id") == id }
             }.getOrElse { log.debug("Could not load notification session metadata", it); null }
             onEdt {
                 if (startedGeneration != generation) return@onEdt
@@ -196,7 +197,7 @@ internal class ProjectNotifications(
                     state.observeSession(session, readOrder = order)
                     session.text("parentID")?.let(::loadSession)
                 }
-                state.titleLoaded(id)
+                state.sessionLoaded(id)
             }
         }
         return true

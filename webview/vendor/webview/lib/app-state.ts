@@ -162,8 +162,10 @@ export interface AppState {
   draftScope: DraftScope;
   promptCompletionModel: string;
   followupsEnabled: boolean;
+  shellTitlesEnabled: boolean;
   showAutoApproveDots: boolean;
   answerScrollGestures: boolean;
+  autoHideScrollbar: boolean;
   followupModel: string;
   remoteImages: RemoteImageMode;
   debugShowQuotaWarning: boolean;
@@ -529,8 +531,10 @@ export function createAppState(): AppStateInstance {
     busySendMode: initialWebviewState.busySendMode === 'steer' ? 'steer' : 'queue',
     promptCompletionModel: initialWebviewState.promptCompletionModel ?? '',
     followupsEnabled: initialWebviewState.followupsEnabled ?? true,
+    shellTitlesEnabled: initialWebviewState.shellTitlesEnabled ?? true,
     showAutoApproveDots: initialWebviewState.showAutoApproveDots ?? false,
     answerScrollGestures: initialWebviewState.answerScrollGestures ?? true,
+    autoHideScrollbar: initialWebviewState.autoHideScrollbar ?? false,
     followupModel: initialWebviewState.followupModel ?? '',
     remoteImages: parseRemoteImageMode(initialWebviewState.remoteImages),
     debugShowQuotaWarning: initialWebviewState.debugShowQuotaWarning ?? false,

@@ -25,6 +25,25 @@ class EditorIntegrationTest {
         assertEquals("tsx", EditorIntegration.openTextExtension("TypeScriptReact"))
         assertNull(EditorIntegration.openTextExtension("kotlin"))
     }
+    @Test fun `pasted mentions resolve to existing workspace paths only`() {
+        val base = java.nio.file.Files.createTempDirectory("varro-mentions").toRealPath()
+        try {
+            val project = java.nio.file.Files.createDirectories(base.resolve("project/src")).parent
+            val other = java.nio.file.Files.createDirectories(base.resolve("other"))
+            for (file in listOf(project.resolve("src/App.kt"), other.resolve("Lib.kt"), base.resolve("outside.txt"))) java.nio.file.Files.writeString(file, "")
+            fun slashed(path: java.nio.file.Path) = path.toString().replace('\\', '/')
+            fun describe(path: String) = EditorIntegration.describeWithinRoots(path, listOf(project.toString(), other.toString()), project.toString())
+            fun found(path: java.nio.file.Path, relative: String, type: String) =
+                varro.protocol.Json.obj("path" to slashed(path), "relativePath" to relative, "type" to type)
+            assertEquals(found(project.resolve("src/App.kt"), "src/App.kt", "file"), describe("src/App.kt"))
+            assertEquals(found(project.resolve("src"), "src", "directory"), describe("src"))
+            assertEquals(found(other.resolve("Lib.kt"), slashed(other.resolve("Lib.kt")), "file"), describe("Lib.kt"))
+            for (missing in listOf("team/pkg", "example.com", "", "../outside.txt", base.resolve("outside.txt").toString())) assertNull(missing, describe(missing))
+        } finally {
+            base.toFile().deleteRecursively()
+        }
+    }
+
     @Test fun `response files without a line use registered editors rather than forcing text`() {
         for (line in listOf(null, 0, -1)) {
             var opened = 0

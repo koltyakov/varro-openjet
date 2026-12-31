@@ -80,7 +80,7 @@ class SessionTrash(
                 "archivedTimes" to Json.obj(),
                 "deletedAt" to now(), "expiresAt" to now() + RETENTION_MS, "retained" to true)) }
         }
-        store.removeSessionUnreadState(tree.keys)
+        store.forgetUnreadCompletions(tree.keys)
         val archivedTimes = Json.obj()
         tree.forEach { (sessionId, record) ->
             val archived = request("PATCH", "/session/${encode(sessionId)}",

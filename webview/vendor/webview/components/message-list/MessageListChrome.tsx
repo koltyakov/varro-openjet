@@ -10,6 +10,7 @@ import {
   untrack,
 } from 'solid-js';
 import { recheckSessionStatus } from '../../hooks/useOpenCode';
+import { createActiveCommandTitle } from '../../lib/active-command-title';
 import { useSecondClock } from '../../lib/clock';
 import { openBackgroundProcessView } from '../../lib/background-process-view';
 import { openSubagentSessionsView } from '../../lib/subagent-sessions-view';
@@ -654,6 +655,17 @@ export function LoadingRow(props: {
   };
   // Subagent rows name only the wait, so the description lives in the tooltip.
   const waitingCommandHidden = () => waitingClock()?.kind === 'subagent';
+  // oxlint-disable-next-line no-unassigned-vars
+  let waitingCard: HTMLDivElement | undefined;
+  const waitingCommandTitle = createActiveCommandTitle(
+    () => {
+      const clock = waitingClock();
+      return clock?.command && clock.sessionId && !clock.kind
+        ? { command: clock.command, sessionID: clock.sessionId }
+        : null;
+    },
+    () => waitingCard
+  );
   const waitingStuck = () => (waiting() ? props.waitingStuck : undefined);
   const waitingTooltipLines = (): readonly string[] => {
     const command = waitingClock()?.command;
@@ -667,8 +679,6 @@ export function LoadingRow(props: {
     return stuck ? [...lines, `Possibly stuck: ${stuck}`] : lines;
   };
   const [waitingTitleClipped, setWaitingTitleClipped] = createSignal(false);
-  // oxlint-disable-next-line no-unassigned-vars
-  let waitingCard: HTMLDivElement | undefined;
   // oxlint-disable-next-line no-unassigned-vars
   let waitingTitle: HTMLSpanElement | undefined;
   const measureWaitingTitle = () =>
@@ -770,18 +780,18 @@ export function LoadingRow(props: {
     return startedAt === null ? 0 : Math.max(0, now() - startedAt);
   };
   const elapsedSeconds = () => Math.floor(totalElapsedMs() / 1000);
-  // Completions reset the elapsed label, not the turn's verb cycle or initial delay.
+  // Completions reset the elapsed label without restarting the turn's verb cycle.
   const turnElapsedSeconds = () => {
     const startedAt = props.turnStartedAt ?? loadingStartedAt() ?? props.elapsedStartedAt;
     return startedAt == null ? 0 : Math.floor(Math.max(0, now() - startedAt) / 1000);
   };
   const verb = () => LOADING_VERBS[Math.floor(turnElapsedSeconds() / 6) % LOADING_VERBS.length];
-  const formatElapsed = () => {
-    if (turnElapsedSeconds() < 1 && !waiting()) return null;
-    return formatElapsedClock(elapsedSeconds());
+  const visibleElapsed = () => {
+    const seconds = elapsedSeconds();
+    if (props.compacting) return turnElapsedSeconds() < 1 ? null : formatElapsedClock(seconds);
+    if (seconds < 60 || (props.toolsRunning && hasPrecedingToolDuration())) return null;
+    return formatElapsedClock(seconds);
   };
-  const visibleElapsed = () =>
-    props.toolsRunning && !props.compacting && hasPrecedingToolDuration() ? null : formatElapsed();
 
   return (
     <div
@@ -854,7 +864,10 @@ export function LoadingRow(props: {
             anchor={() => waitingCard}
             disabled={
               waitingTooltipLines().length === 0 ||
-              (!waitingCommandHidden() && !waitingTitleClipped() && !waitingStuck())
+              (!waitingCommandHidden() &&
+                !waitingTitleClipped() &&
+                !waitingStuck() &&
+                !waitingCommandTitle())
             }
             content={
               <For each={waitingTooltipLines()}>
@@ -892,13 +905,13 @@ export function LoadingRow(props: {
               >
                 {waitingLabel()}
                 <Show when={!waitingCommandHidden() && waitingClock()?.command}>
-                  {(command) => <>: {command()}</>}
+                  {(command) => <>: {waitingCommandTitle() ?? command()}</>}
                 </Show>
               </span>
               <Show when={waitingStuck()}>
                 <span class="background-process-stuck-badge">Possibly stuck</span>
               </Show>
-              <span class="tool-invocation-duration">{formatElapsed()}</span>
+              <span class="tool-invocation-duration">{formatElapsedClock(elapsedSeconds())}</span>
               <UiIcon source={navArrowRightIcon} width="14" height="14" aria-hidden="true" />
             </button>
           </Tooltip>

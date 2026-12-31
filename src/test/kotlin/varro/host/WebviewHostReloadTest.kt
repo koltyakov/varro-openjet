@@ -42,6 +42,7 @@ class WebviewHostReloadTest {
         }
         assertEquals(listOf("reload"), view.navigations)
         assertFalse(view.host.isReady)
+        assertFalse("The replaced page no longer has a focused composer", view.composerFocused.get())
         assertFalse("A queued message must not act for the replaced page", view.isOnScreen())
         view.pageLoads(perSession, key)
         assertTrue("Nothing may reach a page that is still loading", view.delivered.isEmpty())
@@ -68,6 +69,7 @@ class WebviewHostReloadTest {
         var resynchronized = 0
         val store = DraftImageStore(temporary.root.toPath().resolve("draft-images"))
         private val ready = AtomicBoolean(false)
+        val composerFocused = AtomicBoolean(true)
         private val outbox = WebviewOutbox(
             schedule = { it() },
             send = { batch -> Json.parse(batch).asJsonArray.forEach { delivered += it.asJsonObject } },
@@ -86,6 +88,7 @@ class WebviewHostReloadTest {
                 "browser" to browser,
                 "ready" to ready,
                 "disposed" to AtomicBoolean(false),
+                "composerFocused" to composerFocused,
                 "outbound" to outbox,
                 "presence" to presence,
                 "onReadinessChanged" to {},

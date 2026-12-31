@@ -44,8 +44,10 @@ internal object OpenCodeV2Projection {
                 "variant" to match.groupValues[3].ifEmpty { null })
         }
         val model = value.asObjectOrNull() ?: return null
-        return Json.obj("providerID" to (model.str("providerID") ?: return null),
-            "id" to (model.str("modelID") ?: model.str("id") ?: model.str("model") ?: return null), "variant" to model.str("variant"))
+        // OpenCode stores a blank model as the session's choice, and every later turn then fails.
+        return Json.obj("providerID" to (model.str("providerID")?.ifEmpty { null } ?: return null),
+            "id" to ((model.str("modelID") ?: model.str("id") ?: model.str("model"))?.ifEmpty { null } ?: return null),
+            "variant" to model.str("variant"))
     }
 
     fun session(value: JsonObject) = value.deepCopy().apply {
@@ -119,6 +121,19 @@ internal object OpenCodeV2Projection {
 
     fun toolOutput(value: JsonElement?) = value.asArrayOrNull().orEmpty().mapNotNull { it.asObjectOrNull() }
         .filter { it.str("type") == "text" }.joinToString("\n") { it.str("text").orEmpty() }
+
+    private const val MAX_TOOL_TITLE_CHARS = 512
+    /** Generic names that say less than the command or the nested calls shown without a title. */
+    private val placeholderToolTitles = setOf("shell", "bash", "execute", "code mode", "code mode script")
+
+    /** The title a tool reported for itself, if it says more than what the row shows without one. */
+    fun toolTitle(metadata: JsonElement?): String? {
+        val title = metadata.asObjectOrNull()?.get("title")?.takeIf { it.isJsonPrimitive && it.asJsonPrimitive.isString }?.asString
+            ?.take(MAX_TOOL_TITLE_CHARS)?.replace(Regex("\\s+"), " ")?.trim() ?: return null
+        val name = title.lowercase()
+        // The transcript hides cards with a todo title. V2 todo tools are recognized by name.
+        return title.takeUnless { name.isEmpty() || name in placeholderToolTitles || "todo" in name || name == "update plan" || name == "updating plan" }
+    }
 
     fun message(value: JsonObject, sessionID: String, directory: String = "", parentID: String = "", context: JsonObject = Json.obj()): JsonObject {
         val id = value.str("id").orEmpty()
@@ -196,10 +211,10 @@ internal object OpenCodeV2Projection {
                         state.addProperty("status", "pending"); state.add("raw", source.get("input")); state.add("input", Json.obj())
                     } else {
                         state.add("metadata", source.obj("metadata") ?: Json.obj())
+                        toolTitle(source.get("metadata"))?.let { state.addProperty("title", it) }
                         state.add("time", Json.obj("start" to (content.obj("time")?.get("ran") ?: content.obj("time")?.get("created")), "end" to content.obj("time")?.get("completed")))
                         if (source.str("status") != "running") {
                             state.addProperty("output", toolOutput(source.get("content")))
-                            state.addProperty("title", source.obj("metadata").str("title"))
                             if (source.str("status") == "error") state.addProperty("error", source.obj("error").str("message"))
                             state.add("attachments", Json.array(source.arr("content").orEmpty().mapNotNull { it.asObjectOrNull() }
                                 .filter { it.str("type") == "file" }.mapIndexed { index, file -> Json.obj("id" to "$toolID:file:$index", "type" to "file",

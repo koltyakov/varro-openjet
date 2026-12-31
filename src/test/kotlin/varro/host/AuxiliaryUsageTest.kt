@@ -47,6 +47,47 @@ class AuxiliaryUsageTest {
         assertEquals(csv, f.csv())
     }
 
+    @Test fun `today's provider totals count compactions, one copy of imports and no fork copies like the report`() {
+        val f = HistoryFixture(temporary.root.toPath().resolve("today.db"))
+        val zone = java.time.ZoneId.systemDefault()
+        val midnight = java.time.LocalDate.of(2026, 12, 30).atStartOfDay(zone).toInstant().toEpochMilli()
+        val now = midnight + 12 * 3_600_000L
+        val source = f.session("source", version = 1, updated = now - 10)
+        f.message(source, "stale", "assistant", f.assistant(now - 20, now - 10), 1)
+        val imported = f.session("one", updated = now, identity = "source")
+        f.message(imported, "reply", "assistant", f.assistant(now - 20, now), 1)
+        val older = f.session("older", updated = now)
+        f.message(older, "older", "assistant", f.assistant(midnight - 2000, midnight - 1), 1)
+        // Finished today, although its session was last updated yesterday.
+        val overnight = f.session("overnight", updated = midnight - 1)
+        f.message(overnight, "overnight", "assistant", f.assistant(midnight - 1000, midnight), 1)
+        counters(f, 100, 10.0)
+        event(f, "title", now, "title")
+        val claude = Json.obj("providerID" to "claude-agent", "id" to "summary")
+        f.message(imported, "summary", "compaction", summary(now, tokens = tokens(100), model = claude), 4)
+        f.message(imported, "msg_fork_5", "compaction", summary(now, tokens = tokens(100), model = claude), 5)
+        val reader = UsageReport(f.path, readAnnotations = { Json.obj() }) { _, _ -> error("No API") }
+        val expected = UsageReport.Today(151, listOf("claude" to 100L, "provider" to 30L, "Unattributed" to 21L))
+        assertEquals(expected, reader.today(now))
+        val today = reader.build(false, now).substringAfter("## Today\n").substringBefore("\n## ")
+        assertTrue(today, today.contains(Regex("\\| \\*\\*Total\\*\\* \\|  \\| \\d+ \\| 151 \\|")))
+        f.archive.archive(listOf(imported))
+        f.execute("DELETE FROM event"); f.execute("DELETE FROM session_message WHERE session_id='one'"); f.execute("DELETE FROM session_v2 WHERE id='one'")
+        f.execute("DELETE FROM message"); f.execute("DELETE FROM session")
+        assertEquals(expected, reader.today(now))
+    }
+
+    @Test fun `today's usage is null without a database and its read can be cancelled`() {
+        val f = HistoryFixture(temporary.root.toPath().resolve("cancel.db"))
+        f.message(f.session("one", updated = now), "reply", "assistant", f.assistant(now, now), 1)
+        val reader = UsageReport(f.path, readAnnotations = { Json.obj() }) { _, _ -> error("No API") }
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            reader.today(now) { throw java.util.concurrent.CancellationException("cancelled") }
+        }
+        Files.delete(f.path)
+        assertNull(reader.today(now))
+    }
+
     private fun usage(scale: Int = 1, input: Int = 10 * scale) = Json.obj("input" to input, "output" to 5 * scale, "reasoning" to 2 * scale,
         "cache" to Json.obj("read" to 3 * scale, "write" to scale))
     private fun summary(created: Long = now, status: String = "completed", tokens: com.google.gson.JsonObject = usage(), cost: Double = 0.125,

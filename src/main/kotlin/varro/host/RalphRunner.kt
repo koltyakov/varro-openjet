@@ -7,6 +7,7 @@ import varro.protocol.*
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicReference
 
 /** Project-owned orchestration. Every entered phase and prompt id is persisted before dispatch. */
 class RalphRunner(
@@ -17,11 +18,17 @@ class RalphRunner(
     private val request: (String, String, JsonElement?, String) -> JsonElement?,
     private val readPlan: (String, String) -> String?,
     private val onChildCreated: (String, String) -> Unit = { _, _ -> },
-    /** Runs before a prompt is recorded as sent, and throws when the session must not get one. */
-    private val prepareTurn: (sessionId: String, directory: String) -> Unit = { _, _ -> },
+    /**
+     * Runs before a prompt is recorded as sent, and throws when the session must not get one. It can wait for a
+     * running turn, so the prompt gets its ID afterwards.
+     */
+    private val prepareTurn: (sessionId: String, directory: String, send: SessionSend) -> Unit = { _, _, _ -> },
+    /** The prompt of [prepareTurn] certainly started no turn. */
+    private val turnNotSent: (sessionId: String, send: SessionSend) -> Unit = { _, _ -> },
     private val pollMs: Long = 1000,
     private val timeoutMs: Long = 30 * 60 * 1000,
     private val onStarted: (String, Long) -> Unit = { _, _ -> },
+    /** Calls the check directly before the message is posted. */
     private val postPrompt: (String, JsonObject, String, () -> Unit) -> Unit = { path, body, directory, check ->
         check()
         request("POST", path, body, directory)
@@ -29,11 +36,19 @@ class RalphRunner(
 ) : AutoCloseable {
     private val runs = initial.deepCopy()
     private val active = ConcurrentHashMap<String, AtomicBoolean>()
+    /** Sessions with a turn in progress, and the first error that OpenCode reported for each. */
+    private val turnErrors = ConcurrentHashMap<String, AtomicReference<JsonObject?>>()
     private val executor = Executors.newCachedThreadPool { Thread(it, "varro-ralph").apply { isDaemon = true } }
     @Volatile private var closed = false
 
     @Synchronized fun snapshot(): JsonObject = Json.obj("runs" to runs.deepCopy(), "activeIds" to active.keys.toList())
     fun isActive() = active.isNotEmpty()
+
+    /**
+     * Reports a `session.error` event. A turn that fails before it starts leaves no reply with the error. V1 then
+     * sends the reason first, and after it a general error with only a stack trace.
+     */
+    fun sessionFailed(sessionId: String, error: JsonObject?) { turnErrors[sessionId]?.compareAndSet(null, error ?: JsonObject()) }
 
     @Synchronized fun permissionModel(sessionId: String): JsonObject? {
         val matching = runs.entrySet().firstOrNull { (id, value) ->
@@ -78,7 +93,8 @@ class RalphRunner(
                     "This Ralph run has no matching workspace binding. Start a new run in this workspace."
                 }
                 if (run.str("status") == "incomplete") config.addProperty("iterations", ((config.int("iterations") ?: 0) + 5).coerceAtMost(1000))
-                else if (run.arr("iterations")?.lastOrNull().asObjectOrNull().str("status") == "aborted") {
+                else if (run.arr("iterations")?.lastOrNull().asObjectOrNull().str("status").let { last ->
+                        last == "aborted" || last == "failed" && run.str("status") == "failed" }) {
                     config.addProperty("iterations", ((config.int("iterations") ?: 0) + 1).coerceAtMost(1000))
                 }
                 run.remove("stopReason")
@@ -133,7 +149,10 @@ class RalphRunner(
         executor.execute {
             try { loop(id, cancelled) }
             catch (failure: Exception) {
-                if (!cancelled.get() && !closed) synchronized(this) {
+                synchronized(this) {
+                    // A Stop or Pause that came first keeps its own state.
+                    if (cancelled.get() || closed || runs.obj(id).str("status") != "running") return@synchronized
+                    if (failure is TurnFailedException) failIteration(id, failure)
                     finish(id, "failed", "iteration_error", failure.message ?: "Ralph iteration failed")
                 }
             } finally {
@@ -201,7 +220,8 @@ class RalphRunner(
                     iteration.str("phase") == "repair") && attempts <= 2) {
                 check(cancelled)
                 val repairIds = iteration.arr("repairSessionIds") ?: JsonArray().also { iteration.add("repairSessionIds", it) }
-                val continuing = iteration.str("phase") == "repair" && iteration.text("promptId") != null
+                // A refused prompt has no ID, but its session is still the one to repair in.
+                val continuing = iteration.str("phase") == "repair" && !repairIds.isEmpty
                 if (!continuing && attempts >= 2) break
                 val repair = if (continuing) repairIds.last().asString else {
                     val repairId = createChild(id, "Ralph repair $index/${attempts + 1}", cancelled)
@@ -240,27 +260,59 @@ class RalphRunner(
         return child
     }
 
-    private fun turn(id: String, child: String, iteration: JsonObject, prompt: String, cancelled: AtomicBoolean): JsonArray {
-        check(cancelled)
-        val existing = iteration.text("promptId")
-        if (existing == null) {
-            prepareTurn(child, directory(id))
+    /** Sends the prompt of an iteration and returns its message ID, which is saved before the message is posted. */
+    private fun sendPrompt(id: String, child: String, iteration: JsonObject, prompt: String, cancelled: AtomicBoolean): String {
+        val body = Json.obj()
+        val config = config(id)
+        val model = config.obj("model")
+        listOf("model" to model, "variant" to model.str("variant"), "agent" to config.str("agent"),
+            "parts" to Json.array(listOf(Json.obj("type" to "text", "text" to prompt))))
+            .forEach { (name, value) -> body.add(name, Json.toElement(value)) }
+        val send = SessionSend(body, isCancelled = { cancelled.get() || closed })
+        prepareTurn(child, directory(id), send)
+        var posted = false
+        try {
             check(cancelled)
-        }
-        val promptId = existing ?: "msg_${java.util.UUID.randomUUID().toString().replace("-", "")}".also {
-            iteration.addProperty("promptId", it)
+            val promptId = OpenCodeId.message()
+            iteration.addProperty("promptId", promptId)
             iteration.addProperty("promptStartedAt", System.currentTimeMillis())
             putIteration(id, iteration)
-        }
-        if (existing == null) {
             check(cancelled)
-            val config = config(id)
-            val model = config.obj("model")
-            postPrompt("/session/$child/prompt_async", Json.obj("messageID" to promptId,
-                "model" to model, "variant" to model.str("variant"), "agent" to config.str("agent"),
-                "parts" to Json.array(listOf(Json.obj("type" to "text", "text" to prompt)))), directory(id)) { check(cancelled) }
+            body.addProperty("messageID", promptId)
+            postPrompt("/session/$child/prompt_async", body, directory(id)) {
+                check(cancelled)
+                // An error until here belongs to the turn before this one.
+                turnErrors[child]?.set(null)
+                posted = true
+            }
+            return promptId
+        } catch (failure: Exception) {
+            // An uncertain send can still have started a turn.
+            if (!posted || RestProxy.startedNoTurn(failure)) {
+                turnNotSent(child, send)
+                // Resume then sends the prompt again instead of waiting for its reply.
+                iteration.remove("promptId")
+                iteration.remove("promptStartedAt")
+                putIteration(id, iteration)
+            }
+            throw failure
         }
+    }
+
+    private fun turn(id: String, child: String, iteration: JsonObject, prompt: String, cancelled: AtomicBoolean): JsonArray {
+        val reported = AtomicReference<JsonObject?>()
+        turnErrors[child] = reported
+        try { return awaitTurn(id, child, iteration, prompt, cancelled, reported) }
+        finally { turnErrors.remove(child, reported) }
+    }
+
+    private fun awaitTurn(
+        id: String, child: String, iteration: JsonObject, prompt: String, cancelled: AtomicBoolean, reported: AtomicReference<JsonObject?>,
+    ): JsonArray {
+        check(cancelled)
+        val promptId = iteration.text("promptId") ?: sendPrompt(id, child, iteration, prompt, cancelled)
         val deadline = (iteration.long("promptStartedAt") ?: System.currentTimeMillis()) + timeoutMs
+        var failedAndIdle = false
         while (System.currentTimeMillis() < deadline) {
             check(cancelled)
             val messages = call(id, "GET", "/session/$child/message").asArrayOrNull() ?: error("Missing Ralph history")
@@ -268,17 +320,36 @@ class RalphRunner(
             val turn = if (promptIndex >= 0) Json.array(messages.drop(promptIndex)) else JsonArray()
             val response = turn.mapNotNull { it.asObjectOrNull() }.lastOrNull { it.obj("info").str("role") == "assistant" && it.obj("info").str("parentID") == promptId }
             val info = response.obj("info")
-            if (info?.get("error")?.isJsonNull == false) error("Ralph assistant failed: ${Json.stringify(info.get("error"))}")
+            if (info?.get("error")?.isJsonNull == false) throw TurnFailedException("Ralph assistant failed: ${Json.stringify(info.get("error"))}")
             val statuses = call(id, "GET", "/session/status").asObjectOrNull() ?: error("Missing session status")
             val idle = statuses.obj(child).str("type").let { it == null || it == "idle" }
             if (idle && info.obj("time").long("completed") != null && info.str("finish") !in setOf("tool-calls", "unknown")) {
-                check(text(response).isNotBlank()) { "Ralph assistant returned no report" }
+                if (text(response).isBlank()) throw TurnFailedException("Ralph assistant returned no report")
                 return turn
             }
+            // OpenCode can recover from a reported error, such as a full context, and the reply can be saved after
+            // the history was read. So the session must still be idle without a reply at the next check.
+            val failure = reported.get()
+            if (idle && failure != null && failedAndIdle) throw TurnFailedException("Ralph prompt failed: ${failureText(failure)}")
+            failedAndIdle = idle && failure != null
             Thread.sleep(pollMs)
         }
         error("Ralph prompt did not complete within ${timeoutMs / 60000} minutes. Inspect child $child before resuming.")
     }
+
+    /** The turn is over, so Resume must start a new iteration instead of waiting for this one. */
+    private fun failIteration(id: String, failure: TurnFailedException) {
+        val iteration = runs.obj(id)?.arr("iterations")?.lastOrNull().asObjectOrNull() ?: return
+        if (iteration.str("status") != "running") return
+        iteration.addProperty("status", "failed")
+        iteration.addProperty("endedAt", System.currentTimeMillis())
+        iteration.addProperty("note", failure.message)
+        iteration.remove("promptId")
+    }
+
+    private fun failureText(error: JsonObject) =
+        (error.obj("data").text("message") ?: error.text("message") ?: error.text("name") ?: "OpenCode reported an error")
+            .substringBefore("\n    at ")
 
     @Synchronized private fun putIteration(id: String, iteration: JsonObject) {
         if (closed || runs.obj(id).str("status") != "running") return
@@ -326,6 +397,8 @@ class RalphRunner(
         active.values.forEach { it.set(true) }
         executor.shutdownNow()
     }
+
+    private class TurnFailedException(message: String) : IllegalStateException(message)
 
     companion object {
         private val DONE = Regex("(?m)^\\s*DONE\\s*$")

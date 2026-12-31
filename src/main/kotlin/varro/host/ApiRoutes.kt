@@ -26,6 +26,8 @@ object ApiRoutes {
         const val PROMPT_COMPLETION = "$NAMESPACE/prompt-completion"
         const val PROMPT_COMPLETION_MODELS = "$NAMESPACE/prompt-completion/models"
         const val PROMPT_COMPLETION_TEST = "$NAMESPACE/prompt-completion/test"
+        const val DICTATION_POLISH = "$NAMESPACE/dictation-polish"
+        const val SHELL_TITLE = "$NAMESPACE/shell-title"
         const val MODEL_PRICING = "$NAMESPACE/model-pricing"
         const val PROVIDER_LIMIT = "$NAMESPACE/provider-limit"
         const val STARTUP_DIAGNOSTICS = "$NAMESPACE/startup-diagnostics"
@@ -251,6 +253,12 @@ object ApiRoutes {
 
         // --- Varro host namespace --------------------------------------------
         route(Endpoints.PROMPT_COMPLETION) { request, _ ->
+            request.method == "POST" && request.optionalDirectory()
+        },
+        route(Endpoints.DICTATION_POLISH) { request, _ ->
+            request.method == "POST" && request.optionalDirectory()
+        },
+        route(Endpoints.SHELL_TITLE) { request, _ ->
             request.method == "POST" && request.optionalDirectory()
         },
         route(Endpoints.PROMPT_COMPLETION_MODELS, methodsNoQuery("GET")),

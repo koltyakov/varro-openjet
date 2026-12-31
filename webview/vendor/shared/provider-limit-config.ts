@@ -1,4 +1,11 @@
-import type { BusySendMode, DesktopSessionPaneSide, DraftScope, PermissionMode } from './protocol';
+import type {
+  BusySendMode,
+  ChatMaxWidth,
+  ComposerMaxWidth,
+  DesktopSessionPaneSide,
+  DraftScope,
+  PermissionMode,
+} from './protocol';
 import type { RemoteImageMode } from './remote-images';
 
 export const DEFAULT_PROVIDER_LIMIT_POLL_INTERVAL_SECONDS = 120;
@@ -18,6 +25,7 @@ export type ExtensionConfigState = {
   expandThinking?: boolean;
   groupActiveEdits?: boolean;
   answerScrollGestures?: boolean;
+  autoHideScrollbar?: boolean;
   showChangedFiles?: boolean;
   showAutoApproveDots?: boolean;
   busySendMode?: BusySendMode;
@@ -25,6 +33,7 @@ export type ExtensionConfigState = {
   remoteImages?: RemoteImageMode;
   promptCompletionModel?: string;
   followupsEnabled?: boolean;
+  shellTitlesEnabled?: boolean;
   followupModel?: string;
   debugShowQuotaWarning?: boolean;
   debugResetWarningDays?: number;
@@ -34,6 +43,8 @@ export type ExtensionConfigState = {
   autoAttachActiveFile?: boolean;
   desktopSessionPaneSide: DesktopSessionPaneSide;
   defaultPermissionMode: PermissionMode;
+  chatMaxWidth?: ChatMaxWidth;
+  composerMaxWidth?: ComposerMaxWidth;
   chatFontSize: number;
   chatEditorFontSize: number;
   chatFontFamily: string;
@@ -45,12 +56,14 @@ export type WebviewConfigUpdatePayload = Pick<
   | 'expandThinking'
   | 'groupActiveEdits'
   | 'answerScrollGestures'
+  | 'autoHideScrollbar'
   | 'showChangedFiles'
   | 'showAutoApproveDots'
   | 'busySendMode'
   | 'draftScope'
   | 'promptCompletionModel'
   | 'followupsEnabled'
+  | 'shellTitlesEnabled'
   | 'followupModel'
   | 'debugShowQuotaWarning'
   | 'debugResetWarningDays'
@@ -64,6 +77,8 @@ export type ExtensionConfigSnapshot = WebviewConfigUpdatePayload &
   Pick<
     ExtensionConfigState,
     | 'defaultPermissionMode'
+    | 'chatMaxWidth'
+    | 'composerMaxWidth'
     | 'chatFontSize'
     | 'chatEditorFontSize'
     | 'chatFontFamily'

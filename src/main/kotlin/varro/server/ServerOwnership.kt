@@ -48,6 +48,9 @@ internal class ServerOwnership(
     val credentialOnly: Boolean get() = attachment != null
     val registeredPid: Long? get() = admitted?.get("pid")?.asLong
 
+    /** The process of a lease that was matched for this port, while it is still running. */
+    fun registeredListener(port: Int): Long? = admitted?.takeIf { it.get("port").asInt == port }?.long("pid")?.takeIf(inspect::alive)
+
     /** Discovery keeps the original coordination key, even when another editor configured it. */
     @Synchronized fun connection(port: Int? = null, password: String? = null, recoverReplacement: Boolean = false,
         scanOtherKeys: Boolean = port != null,
@@ -330,17 +333,27 @@ internal class ServerOwnership(
     /** Hold the family claim across spawn, confirmation and publication. */
     @Synchronized fun beginLaunch(): Boolean {
         check(launchClaim == null) { "An OpenCode launch is already in progress" }
-        val own = acquireClaim() ?: return false
+        val own = acquireClaim(stopInterrupted = true) ?: return false
         launchClaim = own
         return true
     }
+
+    /** [pid] is null if the host died before it could save it. */
+    data class InterruptedLaunch(val pid: Long?)
+
+    /** The launch in a dead host's claim, which it may have started without publishing. */
+    fun interruptedLaunch(): InterruptedLaunch? = runCatching {
+        val old = read(claim) ?: return null
+        val launch = old.obj("launch") ?: return null
+        if (old.long("hostPid") == null || hostAlive(old)) null else InterruptedLaunch(launch.long("pid"))
+    }.getOrNull()
 
     @Synchronized fun assertLaunchAllowed() {
         check(launchClaim != null && read(claim) == launchClaim) { "OpenCode launch requires the shared Varro claim" }
         val unresolved = Path.of("$path.unresolved")
         if (Files.exists(unresolved, NOFOLLOW_LINKS)) {
             val value = read(unresolved)
-            check(value?.obj("launch") != null && settleLaunch(value)) { "Previous OpenCode launch could not be verified" }
+            check(value?.obj("launch") != null && settleLaunch(value, null)) { "Previous OpenCode launch could not be verified" }
             Files.deleteIfExists(unresolved)
         }
         val existing = record(path) ?: if (!Files.exists(path)) record(marker, false) else error("Invalid OpenCode ownership record; it was left untouched")
@@ -357,21 +370,24 @@ internal class ServerOwnership(
         return token
     }
 
+    /** The PID goes first: reading the start identity can take a second on Windows, and this host can die meanwhile. */
     @Synchronized fun recordSpawnPid(pid: Long) {
-        val next = checkNotNull(launchClaim).deepCopy()
-        next.obj("launch")!!.apply {
-            addProperty("pid", pid)
-            runCatching { inspect.birth(pid) }.getOrNull()?.let { addProperty("birthIdentity", it) }
+        fun save(change: JsonObject.() -> Unit) {
+            val next = checkNotNull(launchClaim).deepCopy()
+            next.obj("launch")!!.change()
+            write(claim, next)
+            launchClaim = next
         }
-        write(claim, next)
-        launchClaim = next
+        save { addProperty("pid", pid) }
+        val birth = runCatching { inspect.birth(pid) }.getOrNull() ?: return
+        save { addProperty("birthIdentity", birth) }
     }
 
     @Synchronized fun recordUnresolved() = write(Path.of("$path.unresolved"), checkNotNull(launchClaim))
 
     @Synchronized fun settleTerminatedLaunch() {
         val current = checkNotNull(launchClaim)
-        if (runCatching { settleLaunch(current) }.getOrDefault(false)) return
+        if (runCatching { settleLaunch(current, null) }.getOrDefault(false)) return
         recordUnresolved()
         error("Previous OpenCode launch could not be verified")
     }
@@ -395,8 +411,12 @@ internal class ServerOwnership(
     }
     fun resetFailure() = write(Path.of("$path.failure-reset"), Json.obj("at" to System.currentTimeMillis()))
 
-    /** No signals unless the dead host's private claim still identifies an unpublished process. */
-    private fun settleLaunch(value: JsonObject): Boolean {
+    /**
+     * No signals unless the dead host's private claim still identifies an unpublished process.
+     * [recordedAt] is when the claim file was last written, or null when it does not date the launch.
+     * Only a new start may stop that process. Without [maySignal] it stays unsettled.
+     */
+    private fun settleLaunch(value: JsonObject, recordedAt: Long?, maySignal: Boolean = true): Boolean {
         val launch = value.obj("launch") ?: return true
         val token = launch.str("owner")?.takeIf(String::isNotBlank) ?: return false
         val port = launch.long("port")?.takeIf { it in 1..65535 }?.toInt() ?: return false
@@ -416,13 +436,16 @@ internal class ServerOwnership(
         if (damaged) return !recent && inspect.listeners(port).isEmpty()
         fun stop(candidate: Long, identified: () -> Boolean): Boolean {
             val handle = processHandle(candidate) ?: return true
+            // A launcher such as cmd.exe can end without its server, which is unreachable through it afterwards.
+            val tree = linkedSetOf<ProcessHandle>()
             for (force in listOf(false, true)) {
-                if (!handle.isAlive) return true
-                if (!identified()) return false
+                if (!handle.isAlive) break
+                if (!maySignal || !identified()) return false
+                handle.descendants().use { children -> children.forEach(tree::add) }
                 if (force) handle.destroyForcibly() else handle.destroy()
-                try { handle.onExit().get(2, TimeUnit.SECONDS); return true } catch (_: java.util.concurrent.TimeoutException) { }
+                try { handle.onExit().get(2, TimeUnit.SECONDS) } catch (_: java.util.concurrent.TimeoutException) { }
             }
-            return !handle.isAlive
+            return !handle.isAlive && stopTree(tree)
         }
         val listener = inspect.listeners(port).singleOrNull()
         if (listener != null && inspect.launchToken(listener) == token && !stop(listener) {
@@ -430,11 +453,33 @@ internal class ServerOwnership(
             }) return false
         if (pid == null) return !recent && inspect.listeners(port).isEmpty()
         if (inspect.alive(pid)) {
-            val birth = launch.str("birthIdentity") ?: return !recent && inspect.listeners(port).isEmpty()
-            if (!stop(pid) { inspect.matchesBirth(birth, inspect.birth(pid), created) }) return !recent && inspect.listeners(port).isEmpty()
+            val birth = launch.str("birthIdentity")
+            fun identified() = if (birth != null) inspect.matchesBirth(birth, inspect.birth(pid), created)
+                // The host died before it could save the start identity. A process that took over the PID started later.
+                else recordedAt != null && inspect.startedAt(pid)?.let { it in created - 1000..recordedAt + 1000 } == true
+            if (!maySignal && identified()) return false
+            if (!stop(pid, ::identified)) return !recent && inspect.listeners(port).isEmpty()
         }
         return !recent || inspect.listeners(port).isEmpty()
     }
+
+    /** Process handles include the start time, so a reused PID is never signalled. */
+    private fun stopTree(processes: Collection<ProcessHandle>): Boolean {
+        val tree = LinkedHashSet(processes)
+        for (force in listOf(false, true)) {
+            val alive = tree.filter { it.isAlive }
+            if (alive.isEmpty()) return true
+            for (process in alive) {
+                process.descendants().use { children -> children.forEach(tree::add) }
+                if (force) process.destroyForcibly() else process.destroy()
+            }
+            val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(2)
+            while (tree.any { it.isAlive } && System.nanoTime() < deadline) Thread.sleep(25)
+        }
+        return tree.none { it.isAlive }
+    }
+
+    val holdsLaunchClaim: Boolean @Synchronized get() = launchClaim != null
 
     @Synchronized fun endLaunch() {
         launchClaim?.let { if (read(claim) == it) Files.deleteIfExists(claim) }
@@ -515,7 +560,7 @@ internal class ServerOwnership(
         return !inspect.alive(pid) || !inspect.matchesBirth(lease.str("birthIdentity")!!, inspect.birth(pid), lease.get("createdAt").asLong)
     }
 
-    private fun acquireClaim(): JsonObject? {
+    private fun acquireClaim(stopInterrupted: Boolean = false): JsonObject? {
         if (path.fileSystem.supportedFileAttributeViews().contains("posix")) {
             Files.createDirectories(path.parent, PosixFilePermissions.asFileAttribute(PosixFilePermissions.fromString("rwx------")))
         } else Files.createDirectories(path.parent)
@@ -535,7 +580,7 @@ internal class ServerOwnership(
             val old = read(claim) ?: return null
             val pid = old.get("hostPid")?.asLong ?: return null
             if (inspect.alive(pid) && (old.str("hostBirthIdentity") == null || hostAlive(old))) return null
-            if (!reclaim(old, own)) return null
+            if (!reclaim(old, own, stopInterrupted)) return null
             try { privateWrite(claim, Json.stringify(own)) }
             catch (_: java.nio.file.FileAlreadyExistsException) { return null }
         }
@@ -543,7 +588,7 @@ internal class ServerOwnership(
     }
 
     /** Lock names include the exact on-disk bytes, matching other Varro hosts. */
-    private fun reclaim(old: JsonObject, own: JsonObject): Boolean {
+    private fun reclaim(old: JsonObject, own: JsonObject, stopInterrupted: Boolean): Boolean {
         val observed = try { Files.readString(claim) } catch (_: java.nio.file.NoSuchFileException) { return false }
         if (Json.parseOrNull(observed) != old) return false
         val hash = java.security.MessageDigest.getInstance("SHA-256").digest(observed.toByteArray())
@@ -562,7 +607,8 @@ internal class ServerOwnership(
             }
             var retired = false
             try {
-                if (read(claim) != old || !settleLaunch(old) || read(claim) != old) return false
+                val recordedAt = Files.getLastModifiedTime(claim).toMillis()
+                if (read(claim) != old || !settleLaunch(old, recordedAt, stopInterrupted) || read(claim) != old) return false
                 retired = Files.deleteIfExists(claim)
                 return retired
             } finally { (if (retired) locks.asReversed() else listOf(lock)).forEach { Files.deleteIfExists(it) } }
@@ -684,14 +730,18 @@ internal class ServerOwnership(
     }
 }
 
+/** A slow inspection is not evidence that the listener or its account changed. */
+internal class ProcessInspectionTimeoutException : IllegalStateException("Process inspection timed out")
+
 internal open class ProcessIdentity(osName: String = System.getProperty("os.name")) {
-    data class Account(val sameUser: Boolean?, val identity: String? = null)
+    data class Account(val sameUser: Boolean?, val identity: String? = null, val timedOut: Boolean = false)
     private val os = osName.lowercase()
     private val windows = os.contains("windows")
     private val mac = os.contains("mac")
     // GUI launches can omit /usr/sbin from PATH even when the system tool is available.
     private val macLsof = "/usr/sbin/lsof"
     open fun alive(pid: Long): Boolean = ProcessHandle.of(pid).map { it.isAlive }.orElse(false)
+    open fun startedAt(pid: Long): Long? = ProcessHandle.of(pid).flatMap { it.info().startInstant() }.map { it.toEpochMilli() }.orElse(null)
     open fun launchToken(pid: Long): String? = runCatching {
         when {
             windows -> null
@@ -706,14 +756,21 @@ internal open class ProcessIdentity(osName: String = System.getProperty("os.name
     /** Missing OS account evidence is unknown, never same-user proof. */
     open fun account(pid: Long): Account = runCatching {
         check(alive(pid)) { "OpenCode listener exited during account inspection" }
+        if (windows) return@runCatching windowsAccount(pid)
         val start = birth(pid)
-        val users = if (windows) powershell(
-            "\$p = Get-CimInstance Win32_Process -Filter 'ProcessId = $pid'; if (\$p) { \$o = Invoke-CimMethod -InputObject \$p -MethodName GetOwnerSid; if (\$o.ReturnValue -eq 0) { \$o.Sid; [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } }")
-            .lines().map(String::trim).filter(String::isNotEmpty)
-        else listOf(command("ps", "-p", "$pid", "-o", "uid="), command("id", "-u")).map(String::trim)
+        val users = listOf(command("ps", "-p", "$pid", "-o", "uid="), command("id", "-u")).map(String::trim)
         check(users.size == 2 && users.all { it.isNotEmpty() } && alive(pid) && birth(pid) == start) { "Incomplete OpenCode account identity" }
         Account(users[0] == users[1], "$pid:$start:${users[0]}")
-    }.getOrElse { Account(null) }
+    }.getOrElse { Account(null, timedOut = it is ProcessInspectionTimeoutException) }
+    /** One PowerShell run reads the start time on both sides of the account, since each run can take a second. */
+    private fun windowsAccount(pid: Long): Account {
+        val process = "Get-CimInstance Win32_Process -Filter 'ProcessId = $pid'"
+        val evidence = powershell("\$p = $process; if (\$p) { \$o = Invoke-CimMethod -InputObject \$p -MethodName GetOwnerSid; \$q = $process; " +
+            "if (\$q -and \$o.ReturnValue -eq 0) { \$p.CreationDate.ToUniversalTime().Ticks; \$q.CreationDate.ToUniversalTime().Ticks; " +
+            "\$o.Sid; [System.Security.Principal.WindowsIdentity]::GetCurrent().User.Value } }").lines().map(String::trim).filter(String::isNotEmpty)
+        check(evidence.size == 4 && evidence[0] == evidence[1] && alive(pid)) { "Incomplete OpenCode account identity" }
+        return Account(evidence[2] == evidence[3], "$pid:win32:${evidence[0]}:${evidence[2]}")
+    }
     /**
      * Java wraps an argument containing spaces in double quotes on Windows but leaves inner ones unescaped,
      * so they never reach PowerShell. Scripts must use single quotes.
@@ -738,7 +795,7 @@ internal open class ProcessIdentity(osName: String = System.getProperty("os.name
         } }
         if (!process.waitFor(10, TimeUnit.SECONDS)) {
             process.destroyForcibly()
-            error("Process inspection timed out")
+            throw ProcessInspectionTimeoutException()
         }
         val result = output.get(2, TimeUnit.SECONDS).trim()
         val exit = process.exitValue()

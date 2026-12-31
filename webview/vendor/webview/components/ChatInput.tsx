@@ -76,6 +76,8 @@ import {
   getReviewerModelNames,
   getMessageLookup,
 } from '../lib/state';
+import { setError } from '../lib/app-state';
+import { setSessionTodo } from '../lib/session-todo';
 import { onMessage, postMessage } from '../lib/bridge';
 import { readWebviewInstanceContext } from '../lib/state-stored-values';
 import { client } from '../lib/client';
@@ -117,7 +119,9 @@ import { ImagePreviewOverlay } from './ImagePreview';
 import { UiIcon } from './UiIcon';
 import { AttachmentStrip } from './chat-input/AttachmentStrip';
 import type { DictationControls } from './chat-input/DictationButton';
-import { DictationRow } from './chat-input/DictationRow';
+import { createDictationDraft, isInputReachable } from './chat-input/dictation-draft';
+import { createDictationPolish } from './chat-input/dictation-polish';
+import { DictationPolishRow, DictationRow } from './chat-input/DictationRow';
 import {
   ComposerNotice,
   dismissOtherDraftNotice,
@@ -570,67 +574,86 @@ export function ChatInput(
   const compressionOwner = createMemo(draftOwner);
   createEffect(compressionOwner, dismissOtherDraftNotice);
 
+  let dictationStart = { text: '', caret: 0 };
+  const dictationPolish = createDictationPolish({
+    text: inputText,
+    owner: () => `${draftOwner()}:${queuedMessageEdit()?.id ?? ''}`,
+    version: inputTextMutationVersion,
+    blocked: () => composerDisposed || promptComposing() || sendAnimationActive(),
+    markers: () => inlineChips().flatMap((chip) => chip.textMarker ?? []),
+    request: (input, signal) => {
+      const { providerID, modelID } = currentModel();
+      return client.varro.polishDictation(
+        { ...input, chatModel: providerID && modelID ? { providerID, modelID } : null },
+        {
+          signal,
+          directory: selectedWorkspacePath() ?? state.editorContext?.workspacePath ?? undefined,
+        }
+      );
+    },
+    replace: (text, caret) => {
+      // One undo must bring back the dictated words.
+      composerHistory.breakCoalescing();
+      writeDictatedText(text, caret);
+    },
+    onEnd: () => setDictationMinHeight(0),
+  });
+
+  function writeDictatedText(text: string, caret: number) {
+    setInputText(text);
+    setCaretPosition(caret);
+    setComposerSelectionCollapsed(true);
+    setHistoryIndex(null);
+    setHistoryDraft('');
+  }
+
   function updateDictation(controls: DictationControls | undefined) {
-    // The recording row can be shorter than the attachments it replaces. Hold the
-    // height so that the chat above does not move when they swap.
-    setDictationMinHeight(
-      controls && hasAttachmentStripItems()
-        ? (inputFrameRef?.getBoundingClientRect().height ?? 0)
-        : 0
-    );
+    if (controls) {
+      dictationPolish.cancel();
+      // The recording row can be shorter than the attachments it replaces. Hold the
+      // height so that the chat above does not move when they swap.
+      setDictationMinHeight(
+        hasAttachmentStripItems() ? (inputFrameRef?.getBoundingClientRect().height ?? 0) : 0
+      );
+    } else if (dictationPolish.active()) dictationPolish.recordingEnded();
+    else setDictationMinHeight(0);
     setDictation(controls);
   }
 
-  /** Settings panels, dialogs and side questions can cover a composer that is still mounted. */
+  function polishDictation(controls: DictationControls) {
+    dictationPolish.begin(
+      controls.streams ? dictationStart : { text: inputText(), caret: caretPosition() },
+      controls.streams
+    );
+    controls.finish();
+  }
+
   function canStartDictation() {
     return (
-      !!richEditorRef &&
-      !richEditorRef.closest('[inert]') &&
-      getComputedStyle(richEditorRef).visibility !== 'hidden' &&
-      !document.querySelector('[aria-modal="true"]')
+      isInputReachable(richEditorRef) &&
+      // Beside the chat, a side question takes the shortcut while it has focus.
+      !document.activeElement?.closest('.side-question-dialog')
     );
   }
 
   function beginDictation() {
     const owner = draftOwner();
     const queuedId = queuedMessageEdit()?.id;
-    const original = inputText();
-    const start = Math.min(caretPosition(), original.length);
-    const after = original.slice(start);
-    let before = original.slice(0, start);
-    // Text and route signals can still show the last render when several
-    // phrases or a manual edit arrive together. Check the setter's version.
-    let version = inputTextMutationVersion();
-    const write = (text: string, caret: number) => {
-      setInputText(text);
-      version = inputTextMutationVersion();
-      setCaretPosition(caret);
-      setComposerSelectionCollapsed(true);
-      setHistoryIndex(null);
-      setHistoryDraft('');
-    };
-    return {
-      current: () =>
+    const text = inputText();
+    const caret = Math.min(caretPosition(), text.length);
+    dictationStart = { text, caret };
+    return createDictationDraft({
+      text,
+      caret,
+      version: inputTextMutationVersion,
+      isCurrent: () =>
         !composerDisposed &&
         owner === draftOwner() &&
         queuedId === queuedMessageEdit()?.id &&
-        version === inputTextMutationVersion() &&
         !promptComposing() &&
         !sendAnimationActive(),
-      insert(phrase: string) {
-        // Preserve existing punctuation and avoid adding spaces between CJK words.
-        const words = phrase.trim();
-        if (!words) return;
-        const separator =
-          /[^\s([{\u200b\u3000-\u9fff\uff00-\uffef]$/u.test(before) && !/^[.,;:!?)]/u.test(words)
-            ? ' '
-            : '';
-        before += separator + words;
-        const suffix = /^[^\s\u200b.,;:!?)\u3000-\u9fff\uff00-\uffef]/u.test(after) ? ' ' : '';
-        write(before + suffix + after, before.length);
-      },
-      discard: () => write(original, start),
-    };
+      write: writeDictatedText,
+    });
   }
   const pendingTableAttachments = new Map<
     string,
@@ -823,6 +846,7 @@ export function ChatInput(
   const {
     composerBackgroundServices,
     composerBackgroundServiceDirectory,
+    composerBackgroundServiceRows,
     isComposerBusy,
     workingSubagentIds,
     workingSubagentTitles,
@@ -1962,6 +1986,7 @@ export function ChatInput(
       <BackgroundServices
         sessionID={composerSessionId()}
         directory={composerBackgroundServiceDirectory()}
+        services={composerBackgroundServiceRows()}
         count={composerBackgroundServices()}
       />
     </Show>
@@ -1981,6 +2006,26 @@ export function ChatInput(
       </div>
     </Show>
   );
+  /** Deleting a session's last saved prompt also removes the ToDo mark that saving it set. */
+  async function deleteQueuedMessage(id: string) {
+    const message = state.queuedMessages.find((item) => item.id === id);
+    if (!message || !ownsQueuedMessage(message)) return;
+    const { sessionId, paused } = message;
+    // Other views can hold saved prompts for the same session.
+    const wasLastSaved =
+      paused &&
+      !state.queuedMessages.some(
+        (item) => item.id !== id && item.sessionId === sessionId && item.paused
+      );
+    removeQueuedMessage(id);
+    if (!wasLastSaved) return;
+    try {
+      await setSessionTodo(sessionId, false);
+    } catch (error) {
+      const reason = error instanceof Error ? error.message : String(error);
+      setError(`Prompt deleted, but the ToDo mark could not be removed: ${reason}`);
+    }
+  }
   const queuedMessagesBlock = () => (
     <Show when={queueCount()}>
       <QueuedMessages
@@ -2001,7 +2046,7 @@ export function ChatInput(
         onReorder={reorderQueuedMessage}
         onEdit={editQueuedMessage}
         onCancelEdit={cancelQueuedMessageEdit}
-        onRemove={removeQueuedMessage}
+        onRemove={(id) => void deleteQueuedMessage(id)}
       />
     </Show>
   );
@@ -2081,8 +2126,11 @@ export function ChatInput(
       kind: 'background',
       // Background services and subagents still running share one tab as separate blocks.
       count: () => {
+        const rows = composerBackgroundServiceRows();
         const services =
-          showComposerSessionRows() && composerSessionId() ? composerBackgroundServices() : 0;
+          !showComposerSessionRows() || rows === undefined
+            ? 0
+            : (rows?.length ?? composerBackgroundServices());
         const subagents = showSubagentWaiting() ? workingSubagentIds().length : 0;
         return services + subagents || null;
       },
@@ -2331,7 +2379,7 @@ export function ChatInput(
             inputFrameRef = el;
           }}
           class={`chat-input-container ${isFocused() ? 'focused' : ''} ${showModelPicker() ? 'showing-model-picker' : ''} ${showAgentPicker() || showVariantPicker() || showBusyMenu() || (isFocused() && showCompletionMenu()) ? 'showing-context-popup' : ''}`}
-          data-dictation-requested={dictation() ? 'true' : undefined}
+          data-dictation-requested={dictation() || dictationPolish.phase() ? 'true' : undefined}
           style={{
             'min-height':
               sendComposerMinHeight() || dictationMinHeight()
@@ -2440,10 +2488,17 @@ export function ChatInput(
             }}
           </Show>
 
-          <Show when={dictation()} keyed>
+          <Show when={!dictationPolish.phase() && dictation()} keyed>
             {(controls) => (
-              <DictationRow controls={controls} attachmentCount={includedAttachmentCount()} />
+              <DictationRow
+                controls={controls}
+                attachmentCount={includedAttachmentCount()}
+                onPolish={() => polishDictation(controls)}
+              />
             )}
+          </Show>
+          <Show when={dictationPolish.phase()}>
+            {(phase) => <DictationPolishRow phase={phase()} onCancel={dictationPolish.cancel} />}
           </Show>
 
           <RichComposerArea
@@ -2510,8 +2565,11 @@ export function ChatInput(
             }}
             onKeyDown={handleKeydown}
             onHistory={applyComposerHistoryAction}
-            onPaste={handlePaste}
+            onPaste={(event) => {
+              if (!dictationPolish.claimPaste(event)) handlePaste(event);
+            }}
             onPasteInsertion={(event, insertion) => {
+              if (dictationPolish.claimPaste(event)) return undefined;
               if (insertion && !insertion.value.slice(0, insertion.start).trim()) {
                 const path = insertion.text.trimStart().match(/^\/[^\s/]+\/\S*/)?.[0];
                 if (path) history.setPastedPath(path);
@@ -2683,6 +2741,7 @@ export function ChatInput(
               toolbarFitter.schedule({ contentChanged: true });
             }}
             onDictationActivationChange={updateDictation}
+            onDictationFailure={dictationPolish.cancel}
             toolbarRef={(el) => {
               toolbarRef = el;
             }}

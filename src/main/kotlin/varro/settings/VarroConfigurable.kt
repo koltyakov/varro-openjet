@@ -3,6 +3,7 @@ package varro.settings
 import com.intellij.openapi.application.ApplicationManager
 import com.intellij.openapi.options.BoundConfigurable
 import com.intellij.openapi.ui.DialogPanel
+import com.intellij.ui.SimpleListCellRenderer
 import com.intellij.ui.dsl.builder.bindItem
 import com.intellij.ui.dsl.builder.bindIntText
 import com.intellij.ui.dsl.builder.bindSelected
@@ -20,6 +21,12 @@ import javax.swing.JComponent
  * instead of duplicating a number the user has already chosen.
  */
 class VarroConfigurable : BoundConfigurable("Varro") {
+
+    private fun labels(names: Map<String, String>) = object : SimpleListCellRenderer<String>() {
+        override fun customize(list: javax.swing.JList<out String>, value: String?, index: Int, selected: Boolean, hasFocus: Boolean) {
+            text = names[value] ?: value.orEmpty()
+        }
+    }
 
     private val settings = VarroSettings.getInstance()
     private val shared = OpenJetSharedSettings.getInstance()
@@ -102,6 +109,16 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                     .bindItem(settings::chatDesktopSessionPaneSide.toNullableProperty())
                     .comment("On wide layouts. hidden keeps the pane closed.")
             }
+            row("Maximum chat width:") {
+                comboBox(VarroSettings.CHAT_WIDTHS.keys, labels(VarroSettings.CHAT_WIDTHS))
+                    .bindItem(settings::chatMaxWidth.toNullableProperty())
+                    .comment("Limits the messages and the input. In smaller windows, the chat fits the available space.")
+            }
+            row("Maximum input width:") {
+                comboBox(VarroSettings.INPUT_WIDTHS.keys, labels(VarroSettings.INPUT_WIDTHS))
+                    .bindItem(settings::chatInputMaxWidth.toNullableProperty())
+                    .comment("Also limits the panels above the input. They stay centered and are never wider than the chat.")
+            }
             row("Enter while working:") {
                 comboBox(listOf("queue", "steer"))
                     .bindItem(settings::chatBusySendMode.toNullableProperty())
@@ -130,6 +147,11 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                     .comment("Turn this off if you use the same gesture for zoom.")
             }
             row {
+                checkBox("Hide scrollbars in narrow chats and session lists")
+                    .bindSelected(settings::chatAutoHideScrollbar)
+                    .comment("They appear when the pointer moves near the right edge.")
+            }
+            row {
                 checkBox("Show the changed-files panel above the composer")
                     .bindSelected(settings::chatShowChangedFiles)
             }
@@ -155,7 +177,7 @@ class VarroConfigurable : BoundConfigurable("Varro") {
 
         group("Dictation") {
             row { comment("Start Hex or Handy and configure its model and permissions first. Running Hex takes priority; otherwise running Handy is used. Apps are discovered in standard installation locations and PATH.") }
-            row { comment("Click the mic again to finish and keep the text; right-click to cancel. Requires a local IDE host. Hex needs control CLI support.") }
+            row { comment("Click Done to finish and keep the text or Cancel to discard it. The icon next to Cancel finishes and cleans up the text with AI, which sends it to a model. Requires a local IDE host. Hex needs control CLI support.") }
             row { comment("Optional lifecycle logs track recording and processing. Disable Handy's Auto Submit option to review text before sending.") }
         }
 
@@ -224,6 +246,11 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                     .bindSelected(settings::usageReportsShowCacheWrite)
                     .comment("When off, cache writes count toward the Input column.")
             }
+            row {
+                checkBox("Show the tokens used today in the status bar")
+                    .bindSelected(settings::usageReportsShowTodayInStatusBar)
+                    .comment("Counts all projects. Hover for provider totals, or click to open the usage report. Hidden when Varro is connected to a server it does not manage.")
+            }
             row("Expired prompt cache warning:") {
                 intTextField(0..100_000_000)
                     .bindIntText(settings::chatPromptCacheWarningTokens)
@@ -236,6 +263,11 @@ class VarroConfigurable : BoundConfigurable("Varro") {
                 checkBox("Suggest follow-up actions after Build responses")
                     .bindSelected(settings::chatFollowupsEnabled)
                     .comment("Requires OpenCode V2. Sends the request and final answer to a model, which can use paid tokens or subscription quota.")
+            }
+            row {
+                checkBox("Describe running commands in a few words")
+                    .bindSelected(settings::chatShellTitlesEnabled)
+                    .comment("Requires OpenCode V2. Applies to commands that run in the background or for more than 3 seconds. Each description is an extra request that sends the command to a model, with recognized credentials removed.")
             }
             row("Follow-up model:") {
                 textField()

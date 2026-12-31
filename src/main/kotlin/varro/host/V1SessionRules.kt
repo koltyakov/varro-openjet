@@ -7,6 +7,20 @@ import com.intellij.openapi.diagnostic.logger
 import varro.protocol.*
 import java.security.SecureRandom
 
+/** A message or slash command that is about to be sent. */
+class SessionSend(
+    val body: JsonObject? = null,
+    /** The configuration of a slash command can select another agent than the request names. */
+    val isCommand: Boolean = false,
+    /** The sender gets a held message back and repeats it under a new ID. */
+    val returnsHeld: Boolean = false,
+    val isCancelled: () -> Boolean = { false },
+) {
+    /** When [SessionRules] started to expect the turn of this message. */
+    internal var startedAt: Long? = null
+    fun checkCancelled() { if (isCancelled()) throw java.util.concurrent.CancellationException("OpenCode request cancelled") }
+}
+
 /**
  * Replaces the rules of a V1 session. An update only appends to the list. A prompt with a `tools`
  * record replaces it, so this adds an empty message without running the model and then deletes it.
@@ -86,6 +100,94 @@ internal class V1SessionRules(
                 "permissionRulesReplacement" to null))).asObjectOrNull()?.takeIf { it.str("id") == id }
                 ?: error("404 Session not found")
         } catch (cause: Exception) { throw unconfirmed(cause) }
+    }
+
+    enum class Settled { UNCHANGED, REPLACED, BLOCKED }
+
+    /** @property own The user's rules, which follow the [installed] ones. */
+    private class Reset(val mode: String?, val own: List<PermissionRule>, val installed: List<PermissionRule>,
+        /** False when only new subagents would notice the leftover rules. */
+        val isRequired: Boolean)
+
+    /**
+     * Removes rules that must not affect the next message or its subagents, and keeps the user's.
+     * [Settled.BLOCKED] means that the message must wait, because a running turn prevents the change.
+     */
+    fun settle(session: JsonObject, isBusy: Boolean, hasRemovedRules: Boolean, send: SessionSend?): Settled {
+        val reset = send?.let { findReset(session) }
+        if (reset == null && !hasRemovedRules) return Settled.UNCHANGED
+        val layers = SessionPermissionRules.split(session)
+        val own = SessionPermissionRules.mergeLatest(reset?.own ?: layers.own)
+        if (!isBusy && replace(withSelection(session, send), if (reset != null) reset.mode else layers.mode, own)) return Settled.REPLACED
+        if (send == null || reset?.isRequired != true || appliesLeftovers(session, reset, send)) return Settled.UNCHANGED
+        check(!session.hasNonNull("revert")) {
+            "This chat still has permission rules of another agent, and Varro cannot remove them while messages are undone. Redo them, then send again."
+        }
+        return Settled.BLOCKED
+    }
+
+    /**
+     * Finds agent rules that a change to Default left in the session. They override the rules of
+     * whichever agent runs next: Build's would lift the limits of Ask. OpenCode already applies the
+     * agent's own rules, so the next message needs none of them.
+     */
+    private fun findReset(session: JsonObject): Reset? {
+        val rules = SessionPermissionRules.read(session.get("permission"))
+        val layers = SessionPermissionRules.split(session)
+        var mode = layers.mode
+        var own = layers.own
+        if (!layers.exact) {
+            // An older Varro version did not record where the agent rules end.
+            val agents = agentRules().values.toList()
+            val end = NativePermissionRules.agentRulesEnd(own, agents)
+            if (end > 0 || session.obj("metadata").obj("varro").str("permissionMode") == "default") {
+                mode = null
+                own = if (end > 0) own.drop(end) else NativePermissionRules.denials(NativePermissionRules.withoutAgentRules(own, agents))
+            }
+        }
+        val installed = rules.take(rules.size - own.size).filterNot { it.permission.startsWith(PLACEHOLDER_RULE) }
+        val isRequired = mode == null && installed.isNotEmpty()
+        // Subagents of any later mode still get the denials.
+        val isInherited = installed.any { rule -> rule.action == "deny" && own.none(rule::isSame) }
+        return if (isRequired || isInherited) Reset(mode, own, installed, isRequired) else null
+    }
+
+    private fun agentRules(): Map<String, List<PermissionRule>> {
+        val agents = request("GET", "/agent", null).asArrayOrNull()?.takeUnless { it.isEmpty }
+            ?: error("OpenCode returned no agents, so the rules of this session cannot be checked")
+        return agents.associate { it.asObjectOrNull().str("name").orEmpty() to SessionPermissionRules.read(it.asObjectOrNull()?.get("permission")) }
+    }
+
+    /**
+     * Whether a message can be sent although its session still has agent rules. They must be those of
+     * the message's own agent, and nothing that only another agent denies may reach its subagents.
+     */
+    private fun appliesLeftovers(session: JsonObject, reset: Reset, send: SessionSend): Boolean {
+        val name = send.body.str("agent")
+        if (send.isCommand || name == null) return false
+        // V1 reads the rules when a turn starts. A message that joins it cannot bring another agent.
+        if (!session.hasNonNull("revert") && session.str("agent") != name) return false
+        val agents = agentRules()
+        val current = agents[name].orEmpty()
+        if (current.isEmpty() || NativePermissionRules.agentRulesEnd(reset.installed, listOf(current)) != reset.installed.size) return false
+        return reset.installed.none { rule ->
+            rule.action == "deny" && current.none(rule::isSame) && agents.values.any { rules -> rules.any(rule::isSame) }
+        }
+    }
+
+    /** A chat without messages has no agent and model yet. It gets those of the message anyway. */
+    private fun withSelection(session: JsonObject, send: SessionSend?): JsonObject {
+        val body = send?.body ?: return session
+        val selected = session.deepCopy()
+        if (!session.hasNonNull("agent")) body.str("agent")?.let { selected.addProperty("agent", it) }
+        if (!session.hasNonNull("model")) {
+            val route = body.str("model")
+            val provider = if (route != null) route.substringBefore('/') else body.obj("model").text("providerID")
+            val model = if (route != null) route.substringAfter('/', "") else body.obj("model").text("modelID")
+            if (!provider.isNullOrBlank() && !model.isNullOrBlank())
+                selected.add("model", Json.obj("providerID" to provider, "id" to model, "variant" to body.str("variant")))
+        }
+        return selected
     }
 
     private fun restore(session: JsonObject, replacement: Replacement): Pair<JsonObject, Int> {
@@ -180,6 +282,8 @@ internal object OpenCodeId {
     private const val AUTOMATIC_SUFFIX = "VrAuto"
     fun automaticMessage() = message().dropLast(AUTOMATIC_SUFFIX.length) + AUTOMATIC_SUFFIX
     fun isAutomatic(id: String?) = id?.endsWith(AUTOMATIC_SUFFIX) == true
+    /** A newer ID for the same prompt. */
+    fun renew(id: String) = if (isAutomatic(id)) automaticMessage() else message()
     private val random = SecureRandom()
     private var last = 0L
 

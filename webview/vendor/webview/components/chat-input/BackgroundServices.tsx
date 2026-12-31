@@ -1,6 +1,6 @@
-import { createEffect, For, Show, createSignal, onCleanup } from 'solid-js';
+import { For, Show } from 'solid-js';
 import type { BackgroundProcess } from '../../../shared/background-process';
-import { client } from '../../lib/client';
+import { createActiveCommandTitle } from '../../lib/active-command-title';
 import { openBackgroundProcessView } from '../../lib/background-process-view';
 import { terminalIcon } from '../../lib/ui-icons';
 import { UiIcon } from '../UiIcon';
@@ -8,59 +8,23 @@ import { UiIcon } from '../UiIcon';
 export function BackgroundServices(props: {
   sessionID: string | null;
   directory?: string;
+  /** Services to list: `null` shows their count only, undefined shows nothing yet. */
+  services: readonly BackgroundProcess[] | null | undefined;
   count: number;
 }) {
-  const [services, setServices] = createSignal<BackgroundProcess[]>([]);
-  const [visible, setVisible] = createSignal(!document.hidden);
-  const onVisibilityChange = () => setVisible(!document.hidden);
-  document.addEventListener('visibilitychange', onVisibilityChange);
-  onCleanup(() => document.removeEventListener('visibilitychange', onVisibilityChange));
-
-  createEffect(
-    () => ({
-      sessionID: props.sessionID,
-      directory: props.directory,
-      count: props.count,
-      pageVisible: visible(),
-    }),
-    ({ sessionID, directory, count, pageVisible }) => {
-      const cleanups: Array<() => void> = [];
-
-      setServices([]);
-      if (!sessionID || count <= 0 || !pageVisible)
-        return () => {
-          for (const cleanup of cleanups.toReversed()) cleanup();
-        };
-      const controller = new AbortController();
-      cleanups.push(() => controller.abort());
-      // Commands are immutable. Refresh on service-count changes, not on a timer, and never fetch logs.
-      void client.session
-        .backgroundProcesses(sessionID, { directory, signal: controller.signal })
-        .then((processes) => {
-          if (!controller.signal.aborted)
-            setServices(
-              processes.filter((process) => process.service && process.status === 'running')
-            );
-        })
-        .catch(() => {
-          // Keep a disclosure row when the list cannot load. The details dialog exposes errors and Retry.
-        });
-
-      return () => {
-        for (const cleanup of cleanups.toReversed()) cleanup();
-      };
-    }
-  );
-
   const inspect = (processID?: string) => {
     if (props.sessionID) openBackgroundProcessView(props.sessionID, props.directory, processID);
   };
   return (
-    <Show when={props.sessionID && props.count > 0}>
+    <Show
+      when={
+        props.sessionID && props.count > 0 && (props.services === null || props.services?.length)
+      }
+    >
       <div class="chat-queue-container chat-background-services">
         <div class="chat-queue-list" role="list" aria-label="Background services">
           <Show
-            when={services().length > 0}
+            when={props.services}
             fallback={
               <div role="listitem">
                 <button
@@ -81,30 +45,52 @@ export function BackgroundServices(props: {
               </div>
             }
           >
-            <For each={services()}>
+            <For each={props.services}>
               {(process) => (
-                <div role="listitem">
-                  <button
-                    type="button"
-                    class="chat-queue-item chat-background-service"
-                    aria-label={`Inspect background service: ${process.command}`}
-                    title={process.command}
-                    onClick={() => inspect(process.id)}
-                  >
-                    <span class="chat-queue-body">
-                      <span class="chat-background-service-icon" aria-hidden="true">
-                        <UiIcon source={terminalIcon} width={12} height={12} />
-                      </span>
-                      <span class="chat-queue-label">{process.command}</span>
-                    </span>
-                    <span class="chat-background-service-status">Running</span>
-                  </button>
-                </div>
+                <BackgroundServiceRow
+                  process={process}
+                  sessionID={props.sessionID!}
+                  onInspect={() => inspect(process.id)}
+                />
               )}
             </For>
           </Show>
         </div>
       </div>
     </Show>
+  );
+}
+
+function BackgroundServiceRow(props: {
+  process: BackgroundProcess;
+  sessionID: string;
+  onInspect: () => void;
+}) {
+  // oxlint-disable-next-line no-unassigned-vars
+  let row: HTMLButtonElement | undefined;
+  const title = createActiveCommandTitle(
+    () => ({ command: props.process.command, sessionID: props.sessionID }),
+    () => row
+  );
+  const label = () => title() ?? props.process.command;
+  return (
+    <div role="listitem">
+      <button
+        ref={row}
+        type="button"
+        class="chat-queue-item chat-background-service"
+        aria-label={`Inspect background service: ${label()}`}
+        title={props.process.command}
+        onClick={props.onInspect}
+      >
+        <span class="chat-queue-body">
+          <span class="chat-background-service-icon" aria-hidden="true">
+            <UiIcon source={terminalIcon} width={12} height={12} />
+          </span>
+          <span class="chat-queue-label">{label()}</span>
+        </span>
+        <span class="chat-background-service-status">Running</span>
+      </button>
+    </div>
   );
 }

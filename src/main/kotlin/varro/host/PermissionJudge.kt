@@ -1,5 +1,6 @@
 package varro.host
 
+import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import com.intellij.openapi.diagnostic.Logger
@@ -39,9 +40,7 @@ class PermissionJudge(
         if (permission.obj("metadata").bool("required") == true) return ask("OpenCode requires a manual decision.")
         val type = permission.text("type") ?: permission.text("permission") ?: ""
         if (permission.text("sessionID") == null || type.isEmpty()) return ask("Missing permission context.")
-        if (apiVersion() == 2 && (type in setOf("bash", "shell") || type.lowercase() !in BUILT_INS)) {
-            configuredDecision(permission, if (type == "bash") "shell" else type)?.let { return it }
-        }
+        if (apiVersion() == 2) configuredDecision(permission, type)?.let { return it }
         if (type.lowercase() in SAFE) return Json.obj("decision" to "allow", "reason" to "Known read-only or session-local tool.")
         if (type.equals("external_directory", true)) return ask("External directory access requires approval.")
         val references = PermissionReviewPolicy.references(input.arr("approvedReferences"))
@@ -107,7 +106,14 @@ class PermissionJudge(
         }
     }
 
-    private fun configuredDecision(permission: JsonObject, action: String): JsonObject? {
+    /**
+     * Applies the rules of the agent that asked, as OpenCode would without Auto's session rules.
+     * An agent's own rules follow the config, so they can add an exception to it in both directions.
+     * For built-in actions other than shell only a denial counts. Null leaves the request to review.
+     */
+    private fun configuredDecision(permission: JsonObject, type: String): JsonObject? {
+        val action = varro.server.OpenCodeV2Projection.nativeAction(type)!!
+        val isBuiltIn = action != "shell" && action.lowercase() in BUILT_INS
         val pattern = permission.get("pattern")?.takeUnless { it.isJsonNull } ?: permission.get("patterns")
         val resources = when {
             pattern == null -> return null
@@ -119,50 +125,63 @@ class PermissionJudge(
             else -> return null
         }
         if (resources.isEmpty() || resources.any { it.isBlank() }) return null
+        val message = permission.text("messageID") ?: permission.obj("tool").text("messageID")
+        // Without a source message nothing tells which agent's denial applies.
+        if (isBuiltIn && message == null) return null
         val scope = if (action == "shell") "shell" else "tool"
+        val allowed = Json.obj("decision" to "allow", "reason" to "Allowed by configured $scope permissions.")
+        fun reject(reason: String) = Json.obj("decision" to "reject", "reason" to reason)
         return try {
             val read = permissionReader(permission.str("sessionID")!!)
-            val config = read("/config", 4 * 1024 * 1024).asObjectOrNull()
-                ?: return ask("Cannot verify configured $scope permissions.")
-            val rules = config.arr("permissions") ?: return null
-            val effects = resources.map { NativePermissionRules.resolve(rules, action, it) }
+            val configured = if (isBuiltIn) null else {
+                val config = requireNotNull(read("/config", 4 * 1024 * 1024).asObjectOrNull())
+                val rules = config.arr("permissions") ?: JsonArray()
+                resources.map { NativePermissionRules.resolve(rules, action, it) }
+            }
+            // Unreadable rules must not leave a request to the local allowances.
+            val known = if (message == null) null else agentRules(read)
+            val agent = message?.let { requestingAgent(permission.str("sessionID")!!, it, read) }
+            if (agent == null) return when {
+                configured == null -> null
+                "deny" in configured -> reject("Denied by configured $scope permissions.")
+                "ask" in configured -> ask("Configured $scope permissions require confirmation.")
+                configured.any { it != "allow" } -> null
+                (known ?: agentRules(read)).values.all { NativePermissionRules.resolveAgent(it, action, resources) == "allow" } -> allowed
+                else -> ask("Cannot tell which agent asked, and another agent's configured $scope permissions restrict this request.")
+            }
+            val rules = known?.get(agent)
+            val effect = rules?.let { NativePermissionRules.resolveAgent(it, action, resources) }
             when {
-                "deny" in effects -> Json.obj("decision" to "reject", "reason" to "Denied by configured $scope permissions.")
-                "ask" in effects -> ask("Configured $scope permissions require confirmation.")
-                effects.all { it == "allow" } -> confirmAgent(permission, action, resources, scope, read)
-                else -> null
+                rules == null || effect == null -> ask("Cannot verify configured $scope permissions for the $agent agent.")
+                effect == "deny" -> reject("Denied by the $agent agent's configured $scope permissions.")
+                configured == null -> null
+                resources.all { NativePermissionRules.resolve(rules, action, it) == "allow" } -> allowed
+                "ask" in configured -> ask("Configured $scope permissions require confirmation.")
+                configured.any { it != "allow" } -> null
+                effect == "allow" -> allowed
+                else -> ask("The $agent agent's configured $scope permissions require confirmation.")
             }
         } catch (_: Exception) {
             ask("Cannot verify configured $scope permissions.")
         }
     }
 
-    private fun confirmAgent(permission: JsonObject, action: String, resources: List<String>, scope: String,
-                             read: (String, Int) -> JsonElement?): JsonObject {
+    /** Every agent's rules as OpenCode resolved them, with configured rules included. */
+    private fun agentRules(read: (String, Int) -> JsonElement?): Map<String, JsonArray> {
         val list = requireNotNull(read("/api/agent", 1024 * 1024).asObjectOrNull().arr("data"))
         require(list.size() > 0)
-        val agents = list.associate {
+        return list.associate {
             val agent = it.asObjectOrNull()
             requireNotNull(agent.text("id")) to requireNotNull(agent.arr("permissions"))
         }
-        val message = permission.text("messageID") ?: permission.obj("tool").text("messageID")
-        val agent = message?.let {
-            fun encode(value: String) = varro.server.OpenCodeV2Adapter.encode(value)
-            val path = "/api/session/${encode(permission.str("sessionID")!!)}/message/${encode(it)}"
-            runCatching { read(path, 4 * 1024 * 1024).asObjectOrNull().obj("data") }.getOrNull()
-                ?.takeIf { row -> row.str("type") == "assistant" }.text("agent")
-        }
-        val allowed = Json.obj("decision" to "allow", "reason" to "Allowed by configured $scope permissions.")
-        if (agent == null) {
-            if (agents.values.all { NativePermissionRules.resolveAgent(it, action, resources) == "allow" }) return allowed
-            return ask("Cannot identify the requesting agent and another agent restricts this request.")
-        }
-        return when (agents[agent]?.let { NativePermissionRules.resolveAgent(it, action, resources) }) {
-            "allow" -> allowed
-            "deny" -> Json.obj("decision" to "reject", "reason" to "Denied by the $agent agent's configured $scope permissions.")
-            "ask" -> ask("The $agent agent's configured $scope permissions require confirmation.")
-            else -> ask("Cannot verify configured $scope permissions for the $agent agent.")
-        }
+    }
+
+    /** The agent that ran the tool call, from its assistant message. */
+    private fun requestingAgent(sessionID: String, messageID: String, read: (String, Int) -> JsonElement?): String? {
+        fun encode(value: String) = varro.server.OpenCodeV2Adapter.encode(value)
+        return runCatching { read("/api/session/${encode(sessionID)}/message/${encode(messageID)}", 4 * 1024 * 1024).asObjectOrNull().obj("data") }
+            .onFailure { log.warn("Could not read the agent for a permission request: ${it.message}") }.getOrNull()
+            ?.takeIf { it.str("type") == "assistant" }.text("agent")
     }
 
     companion object {

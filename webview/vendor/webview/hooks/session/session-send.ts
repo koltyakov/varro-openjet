@@ -39,6 +39,7 @@ import {
   hasExplicitContextForPath,
   subtractContextLineRanges,
 } from '../../../shared/context-files';
+import { parseSelectedModel } from '../../../shared/model-preferences';
 import { normalizeModelVariant } from '../../../shared/model-variant';
 import { createOpenCodeMessageID } from '../../../shared/opencode-id';
 import { splitSessionPermissionRules } from '../../../shared/permission-rules';
@@ -48,6 +49,7 @@ import {
   markPromptStopped,
   pendingStop,
   promptStopped,
+  sendRenewing,
 } from '../../lib/prompt-admission';
 import { promptWasAdmitted, resendMessageId } from '../../lib/admitted-prompt';
 import {
@@ -176,6 +178,8 @@ type SessionSendOptions = SendFlowOptions & {
   workspaceDirectory?: string;
   newSessionWorkspace?: SessionWorkspaceTarget;
   queuedMessageDispatch?: { itemId: string; lease: number };
+  /** Saves the new ID of a held prompt in its queue entry, and claims that entry again. */
+  renewQueuedDispatch?: (messageId: string) => Promise<{ itemId: string; lease: number }>;
   onOptimisticPublish?: () => void;
   // The sending composer closes before its session exists. Take its attachments now, so the
   // composer replacing it can't show or resend them, and return them if the send fails.
@@ -1408,6 +1412,7 @@ export class SessionSendOperations {
           if (!original || original.info.role !== 'user') {
             throw new Error('The original request is not loaded. Reopen the session and retry.');
           }
+          const originalInfo = original.info;
           const parts = original.parts
             .filter(
               (part) =>
@@ -1417,6 +1422,20 @@ export class SessionSendOperations {
                 part.type === 'subtask'
             )
             .map(({ id: _id, sessionID: _sessionID, messageID: _messageID, ...part }) => part);
+          // V2 prompts have no model of their own, so a loaded one can be blank. The failed
+          // answer usually names it. Failures without an answer leave only the composer's choice.
+          const model =
+            parseSelectedModel(original.info.model) ??
+            parseSelectedModel(
+              assistant?.role === 'assistant'
+                ? {
+                    providerID: assistant.providerID,
+                    modelID: assistant.modelID,
+                    variant: assistant.variant,
+                  }
+                : null
+            ) ??
+            resolveComposerSendModel(appStore.state);
           // An answer has no draft, so its unconfirmed retry is kept under the answer's ID.
           const retryKey = `retry:${targetMessageId}`;
           const earlierRetry = findUnconfirmedSend(retryKey, targetSessionId);
@@ -1441,14 +1460,16 @@ export class SessionSendOperations {
             const stop = pendingStop(targetSessionId);
             if (stop) await stop.catch(() => {});
             if (promptStopped(messageID)) return;
-            trackUnconfirmedSend(retryKey, { sessionId: targetSessionId, messageId: messageID });
-            await this.deps.sendAsync(targetSessionId, {
-              messageID,
-              parts,
-              agent: original.info.agent,
-              model: original.info.model,
-              variant: original.info.model.variant,
-              followupTitle: original.info.followupTitle,
+            await sendRenewing(messageID, (sentID) => {
+              trackUnconfirmedSend(retryKey, { sessionId: targetSessionId, messageId: sentID });
+              return this.deps.sendAsync(targetSessionId, {
+                messageID: sentID,
+                parts,
+                agent: originalInfo.agent,
+                model: model ?? undefined,
+                variant: model?.variant,
+                followupTitle: originalInfo.followupTitle,
+              });
             });
             forgetUnconfirmedSend(retryKey);
             if (promptStopped(messageID)) return;
@@ -1609,15 +1630,17 @@ export async function sendMessageWithDependencies(
 
   const expectsAssistantReply = !sendBody.noReply && sendBody.delivery !== 'steer';
   const isSteerDelivery = sendBody.delivery === 'steer';
-  const optimisticMessage = createOptimisticUserMessage(
-    sessionId,
-    messageId,
-    sendBody,
-    sendBody.agent ?? deps.getSelectedAgent?.() ?? 'build',
-    effectiveModel,
-    options?.optimisticModel,
-    optimisticImages
-  );
+  const buildOptimisticMessage = (id: string) =>
+    createOptimisticUserMessage(
+      sessionId,
+      id,
+      sendBody,
+      sendBody.agent ?? deps.getSelectedAgent?.() ?? 'build',
+      effectiveModel,
+      options?.optimisticModel,
+      optimisticImages
+    );
+  let optimisticMessage = buildOptimisticMessage(messageId);
   if (optimisticMessage) deps.beforeOptimisticPublish?.();
   if (expectsAssistantReply) {
     deps.setSessionFailed(sessionId, false);
@@ -1654,14 +1677,28 @@ export async function sendMessageWithDependencies(
     !!deps.commitSentComposerAttachments &&
     !!deps.restoreSentComposerAttachments;
   if (canClearComposerBeforeSend) deps.clearSentComposerAttachments?.();
-  const onConfirmed = options?.onUnconfirmed?.({ sessionId, messageId });
+  let onConfirmed = options?.onUnconfirmed?.({ sessionId, messageId });
 
   try {
-    if (options?.workspaceDirectory) {
-      await deps.sendAsync(sessionId, sendBody, { directory: options.workspaceDirectory });
-    } else {
-      await deps.sendAsync(sessionId, sendBody);
-    }
+    await sendRenewing(
+      messageId,
+      (messageID) => {
+        const sent = { ...sendBody, messageID };
+        return options?.workspaceDirectory
+          ? deps.sendAsync(sessionId, sent, { directory: options.workspaceDirectory })
+          : deps.sendAsync(sessionId, sent);
+      },
+      async (renewedId, previousId) => {
+        if (options?.renewQueuedDispatch)
+          sendBody.queuedMessageDispatch = await options.renewQueuedDispatch(renewedId);
+        if (optimisticMessage) {
+          deps.removeOptimisticMessage?.(previousId);
+          optimisticMessage = buildOptimisticMessage(renewedId);
+          if (optimisticMessage) deps.appendOptimisticMessage?.(optimisticMessage);
+        }
+        onConfirmed = options?.onUnconfirmed?.({ sessionId, messageId: renewedId });
+      }
+    );
     onConfirmed?.();
     deps.onAdmitted?.();
     if (shouldClearComposer) {

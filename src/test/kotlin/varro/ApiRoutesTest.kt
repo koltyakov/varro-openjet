@@ -150,6 +150,16 @@ class ApiRoutesTest {
             "GET" to "/api/credential")) assertFalse("$method $path", ApiRoutes.isAllowed(method, path))
     }
 
+    @Test fun `dictation polishing accepts only POST with an optional directory`() {
+        assertTrue(ApiRoutes.isAllowed("POST", "/varro/dictation-polish"))
+        assertTrue(ApiRoutes.isAllowed("POST", "/varro/dictation-polish?directory=%2Frepo"))
+        assertFalse(ApiRoutes.isAllowed("GET", "/varro/dictation-polish"))
+        assertTrue(ApiRoutes.isAllowed("POST", "/varro/shell-title?directory=%2Frepo"))
+        assertFalse(ApiRoutes.isAllowed("GET", "/varro/shell-title"))
+        assertFalse(ApiRoutes.isAllowed("POST", "/varro/shell-title?model=other"))
+        assertFalse(ApiRoutes.isAllowed("POST", "/varro/dictation-polish?model=other"))
+    }
+
     @Test fun `background processes accept only scoped actions and safe output cursors`() {
         val list = "/session/ses_one/background-process"
         val process = "$list/shell_one"

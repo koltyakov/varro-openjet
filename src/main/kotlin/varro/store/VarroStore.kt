@@ -87,6 +87,9 @@ class VarroStore : PersistentStateComponent<VarroStore.StoreState> {
         /** Native saved-permission IDs observed after approval, scoped by server and project. */
         @JvmField var serverMemoryPermissions: String = "[]"
 
+        /** `string[]` of servers with another or an unknown owner that always connect in this project. */
+        @JvmField var trustedServers: String = "[]"
+
         /** `directory` | `descendants` | `project` */
         @JvmField var sessionHistoryScope: String = "directory"
 
@@ -97,12 +100,6 @@ class VarroStore : PersistentStateComponent<VarroStore.StoreState> {
 
         /** Session ids whose run was interrupted by a reload and can be resumed. */
         @JvmField var interruptedSessionIds: String = "[]"
-
-        /** `Record<sessionId, { kind, unread, markerAt }>` - completed/plan-ready badges. */
-        @JvmField var sessionUnreadState: String = "{}"
-
-        /** Completed session ids in the webview's visible Completed filter. */
-        @JvmField var completedSessionUnreadIds: String = "[]"
 
         /** Ralph orchestration runs, keyed by manager session id. */
         @JvmField var ralphRuns: String = "{}"
@@ -245,30 +242,30 @@ class VarroStore : PersistentStateComponent<VarroStore.StoreState> {
         get() = readObject(state.modelPreferences)
         set(value) { state.modelPreferences = Json.stringify(value) }
 
-    var sessionUnreadState: JsonObject
-        get() = readObject(state.sessionUnreadState)
-        set(value) { state.sessionUnreadState = Json.stringify(value) }
+    /** Chats with an unread reply, as the view reports them. It reports them all again when it loads. */
+    private val unreadCompletions = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
+    /** The view does not report an unread chat again when it is restored, so archived ones are only left out. */
+    private class ArchiveState(val archived: Boolean, val order: Long)
+    private val archiveStates = java.util.concurrent.ConcurrentHashMap<String, ArchiveState>()
+    val unreadCompletionCount: Int get() = unreadCompletions.count { archiveStates[it]?.archived != true }
 
-    @Synchronized
-    fun removeSessionUnreadState(sessionIds: Collection<String>) {
-        val unread = sessionUnreadState
-        var removed = false
-        sessionIds.forEach { removed = unread.remove(it) != null || removed }
-        if (removed) sessionUnreadState = unread
-        completedSessionUnreadIds = completedSessionUnreadIds - sessionIds.toSet()
+    fun setUnreadCompletion(sessionId: String, unread: Boolean) {
+        if (unread) unreadCompletions.add(sessionId) else unreadCompletions.remove(sessionId)
     }
 
-    @Synchronized
-    fun retainSessionUnreadState(sessionIds: Set<String>) {
-        val unread = sessionUnreadState
-        val removed = unread.keySet().removeIf { it !in sessionIds }
-        if (removed) sessionUnreadState = unread
-        completedSessionUnreadIds = completedSessionUnreadIds.filter { it in sessionIds }
+    /** [order] is the [varro.server.ReadOrder] of the event, or from before the request that read the session. */
+    fun setArchived(sessionId: String, archived: Boolean, order: Long = varro.server.ReadOrder.next()) {
+        archiveStates.compute(sessionId) { _, known -> if (known != null && known.order > order) known else ArchiveState(archived, order) }
     }
 
-    var completedSessionUnreadIds: List<String>
-        get() = readArray(state.completedSessionUnreadIds).strings()
-        set(value) { state.completedSessionUnreadIds = Json.stringify(Json.array(value.distinct())) }
+    /** Most sessions were never archived, so only a change is kept. */
+    fun observeArchived(sessionId: String, archived: Boolean, order: Long) {
+        if (archived || archiveStates.containsKey(sessionId)) setArchived(sessionId, archived, order)
+    }
+
+    fun forgetArchived(sessionId: String) { archiveStates.remove(sessionId) }
+
+    fun forgetUnreadCompletions(sessionIds: Collection<String>) { sessionIds.forEach(unreadCompletions::remove) }
 
     var ralphRuns: JsonObject
         get() = readObject(state.ralphRuns)
@@ -326,6 +323,10 @@ class VarroStore : PersistentStateComponent<VarroStore.StoreState> {
     var sessionTransfers: JsonArray
         @Synchronized get() = readArray(state.sessionTransfers)
         @Synchronized set(value) { state.sessionTransfers = Json.stringify(value) }
+
+    var trustedServers: List<String>
+        @Synchronized get() = readArray(state.trustedServers).strings()
+        @Synchronized set(value) { state.trustedServers = Json.stringify(Json.array(value)) }
 
     var serverMemoryPermissions: JsonArray
         @Synchronized get() = readArray(state.serverMemoryPermissions)

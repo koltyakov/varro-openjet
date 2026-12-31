@@ -2069,7 +2069,8 @@
 }
 
 .toolbar-attach-button,
-.toolbar-dictation-button {
+.toolbar-dictation-button,
+.inline-dictation-cancel {
   display: flex;
   align-items: center;
   justify-content: center;
@@ -2090,7 +2091,8 @@
 }
 
 .toolbar-attach-button:hover,
-.toolbar-dictation-button:hover:not(:disabled) {
+.toolbar-dictation-button:hover:not(:disabled),
+.inline-dictation-cancel:hover:not(:disabled) {
   background: var(--color-vscode-toolbar-hover);
   color: var(--color-vscode-fg);
 }
@@ -2192,6 +2194,23 @@
   gap: 3px;
 }
 
+.inline-dictation-controls {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--color-vscode-fg);
+  font-size: 12px;
+  white-space: nowrap;
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+.inline-dictation-cancel {
+  /* The hover area around the icon makes the space before it look too wide. */
+  margin-left: -3px;
+}
+
 .composer-dictation-row > button {
   flex-shrink: 0;
   display: inline-flex;
@@ -2216,6 +2235,17 @@
 .composer-dictation-row > button:disabled {
   opacity: 0.6;
   cursor: default;
+}
+
+.composer-dictation-row > .composer-dictation-polish {
+  min-width: 24px;
+  padding: 0;
+  background: none;
+  color: color-mix(in srgb, var(--color-vscode-fg) 72%, transparent);
+}
+
+.composer-dictation-row > .composer-dictation-polish:hover:not(:disabled) {
+  color: var(--color-vscode-fg);
 }
 
 .composer-dictation-row > .composer-dictation-cancel {
@@ -2249,7 +2279,8 @@
   }
 }
 
-.toolbar-dictation-button:disabled {
+.toolbar-dictation-button:disabled,
+.inline-dictation-cancel:disabled {
   opacity: 0.5;
   cursor: default;
 }
@@ -2529,12 +2560,13 @@
 
 .composer-block-tab-count {
   font-size: 11px;
+  font-weight: 400;
   font-variant-numeric: tabular-nums;
-  opacity: 0.9;
+  opacity: 0.7;
 }
 
 .composer-block-tab[aria-selected='true'] .composer-block-tab-count {
-  opacity: 1;
+  opacity: 0.8;
 }
 
 .composer-block-tab-status {
@@ -2950,6 +2982,15 @@
     opacity 0.12s;
 }
 
+/* The revealed actions cover the label, so their surface must match the light card in base.css. */
+:where(body.vscode-light) .chat-queue-item {
+  --chat-queue-row-surface: color-mix(
+    in srgb,
+    var(--color-vscode-fg) 2.5%,
+    var(--color-vscode-sidebar)
+  );
+}
+
 .chat-queue-item.is-dragging {
   opacity: 0.5;
 }
@@ -3050,18 +3091,6 @@
 
 .chat-queue-item.is-paused .chat-queue-label {
   color: var(--color-vscode-muted);
-}
-
-/* Paused rows keep the normal row surface; the muted text and the Paused chip carry the state. */
-.chat-queue-item:hover:not(.is-editing):not(.is-drag-over) {
-  --chat-queue-row-surface: color-mix(
-    in srgb,
-    var(--color-vscode-fg) 5%,
-    var(--color-vscode-surface-soft)
-  );
-  border-color: transparent;
-  border-radius: 0;
-  background: var(--chat-queue-row-surface);
 }
 
 .chat-queue-body {
@@ -3821,21 +3850,73 @@ body:has(.session-list-workspace-selector ~ .session-list-search .session-histor
   font: 500 11px/16px var(--font-sans);
 }
 
+.service-notice .service-symbol {
+  --service-icon-size: 16px;
+  width: 30px;
+  height: 30px;
+}
+
+.chat-transport-notice.is-transport {
+  grid-template-columns: 30px minmax(0, 1fr) auto;
+  column-gap: 8px;
+  padding: 9px 7px 9px 9px;
+  background: var(--service-list);
+  color: var(--service-text);
+}
+
+.is-transport .service-symbol {
+  grid-row: 1 / -1;
+  align-self: center;
+}
+
+.service-notice .chat-transport-title {
+  color: var(--service-title);
+  font: 600 13px/18px var(--font-sans);
+  letter-spacing: normal;
+}
+
+.is-transport .chat-transport-dismiss {
+  border: 0;
+  color: var(--service-muted);
+}
+
 .is-transport .chat-transport-message {
   grid-area: 2 / 2 / auto / -1;
-  margin: 1px 3px 1px 0;
-  color: var(--notice-secondary);
-  font: 400 12px/17px var(--font-sans);
+  margin: 2px 3px 0 0;
+  font: 400 12px/16px var(--font-sans);
   overflow-wrap: anywhere;
 }
 
 .chat-transport-elapsed {
   margin-right: 6px;
-  color: var(--notice-secondary);
+  color: var(--service-warning);
+  font-size: 12px;
+  font-weight: 550;
   font-variant-numeric: tabular-nums;
 }
 
+@container (width < 560px) {
+  .chat-transport-notice.is-transport {
+    grid-template-rows: auto auto;
+  }
+}
+
+@container (width <= 310px) {
+  .is-transport .chat-transport-title {
+    font-size: 12px;
+  }
+  .is-transport .chat-transport-message {
+    font-size: 11.5px;
+  }
+}
+
 @container (min-width: 560px) {
+  .chat-transport-notice.is-transport {
+    grid-template-rows: auto;
+    align-items: center;
+    padding-block: 2px;
+  }
+
   .is-transport .chat-transport-copy {
     display: flex;
     flex-wrap: wrap;
@@ -3850,27 +3931,28 @@ body:has(.session-list-workspace-selector ~ .session-list-search .session-histor
 
 .chat-provider-setup-banner {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  border: 1px solid var(--notice-border);
-  background: var(--notice-surface);
+  container-type: inline-size;
+  gap: 9px;
+  padding: 9px 10px;
+  border: 1px solid var(--service-border);
+  background: var(--service-list);
+  color: var(--service-text);
 }
 
 .chat-provider-setup-action {
-  flex-shrink: 0;
-  padding: 3px 10px;
+  justify-self: start;
+  padding: 5px 11px;
   border: 1px solid var(--color-vscode-contrast-border);
-  border-radius: var(--radius-pill);
-  background: var(--color-vscode-button-bg);
-  color: var(--color-vscode-button-fg);
-  font: inherit;
-  font-size: 11px;
+  border-radius: var(--radius-control);
+  background: var(--service-primary);
+  color: var(--service-on-primary);
+  font: 550 12px/17px var(--font-sans);
+  margin-top: 7px;
   cursor: pointer;
 }
 
 .chat-provider-setup-action:hover {
-  background: var(--color-vscode-button-hover);
+  background: color-mix(in srgb, var(--service-primary) 88%, black);
 }
 
 .message-history-banner {
@@ -3947,22 +4029,30 @@ body:has(.session-list-workspace-selector ~ .session-list-search .session-histor
 }
 
 .chat-provider-setup-banner .chat-transport-copy {
-  display: flex;
+  display: grid;
   flex: 1;
-  flex-wrap: wrap;
-  gap: 1px 8px;
+  gap: 2px 9px;
   min-width: 0;
   font-size: 12px;
 }
 
 .chat-provider-setup-banner .chat-transport-title {
-  font-weight: 600;
-  color: var(--color-vscode-fg);
+  grid-area: auto;
 }
 
 .chat-provider-setup-banner .chat-transport-message {
-  color: var(--notice-detail);
   overflow-wrap: anywhere;
+}
+
+@container (min-width: 400px) {
+  .chat-provider-setup-banner .chat-transport-copy {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+  .chat-provider-setup-action {
+    grid-area: 1 / 2 / 3 / 3;
+    align-self: center;
+    margin-top: 0;
+  }
 }
 
 .chat-usage-limit-copy {
@@ -4254,8 +4344,9 @@ body:has(.session-list-workspace-selector ~ .session-list-search .session-histor
   object-fit: contain;
 }
 
-/* Keep file, material and diagnostic hues recognizable on tinted chips. Narrow the
-   brightness range first so deep blues lift on dark themes and yellows darken on light. */
+/* Keep file, material and diagnostic hues recognizable on tinted chips. Dark themes only
+   lift brightness, because narrowing contrast washes colors out next to the Explorer icons.
+   Light themes narrow the range first so yellows darken. */
 body:is(.vscode-light, .vscode-high-contrast-light) {
   --chip-icon-filter: contrast(0.5) brightness(0.65) saturate(2);
   --chip-icon-note: #24313b;
@@ -4266,7 +4357,7 @@ body:is(.vscode-light, .vscode-high-contrast-light) {
 
 :is(.chat-attachment-chip, .inline-chip):not(.disabled)
   :is(.file-type-icon, .material-chip-icon, .problems-icon) {
-  filter: var(--chip-icon-filter, contrast(0.45) brightness(1.5));
+  filter: var(--chip-icon-filter, brightness(1.15));
 }
 
 :is(.chat-attachment-chip, .inline-chip):not(.disabled) [data-chip-icon='message-text'] {
@@ -4429,17 +4520,13 @@ body:is(.vscode-light, .vscode-high-contrast-light) {
 .image-compression-menu button span {
   display: block;
   font-size: 11px;
-  color: var(--vscode-descriptionForeground);
+  color: inherit;
 }
 
 .image-compression-menu p {
-  margin: 6px 8px;
+  margin: 6px var(--space-6);
   font-size: 11px;
-  color: var(--vscode-descriptionForeground);
-}
-
-.image-compression-menu .image-compression-current {
-  color: var(--color-vscode-fg);
+  color: inherit;
 }
 
 .image-compression-transparency {

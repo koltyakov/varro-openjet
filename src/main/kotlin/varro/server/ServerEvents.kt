@@ -4,6 +4,7 @@ import com.google.gson.JsonElement
 import com.google.gson.JsonObject
 import varro.protocol.asObjectOrNull
 import varro.protocol.int
+import varro.protocol.long
 import varro.protocol.num
 import varro.protocol.obj
 import varro.protocol.str
@@ -18,7 +19,16 @@ data class ParsedServerEvent(
     val workspaceDirectory: String? = null,
     val seq: Int? = null,
     val properties: JsonObject? = null,
-)
+) {
+    /** The session whose archive state this event reports, and whether it is archived. V2 has its own events. */
+    val archiveState: Pair<String, Boolean>? get() = when (type) {
+        "session.archived", "session.unarchived" -> properties.text("sessionID")?.let { it to (type == "session.archived") }
+        // V1 sends the whole session. A projected V2 rename has no creation time and says nothing about the archive.
+        "session.updated" -> properties.obj("info")?.takeIf { it.obj("time").long("created") != null }
+            ?.let { info -> info.text("id")?.let { it to (info.obj("time").long("archived") != null) } }
+        else -> null
+    }
+}
 
 /**
  * Normalizes OpenCode's event envelopes and maintains the caches the host routes

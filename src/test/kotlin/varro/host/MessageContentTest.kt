@@ -116,6 +116,21 @@ class MessageContentTest {
         assertTrue(event.toString().contains("base64"))
     }
 
+    @Test fun `a running title repeats on later progress without reaching another run`() {
+        val projector = StreamingToolContent()
+        fun title(type: String, vararg properties: Pair<String, Any?>) = projector.project(Json.obj("type" to "session.next.tool.$type",
+            "properties" to Json.obj("sessionID" to "ses_one", "assistantMessageID" to "msg_one", "callID" to "call_one", *properties)))
+            .obj("properties").str("title")
+        assertEquals("bash", title("called", "name" to "bash"))
+        assertNull(title("progress"))
+        assertEquals("Run unit tests", title("progress", "title" to "Run unit tests"))
+        assertEquals("Run unit tests", title("progress", "structured" to Json.obj("output" to "ok")))
+        assertNull(title("success"))
+        assertEquals("Ran unit tests", title("success", "title" to "Ran unit tests"))
+        assertEquals("bash", title("called", "name" to "bash"))
+        assertNull(title("progress"))
+    }
+
     @Test fun `bounded deferred events retain deferral rebuilt only from their current envelope`() {
         for (marker in listOf(Json.toElement(true), Json.toElement("/session/foreign/message/foreign/part/foreign"))) {
             for (type in listOf("input.ended", "called", "progress", "success", "failed")) {

@@ -1,6 +1,7 @@
 package varro.host
 
 import com.google.gson.JsonArray
+import com.google.gson.JsonObject
 import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
@@ -159,5 +160,51 @@ class NativePermissionRulesTest {
         }, {}, apiVersion = { 2 })
         assertTrue(defaultAsk.judge(permission(listOf("cargo build"))).str("reason")!!.startsWith("Permission review failed"))
         assertEquals(1, configReads)
+    }
+
+    /** A server whose agents have the configured rules followed by their own. */
+    private fun agentJudge(config: List<JsonObject>, agents: Map<String, List<JsonObject>>?, reads: MutableList<String> = mutableListOf()) =
+        PermissionJudge({ error("No inference") }, { _, path, _, _ ->
+            reads += path
+            when {
+                path == "/config" -> Json.obj("permissions" to config)
+                path == "/api/agent" -> Json.obj("data" to (agents ?: error("offline")).map { (id, own) ->
+                    Json.obj("id" to id, "permissions" to listOf(rule("*", action = "*")) + config + own) })
+                path.startsWith("/api/session/") -> Json.obj("data" to Json.obj("type" to "assistant", "agent" to path.substringAfterLast('/')))
+                else -> error("Unexpected request $path")
+            }
+        }, {}, apiVersion = { 2 })
+
+    private fun call(agent: String?, type: String, resource: String = "*") = Json.obj("permission" to Json.obj("id" to "perm",
+        "sessionID" to "child", "messageID" to agent, "type" to type, "pattern" to listOf(resource), "metadata" to Json.obj()))
+
+    @Test fun `the rules of the requesting agent decide in both directions`() {
+        val deny = rule("*", "deny", "mytool_*")
+        val permit = rule("*", action = "mytool_*")
+        for ((config, parent) in listOf(emptyList<JsonObject>() to listOf(deny), listOf(deny) to emptyList())) {
+            val judge = agentJudge(config, mapOf("parent" to parent, "child" to listOf(permit)))
+            val denied = judge.judge(call("parent", "mytool_list"))
+            assertEquals("reject" to "Denied by the parent agent's configured tool permissions.", denied.str("decision") to denied.str("reason"))
+            assertEquals("allow", judge.judge(call("child", "mytool_list")).str("decision"))
+        }
+        val asks = agentJudge(listOf(permit), mapOf("child" to listOf(rule("*", "ask", "mytool_*"))))
+        assertEquals("ask", asks.judge(call("child", "mytool_list")).str("decision"))
+        assertEquals("ask", asks.judge(call("missing", "mytool_list")).str("decision"))
+    }
+
+    @Test fun `an agent denial rejects built-in actions and unreadable rules ask`() {
+        for ((type, action) in listOf("websearch" to "websearch", "edit" to "edit", "skill" to "skill", "task" to "subagent", "read" to "read")) {
+            val reads = mutableListOf<String>()
+            val judge = agentJudge(emptyList(), mapOf("build" to emptyList(), "reviewer" to listOf(rule("*", "deny", action))), reads)
+            val denied = judge.judge(call("reviewer", type, "target"))
+            assertEquals("reject" to "Denied by the reviewer agent's configured tool permissions.", denied.str("decision") to denied.str("reason"))
+            assertFalse("/config" in reads)
+        }
+        // An allowance of the agent leaves the action to the usual checks.
+        assertEquals("ask", agentJudge(emptyList(), mapOf("build" to emptyList())).judge(call("build", "external_directory", "/x/*")).str("decision"))
+        assertEquals("allow", agentJudge(emptyList(), mapOf("build" to emptyList())).judge(call("build", "read", "a.ts")).str("decision"))
+        val unreadable = agentJudge(emptyList(), null)
+        assertEquals("ask", unreadable.judge(call("build", "read", "a.ts")).str("decision"))
+        assertEquals("allow", unreadable.judge(call(null, "read", "a.ts")).str("decision"))
     }
 }

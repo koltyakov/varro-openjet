@@ -122,3 +122,11 @@ internal class PromptAdmissions {
 internal class StoppedBeforeAdmissionException : IllegalStateException(MESSAGE) {
     companion object { const val MESSAGE = "Stopped before sending." }
 }
+
+/**
+ * Never reached OpenCode. Another turn ran since its message ID was made, so it needs a new one. The view
+ * recognizes the message, which is upstream's `HELD_BEFORE_ADMISSION`, and sends again under a new ID.
+ */
+internal class HeldBeforeAdmissionException : IllegalStateException(MESSAGE) {
+    companion object { const val MESSAGE = "Another response finished first. Send the message again." }
+}

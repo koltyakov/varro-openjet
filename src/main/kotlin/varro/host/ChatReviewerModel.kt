@@ -26,7 +26,7 @@ internal object ChatReviewerModel {
                 if (providerID == owning.str("providerID") && owning.str("modelID") in listOf(key, id)) {
                     fallback = owning!!.deepCopy().apply {
                         remove("variant")
-                        lowVariant(model)?.let { addProperty("variant", it) }
+                        reducedVariant(model, "low")?.let { addProperty("variant", it) }
                     }
                 }
                 val words = listOf(id, model.str("name"), model.str("family")).filterNotNull()
@@ -43,8 +43,10 @@ internal object ChatReviewerModel {
         return if (fast != null && runCatching(isPro).getOrDefault(false)) fast else standard ?: copilot ?: fallback
     }
 
-    private fun lowVariant(model: JsonObject): String? {
+    /** The variant with [preferred] reasoning, `low` or `none`, and otherwise the other of the two. */
+    fun reducedVariant(model: JsonObject, preferred: String): String? {
         val entries = model.obj("variants")?.entrySet() ?: return null
+        var low: String? = null
         var none: String? = null
         for ((name, value) in entries) {
             val normalized = name.lowercase().replace(Regex("[-_]+"), " ").trim()
@@ -52,10 +54,10 @@ internal object ChatReviewerModel {
             val effort = listOf(config, config.obj("options")).firstNotNullOfOrNull {
                 it.text("reasoningEffort") ?: it.text("reasoning_effort")
             }?.lowercase()
-            if (Regex("\\b(minimal|low|light|fast)\\b").containsMatchIn(normalized) || effort == "low") return name
+            if (low == null && (Regex("\\b(minimal|low|light|fast)\\b").containsMatchIn(normalized) || effort == "low")) low = name
             if (none == null && (normalized in setOf("none", "off", "disabled", "no thinking", "no reasoning") ||
                     effort in setOf("none", "off", "disabled"))) none = name
         }
-        return none
+        return if (preferred == "low") low ?: none else none ?: low
     }
 }

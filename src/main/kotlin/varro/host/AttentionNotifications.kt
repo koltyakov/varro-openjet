@@ -14,8 +14,8 @@ internal class AttentionNotifications(
     private val dismiss: () -> Unit = {},
     /** When the chat was last read in any window, including other projects. */
     private val readAt: (String) -> Long? = { null },
-    /** Looks up a missing title, then calls [titleLoaded] whether or not it was found. */
-    private val loadTitle: ((String) -> Unit)? = null,
+    /** Looks up a missing title or parent, then calls [sessionLoaded] whether or not it was found. */
+    private val loadSession: ((String) -> Unit)? = null,
 ) {
     enum class Kind(val label: String) {
         PERMISSION("Permission approval needed"), QUESTION("Your answer is needed"),
@@ -42,7 +42,10 @@ internal class AttentionNotifications(
     private val stuckSessions = linkedSetOf<String>()
     private data class Completion(val messageId: String?, val completedAt: Long?, val observedAt: Long)
     private val completions = linkedMapOf<String, Completion>()
-    private val awaitingMetadata = linkedSetOf<String>()
+    /** Finished sessions that may be subagents from before a reload, and when to announce them anyway. */
+    private val awaitingMetadata = linkedMapOf<String, Long>()
+    /** Sessions whose last read failed. */
+    private val unreadable = linkedSetOf<String>()
     private val resolved = linkedSetOf<String>()
     private val mutations = linkedMapOf<String, Long>()
     private var revision = 0L
@@ -51,7 +54,8 @@ internal class AttentionNotifications(
     private var nextDeliveryAt = 0L
     private var focused = isFocused()
     private val titleReads = mutableSetOf<String>()
-    private var waitingForTitles = false
+    /** Reads started for this batch. Each starts once, so a failed one cannot hold up delivery again. */
+    private val attemptedReads = mutableSetOf<String>()
 
     fun knowsSession(id: String) = sessions[id]?.ancestryKnown == true
 
@@ -68,7 +72,10 @@ internal class AttentionNotifications(
         }
         if (info.has("parentID")) session.parent = info.text("parentID")
         info.obj("metadata").obj("varro").text("agent")?.let { session.agent = it }
-        if (session.ancestryKnown && awaitingMetadata.remove(id)) complete(id)
+        if (session.ancestryKnown) {
+            unreadable.remove(id)
+            if (awaitingMetadata.remove(id) != null) complete(id)
+        }
         while (sessions.size > 2048) {
             val oldest = sessions.keys.firstOrNull { it !in runs && pending.values.none { request -> request.sessionId == it } } ?: break
             sessions.remove(oldest)
@@ -276,17 +283,18 @@ internal class AttentionNotifications(
         val run = runs.remove(sessionId) ?: return
         if (run.failed) return
         if (!remember(finished, sessionId)) return
-        if (!knowsSession(sessionId)) {
-            remember(awaitingMetadata, sessionId)
-            return
-        }
-        complete(sessionId)
+        if (knowsSession(sessionId)) return complete(sessionId)
+        val settings = settings()
+        if (isFocused() || !settings.enabled(Kind.COMPLETED) && !settings.enabled(Kind.PLAN_READY)) return
+        awaitingMetadata[sessionId] = now() + READ_TIMEOUT_MS
+        if (awaitingMetadata.size > 4096) awaitingMetadata.remove(awaitingMetadata.keys.first())
+        attemptedReads.add(sessionId)
+        loadSession?.invoke(sessionId)
     }
 
     private fun complete(sessionId: String) {
-        val session = sessions[sessionId] ?: return
         if (!canComplete(sessionId) || isRead(sessionId)) return
-        val kind = if (session.agent == "plan") Kind.PLAN_READY else Kind.COMPLETED
+        val kind = if (sessions[sessionId]?.agent == "plan") Kind.PLAN_READY else Kind.COMPLETED
         if (shouldNotify(sessionId, kind)) queued["completion:$sessionId"] = Notice(sessionId, kind)
     }
 
@@ -330,15 +338,16 @@ internal class AttentionNotifications(
         }
         runs.remove(id)
         awaitingMetadata.remove(id)
+        unreadable.remove(id)
         sessions.remove(id)
         completions.remove(id)
         queued.remove("completion:$id")
     }
 
     private fun canComplete(id: String): Boolean {
-        val session = sessions[id] ?: return false
-        return session.ancestryKnown && session.parent == null && !session.subagent && pending.values.none {
-            inScope(it.sessionId) != false && (!knowsSession(it.sessionId) || root(it.sessionId) == id)
+        val session = sessions[id]
+        return session?.parent == null && session?.subagent != true && pending.values.none {
+            inScope(it.sessionId) != false && (!knowsSession(it.sessionId) && it.sessionId !in unreadable || root(it.sessionId) == id)
         }
     }
 
@@ -358,6 +367,11 @@ internal class AttentionNotifications(
         val currentFocus = isFocused()
         if (currentFocus && !focused) dismiss()
         focused = currentFocus
+        // An unnamed or extra notification is better than a missing one.
+        awaitingMetadata.filter { it.value <= now() && inScope(it.key) != null }.keys.forEach {
+            awaitingMetadata.remove(it)
+            complete(it)
+        }
         queued.entries.removeIf {
             !shouldNotify(it.value.sessionId, it.value.kind) ||
                 it.key.startsWith("completion:") && (!canComplete(it.value.sessionId) || isRead(it.value.sessionId))
@@ -371,30 +385,36 @@ internal class AttentionNotifications(
         }
         if (queued.isEmpty()) {
             batchAt = null
-            waitingForTitles = false
+            titleReads.clear()
+            if (awaitingMetadata.isEmpty()) attemptedReads.clear()
         }
         else if (batchAt == null) batchAt = maxOf(now() + 300, nextDeliveryAt)
     }
 
     fun nextDeadline(): Long? = (pending.values.filter { !it.observed && inScope(it.sessionId) != null }
-        .map { it.revealAt } + listOfNotNull(batchAt)).minOrNull()
+        .map { it.revealAt } + awaitingMetadata.filterKeys { inScope(it) != null }.values + listOfNotNull(batchAt)).minOrNull()
 
     /** Only system notifications display a title. Events that arrive during the wait join the batch. */
     private fun waitForTitles(): Boolean {
-        val load = loadTitle ?: return false
-        if (waitingForTitles || !settings().native || isFocused()) return false
-        val missing = queued.values.map { it.sessionId }.filter { sessions[it]?.titleKnown != true }.toSet()
+        val load = loadSession ?: return false
+        if (!settings().native || isFocused()) return false
+        val missing = queued.values.map { it.sessionId }.filter { sessions[it]?.titleKnown != true && it !in attemptedReads }.toSet()
         if (missing.isEmpty()) return false
-        waitingForTitles = true
+        attemptedReads.addAll(missing)
         titleReads.clear()
         titleReads.addAll(missing)
-        batchAt = now() + TITLE_TIMEOUT_MS
+        batchAt = now() + READ_TIMEOUT_MS
         missing.forEach(load)
         return titleReads.isNotEmpty()
     }
 
-    fun titleLoaded(id: String) {
-        if (titleReads.remove(id) && titleReads.isEmpty() && waitingForTitles && batchAt != null) batchAt = now()
+    fun sessionLoaded(id: String) {
+        if (!knowsSession(id)) {
+            remember(unreadable, id)
+            awaitingMetadata.computeIfPresent(id) { _, _ -> now() }
+        }
+        if (titleReads.remove(id) && titleReads.isEmpty() && batchAt != null) batchAt = now()
+        update()
     }
 
     /** The chats of the batch that is due, so their destination windows can be checked first. */
@@ -408,10 +428,11 @@ internal class AttentionNotifications(
     fun deliver(include: (String) -> Boolean = { true }): Delivery? {
         update()
         if (batchAt == null || now() < batchAt!! || waitForTitles()) return null
-        waitingForTitles = false
         val events = queued.values.filter { include(it.sessionId) }
         queued.clear()
         batchAt = null
+        titleReads.clear()
+        attemptedReads.retainAll(awaitingMetadata.keys)
         if (isFocused() || events.isEmpty()) return null
         val first = events.first()
         val descriptions = events.filter { it.sessionId == first.sessionId }.map { it.kind.label }.distinct()
@@ -425,7 +446,7 @@ internal class AttentionNotifications(
 
     companion object {
         private const val UNTITLED = "Untitled chat"
-        private const val TITLE_TIMEOUT_MS = 2_000
+        private const val READ_TIMEOUT_MS = 2_000
         private val CONTINUATIONS = setOf("tool-calls", "unknown")
         private fun key(kind: Kind, id: String) = "${kind.name}:$id"
         private fun requestId(info: JsonObject?) = info.text("id") ?: info.text("permissionID") ?: info.text("requestID")

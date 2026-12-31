@@ -7,6 +7,8 @@ import {
   isDatabaseTableReference,
 } from './database-context';
 import {
+  isChatMaxWidth,
+  isComposerMaxWidth,
   isDesktopSessionPaneSide,
   isPermissionMode,
   isSafePersistedSessionId,
@@ -488,6 +490,9 @@ export function parseExtensionMessage<T>(value: T): ExtensionMessage | null {
         chatEditorFontSize: payload.chatEditorFontSize,
         chatFontFamily: payload.chatFontFamily,
       };
+      if (isChatMaxWidth(payload.chatMaxWidth)) config.chatMaxWidth = payload.chatMaxWidth;
+      if (isComposerMaxWidth(payload.composerMaxWidth))
+        config.composerMaxWidth = payload.composerMaxWidth;
       if (isBoolean(payload.showFileDiffs)) {
         config.showFileDiffs = payload.showFileDiffs;
       }
@@ -495,6 +500,8 @@ export function parseExtensionMessage<T>(value: T): ExtensionMessage | null {
       if (isBoolean(payload.groupActiveEdits)) config.groupActiveEdits = payload.groupActiveEdits;
       if (isBoolean(payload.answerScrollGestures))
         config.answerScrollGestures = payload.answerScrollGestures;
+      if (isBoolean(payload.autoHideScrollbar))
+        config.autoHideScrollbar = payload.autoHideScrollbar;
       if (isBoolean(payload.showChangedFiles)) config.showChangedFiles = payload.showChangedFiles;
       if (isBoolean(payload.showAutoApproveDots))
         config.showAutoApproveDots = payload.showAutoApproveDots;
@@ -511,6 +518,8 @@ export function parseExtensionMessage<T>(value: T): ExtensionMessage | null {
       if (isString(payload.promptCompletionModel))
         config.promptCompletionModel = payload.promptCompletionModel;
       if (isBoolean(payload.followupsEnabled)) config.followupsEnabled = payload.followupsEnabled;
+      if (isBoolean(payload.shellTitlesEnabled))
+        config.shellTitlesEnabled = payload.shellTitlesEnabled;
       if (isString(payload.followupModel)) config.followupModel = payload.followupModel;
       if (isBoolean(payload.debugShowQuotaWarning))
         config.debugShowQuotaWarning = payload.debugShowQuotaWarning;

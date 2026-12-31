@@ -26,7 +26,8 @@ import { Tooltip } from '../Tooltip';
 import { UiIcon } from '../UiIcon';
 import { AttachButton } from './AttachButton';
 import { DictationButton } from './DictationButton';
-import type { DictationControls, DictationDraft } from './DictationButton';
+import type { DictationControls } from './DictationButton';
+import type { DictationDraft } from './dictation-draft';
 import { BusySendMenu } from './BusySendMenu';
 import { ContextPopup, ContextUsageButton, formatContextUsageTitle } from './ContextPopup';
 import type { ContextPopupModel, PromptCacheActivity } from './ContextPopup';
@@ -170,6 +171,7 @@ type ChatInputMainToolbarProps = ToolbarSharedProps & {
   showMicControl: boolean;
   onDictationVisibilityChange: (available: boolean) => void;
   onDictationActivationChange: (controls: DictationControls | undefined) => void;
+  onDictationFailure: () => void;
   toolbarRef: (el: HTMLDivElement) => void;
   toolbarLeftRef: (el: HTMLDivElement) => void;
   toolbarRightRef: (el: HTMLDivElement) => void;
@@ -368,6 +370,7 @@ export function ChatInputMainToolbar(props: ChatInputMainToolbarProps) {
           hideIdle={!props.showMicControl}
           onVisibilityChange={props.onDictationVisibilityChange}
           onActivationChange={props.onDictationActivationChange}
+          onFailure={props.onDictationFailure}
         />
         <Show when={props.showAttachmentsControl}>
           <AttachButton onAttach={props.onAttach} />

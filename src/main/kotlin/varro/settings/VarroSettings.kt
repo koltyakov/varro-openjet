@@ -48,6 +48,7 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
     var chatExpandThinking: Boolean = false
     var chatGroupActiveEdits: Boolean = false
     var chatAnswerScrollGestures: Boolean = true
+    var chatAutoHideScrollbar: Boolean = false
     var chatShowChangedFiles: Boolean = false
     var permissionsShowAutoApproveDots: Boolean = false
     var chatBusySendMode: String = "queue"
@@ -66,6 +67,12 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
 
     /** `left`, `right` or `hidden`; which side the sessions pane takes on wide layouts, if any. */
     var chatDesktopSessionPaneSide: String = "right"
+
+    /** Mirrors `varro.chat.maxWidth`; see [CHAT_WIDTHS]. */
+    var chatMaxWidth: String = "standard"
+
+    /** Mirrors `varro.chat.inputMaxWidth`; see [INPUT_WIDTHS]. Never wider than the chat. */
+    var chatInputMaxWidth: String = "matchChat"
 
     /** `default`, `auto` or `full`. */
     var chatDefaultPermissionMode: String = "auto"
@@ -94,6 +101,8 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
     var chatFollowupsEnabled: Boolean = true
     /** Empty uses the current session model and reasoning. */
     var chatFollowupModel: String = ""
+    /** Mirrors `varro.shellTitles.enabled`. Sends commands to a helper model, so application settings only. */
+    var chatShellTitlesEnabled: Boolean = true
     /** Application-only opt-in. Sends correlation identifiers as auxiliary prompt text. */
     var chatPromptTrace: Boolean = false
 
@@ -133,6 +142,8 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
     var providerLimitsStatusBarDisplay: String = "rotating"
     /** Show cache writes separately; when off, they are added to Input. */
     var usageReportsShowCacheWrite: Boolean = false
+    /** Mirrors `varro.usageReports.showTodayInStatusBar`. */
+    var usageReportsShowTodayInStatusBar: Boolean = false
 
     /** Font family override; `default` follows the IDE. */
     var chatFontFamily: String = "default"
@@ -188,7 +199,16 @@ class VarroSettings : PersistentStateComponent<VarroSettings> {
     fun sessionPaneSide(): String =
         chatDesktopSessionPaneSide.takeIf { it in SESSION_PANE_SIDES } ?: "right"
 
+    fun maxWidth(): String = chatMaxWidth.takeIf(CHAT_WIDTHS::containsKey) ?: "standard"
+
+    fun inputMaxWidth(): String = chatInputMaxWidth.takeIf(INPUT_WIDTHS::containsKey) ?: "matchChat"
+
     companion object {
+        /** Saved values and their labels. */
+        val CHAT_WIDTHS = linkedMapOf("narrow" to "Narrow", "standard" to "Standard", "wide" to "Wide", "extraWide" to "Extra Wide")
+        val INPUT_WIDTHS = linkedMapOf("matchChat" to "Match Chat", "compact" to "Compact", "narrow" to "Narrow",
+            "standard" to "Standard", "wide" to "Wide")
+
         const val DEFAULT_SERVER_PORT = 4096
         /** `package.json` default for `varro.chat.cacheWarningTokens`. */
         const val DEFAULT_PROMPT_CACHE_WARNING_TOKENS = 300_000

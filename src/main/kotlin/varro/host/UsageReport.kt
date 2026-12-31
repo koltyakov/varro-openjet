@@ -32,9 +32,22 @@ class UsageReport(
         val windows = listOf(Window("Today", midnight), Window("Yesterday", yesterday, midnight),
             Window("Last 7 rolling days", now - 7 * DAY), Window("Last 30 rolling days", now - 30 * DAY)) +
             (if (includeAllTime) listOf(Window("All time", 0L)) else emptyList()) + listOf(Window("Undated session usage", Long.MIN_VALUE))
+        val aggregation = Aggregation(windows, now)
+        val localCount = if (attachOnly) null else LocalUsageDatabase(databasePath, readAnnotations).read(
+            if (includeAllTime) null else now - 30 * DAY, checkCancelled, aggregation::add,
+        )
+        val sessions = linkedMapOf<String, JsonObject>()
+        val omissions = linkedMapOf<String, MutableList<String>>()
+        if (localCount == null) {
+            readRemote(includeAllTime, now, checkCancelled, sessions, omissions, aggregation::add)
+        }
+        return render(now, windows, aggregation.groups, localCount ?: sessions.size.toLong(), omissions)
+    }
+
+    private inner class Aggregation(private val windows: List<Window>, private val now: Long) {
         val groups = windows.map { sortedMapOf<String, Total>() }
-        var aggregated = 0
-        fun addUsage(id: String, info: JsonObject) {
+        private var aggregated = 0
+        fun add(id: String, info: JsonObject) {
             val undated = info.str("source") == "unrecorded"
             val created = info.obj("time").long("completed") ?: info.obj("time").long("created")
             if (!undated && (created == null || created > now || created < windows.filter { it.start != Long.MIN_VALUE }.minOf { it.start })) return
@@ -50,15 +63,27 @@ class UsageReport(
                 }
             }
         }
-        val localCount = if (attachOnly) null else LocalUsageDatabase(databasePath, readAnnotations).read(
-            if (includeAllTime) null else now - 30 * DAY, checkCancelled, ::addUsage,
-        )
-        val sessions = linkedMapOf<String, JsonObject>()
-        val omissions = linkedMapOf<String, MutableList<String>>()
-        if (localCount == null) {
-            readRemote(includeAllTime, now, checkCancelled, sessions, omissions, ::addUsage)
-        }
-        return render(now, windows, groups, localCount ?: sessions.size.toLong(), omissions)
+    }
+
+    data class Today(val total: Long, val providers: List<Pair<String, Long>>)
+
+    /**
+     * The Today section without its longer windows, so both follow the same counting rules. Sessions last
+     * updated yesterday are read too, because a response can finish after midnight without touching its
+     * session. Null means there is no local usage database.
+     */
+    fun today(now: Long = System.currentTimeMillis(), checkCancelled: () -> Unit = {}): Today? {
+        val zone = ZoneId.systemDefault()
+        val today = Instant.ofEpochMilli(now).atZone(zone).toLocalDate()
+        val aggregation = Aggregation(listOf(Window("Today", today.atStartOfDay(zone).toInstant().toEpochMilli())), now)
+        // Question waits change only durations.
+        LocalUsageDatabase(databasePath, readAnnotations, includeQuestionWaits = false).read(
+            today.minusDays(1).atStartOfDay(zone).toInstant().toEpochMilli(), checkCancelled, aggregation::add) ?: return null
+        val providers = aggregation.groups.single().entries.groupBy({ (route, _) ->
+            route.split('\u0000').let { if (it.size > 2) "Unattributed" else providerLabel(it[0]) }
+        }, { it.value.total }).map { (name, totals) -> name to totals.sum() }
+        return Today(providers.sumOf { it.second },
+            providers.sortedWith(compareByDescending<Pair<String, Long>> { it.second }.thenBy(String.CASE_INSENSITIVE_ORDER) { it.first }))
     }
 
     private fun readRemote(
@@ -393,7 +418,7 @@ class UsageReport(
             tokens(if (showCacheWrite) input else input + cacheWrite), tokens(output), tokens(reasoning), tokens(cacheRead),
         ) + (if (showCacheWrite) listOf(tokens(cacheWrite)) else emptyList()) + cacheRate()).joinToString(" | ", "| ", " |")
 
-        private fun tokens(value: Long) = tokenNumberFormat.get().format(value)
+        private fun tokens(value: Long) = formatTokens(value)
 
         private fun cacheRate(): String {
             val prompt = input.toDouble() + cacheRead + cacheWrite
@@ -420,6 +445,7 @@ class UsageReport(
                 roundingMode = java.math.RoundingMode.HALF_UP
             }
         }
+        internal fun formatTokens(value: Long): String = tokenNumberFormat.get().format(value)
         private const val DAY = 86_400_000L
         /** What one chat may send in total, and what stays in memory once message bodies are dropped. */
         internal const val HISTORY_MAX_BYTES = 256L * 1024 * 1024

@@ -23,12 +23,18 @@ class SessionRules(
     private val serverApprovals: (String) -> List<JsonObject> = { emptyList() },
     private val notify: (message: String, warning: Boolean) -> Unit = { _, _ -> },
     private val nanoTime: () -> Long = System::nanoTime,
+    private val pause: (Long) -> Unit = Thread::sleep,
+    /** Like [request], but ends when its last argument reports a cancellation. V2 can wait for configured rules. */
+    private val cancellable: ((String, String, JsonElement?, String?, () -> Boolean) -> JsonElement?)? = null,
     private val request: (String, String, JsonElement?, String?) -> JsonElement?,
 ) {
     val locks = SessionLocks()
     /** V1 sessions whose list still has removed rules that new subagents would inherit. */
     private val withRemovedRules = ConcurrentHashMap.newKeySet<String>()
-    private val startingTurns = ConcurrentHashMap<String, Long>()
+    private val startingTurns = ConcurrentHashMap<String, List<Long>>()
+
+    /** When a turn of the session last failed before it was reported. */
+    private val failedStarts = ConcurrentHashMap<String, Long>()
     private val log = logger<SessionRules>()
 
     private class Loaded(val session: JsonObject) {
@@ -148,37 +154,92 @@ class SessionRules(
      * for a running turn, because new subagents inherit it. Throws when no message may be sent.
      */
     fun settle(id: String, directory: String?) {
-        if (isV1()) locks.write(id) { settleLocked(id, directory) }
+        if (isV1()) locks.write(id) { settleLocked(id, directory, null) }
     }
 
-    private fun settleLocked(id: String, directory: String?) {
-        val loaded = load(id, directory)
-        if (id in withRemovedRules && replaceV1(loaded.session, loaded.layers.mode,
-                SessionPermissionRules.mergeLatest(loaded.layers.own), directory)) withRemovedRules.remove(id)
+    private fun settleLocked(id: String, directory: String?, send: SessionSend?): V1SessionRules.Settled {
+        val session = load(id, directory).session
+        return v1(session, directory).settle(session, isBusy(id) || isTurnStarting(id), id in withRemovedRules, send)
+            .also { if (it == V1SessionRules.Settled.REPLACED) withRemovedRules.remove(id) }
     }
 
-    /** Settles the rules before a message, and keeps them in place until its turn is reported. */
-    fun prepareTurn(id: String, directory: String?) {
-        if (isV1()) locks.write(id) {
-            settleLocked(id, directory)
-            startingTurns[id] = nanoTime()
+    /**
+     * Settles the rules before a message. On V1 it also removes agent rules from a change to Default, or they
+     * would apply to any other agent, and keeps the list in place until the turn of the message is reported.
+     * On V2, saving the Auto rules again makes the adapter add the denials that are configured now.
+     *
+     * Returns true if the message waited for another turn. It then needs a new ID: V1 before 1.18.15 does
+     * not answer a message whose ID is older than the last reply. Throws when no message may be sent.
+     */
+    fun prepareTurn(id: String, directory: String?, send: SessionSend = SessionSend()): Boolean {
+        send.checkCancelled()
+        if (apiVersion() == 2) {
+            locks.write(id) {
+                send.checkCancelled()
+                val loaded = load(id, directory)
+                if (loaded.layers.mode == "auto") {
+                    val body = Json.obj("permission" to loaded.rules.toJson())
+                    if (cancellable == null) patch(id, body, directory)
+                    else cancellable.invoke("PATCH", "/session/$id", body, directory, send.isCancelled)
+                }
+            }
+            return false
+        }
+        if (!isV1()) return false
+        val started = nanoTime()
+        var wasHeld = false
+        while (true) {
+            val settled = locks.write(id) {
+                send.checkCancelled()
+                settleLocked(id, directory, send).also {
+                    if (it != V1SessionRules.Settled.BLOCKED && !(wasHeld && send.returnsHeld) && send.body.bool("noReply") != true)
+                        nanoTime().let { at -> send.startedAt = at; startingTurns.merge(id, listOf(at)) { waiting, new -> waiting + new } }
+                }
+            }
+            if (settled != V1SessionRules.Settled.BLOCKED) return wasHeld
+            check(nanoTime() - started < V1_WAIT_NANOS) {
+                "This chat still has permission rules of another agent, and Varro cannot remove them now. If a response is running, wait for it to finish or stop it. Then send again."
+            }
+            // Outside the lock, so the running turn can still get its approvals.
+            pause(V1_RETRY_MS)
+            wasHeld = true
         }
     }
+
+    /** The message of [prepareTurn] did not reach OpenCode, so no turn will be reported for it. */
+    fun turnNotSent(id: String, send: SessionSend) { send.startedAt?.let { at -> startingTurns.computeIfPresent(id) { _, turns -> (turns - at).ifEmpty { null } } } }
 
     /** An event reported a turn of the session, so [isBusy] knows about it from here on. */
     fun turnReported(id: String) { startingTurns.remove(id) }
 
+    /**
+     * V1 reports only errors, and no status, for a turn that fails before it starts. They do not name the turn, so
+     * the hold stays until it expires when the error can belong to another one: an abort can be about the turn
+     * before, and any of several prepared turns can have failed.
+     */
+    fun turnFailed(id: String, error: JsonObject?) {
+        if (error.str("name") == "MessageAbortedError") return
+        val now = nanoTime()
+        // V1 can send the reason first and then a general error, whose message is a stack trace.
+        val isRepeated = "\n    at " in error.obj("data").str("message").orEmpty() &&
+            failedStarts[id]?.let { now - it < REPEATED_ERROR_NANOS } == true
+        if (isRepeated) return
+        startingTurns.computeIfPresent(id) { _, turns ->
+            val waiting = turns.filter { now - it < TURN_REPORT_NANOS }
+            if (waiting.size == 1) { failedStarts[id] = now; null } else waiting.ifEmpty { null }
+        }
+    }
+
     fun forget(id: String) {
         startingTurns.remove(id)
+        failedStarts.remove(id)
         withRemovedRules.remove(id)
     }
 
     /** V1 can take seconds to report the turn of a message that it already accepted. */
     private fun isTurnStarting(id: String): Boolean {
-        val started = startingTurns[id] ?: return false
-        if (nanoTime() - started < TURN_REPORT_NANOS) return true
-        startingTurns.remove(id, started)
-        return false
+        val now = nanoTime()
+        return startingTurns.computeIfPresent(id) { _, turns -> turns.filter { now - it < TURN_REPORT_NANOS }.ifEmpty { null } } != null
     }
 
     private fun isV1() = apiVersion() == 1
@@ -245,5 +306,10 @@ class SessionRules(
 
     private companion object {
         val TURN_REPORT_NANOS: Long = TimeUnit.SECONDS.toNanos(30)
+        /** V1 sends the errors of one failed start together. */
+        private const val REPEATED_ERROR_NANOS = 2_000_000_000L
+        /** How long a message waits for a running turn. The view gives up on a request after 35 s. */
+        val V1_WAIT_NANOS: Long = TimeUnit.SECONDS.toNanos(10)
+        const val V1_RETRY_MS = 500L
     }
 }

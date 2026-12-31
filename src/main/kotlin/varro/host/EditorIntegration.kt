@@ -286,21 +286,7 @@ class EditorIntegration(private val project: Project) {
         )
     }
 
-    fun resolveWorkspacePath(path: String): JsonObject? {
-        val file = resolveWithinRoots(path, workspaceRoots())?.let {
-            LocalFileSystem.getInstance().refreshAndFindFileByNioFile(it)
-        }
-        return Json.obj(
-            "path" to (file?.path ?: path),
-            "exists" to (file != null),
-            "type" to when {
-                file == null -> "missing"
-                file.isDirectory -> "directory"
-                else -> "file"
-            },
-            "relativePath" to (file?.let { WorkspacePaths.relativeWithin(it.path, projectRoot()) }),
-        )
-    }
+    fun resolveWorkspacePath(path: String): JsonObject? = describeWithinRoots(path, workspaceRoots(), projectRoot())
 
     /**
      * Resolves a possibly relative path against the project root. The webview
@@ -445,6 +431,18 @@ class EditorIntegration(private val project: Project) {
                 if (realRoots.any { real.startsWith(it) }) return real
             }
             return null
+        }
+
+        /** A file or folder named in a paste, or `null` when there is none: names like `@team/pkg` look the same. */
+        internal fun describeWithinRoots(input: String, roots: List<String>, projectRoot: String?): JsonObject? {
+            val real = resolveWithinRoots(input, roots) ?: return null
+            val path = real.toString().replace(java.io.File.separatorChar, '/')
+            val root = projectRoot?.let { runCatching { Paths.get(it).toRealPath().toString() }.getOrNull() }
+            return Json.obj(
+                "path" to path,
+                "relativePath" to (WorkspacePaths.relativeWithin(path, root) ?: path),
+                "type" to if (Files.isDirectory(real)) "directory" else "file",
+            )
         }
 
         /** No line target means the registered image, PDF or custom editor owns the file. */

@@ -1,12 +1,16 @@
 package varro.server
 
 import org.junit.Assert.*
+import org.junit.Assume.assumeTrue
 import org.junit.Test
 import varro.protocol.Json
+import varro.protocol.asObjectOrNull
+import varro.protocol.obj
 import varro.protocol.str
 import java.nio.file.Files
 import java.nio.file.Path
 import java.nio.file.attribute.PosixFilePermissions
+import java.util.concurrent.TimeUnit
 
 class ServerOwnershipTest {
     @Test fun `missing runtime config repair requires an owned lease and absent or matching regular owner`() = fixture { shared, legacy, identity ->
@@ -88,6 +92,7 @@ class ServerOwnershipTest {
         var listening = setOf(123L)
         var dead = setOf(999L)
         var accountValue: Account? = null
+        var started: Long? = null
         var onListeners: (() -> Unit)? = null
         var onExecutable: (() -> Unit)? = null
         var onBirth: (() -> Unit)? = null
@@ -103,6 +108,8 @@ class ServerOwnershipTest {
             return if (pid == 123L) serverBirth else "darwin:host-start"
         }
         override fun alive(pid: Long) = pid !in dead
+        override fun startedAt(pid: Long) = started
+        override fun launchToken(pid: Long): String? = null
         override fun account(pid: Long) = accountValue ?: Account(true, "$pid:${birth(pid)}:fixture-user")
     }
 
@@ -608,6 +615,99 @@ class ServerOwnershipTest {
         second.assertLaunchAllowed()
         second.endLaunch()
         assertFalse(Files.exists(Path.of("${first.path}.claim")))
+    }
+
+    /** A claim that a dead host wrote while its server was starting. */
+    private fun interruptedClaim(manager: ServerOwnership, pid: Long, birth: String? = null, createdAt: Long = System.currentTimeMillis()) {
+        val launch = Json.obj("port" to 5001, "owner" to "interrupted-launch", "pid" to pid)
+        birth?.let { launch.addProperty("birthIdentity", it) }
+        privateFile(Path.of("${manager.path}.claim"), Json.stringify(Json.obj("version" to 1, "host" to "dead-host", "hostPid" to 999,
+            "hostBirthIdentity" to "darwin:dead-host", "createdAt" to createdAt, "launch" to launch)))
+    }
+
+    @Test fun `the launch PID is saved before its start identity is read`() = fixture { shared, legacy, identity ->
+        val manager = ServerOwnership(4096, shared, legacy, identity)
+        val claim = Path.of("${manager.path}.claim")
+        assertTrue(manager.beginLaunch())
+        try {
+            manager.recordSpawn(5001)
+            var saved: com.google.gson.JsonObject? = null
+            identity.onBirth = { saved = Json.parse(Files.readString(claim)).asObjectOrNull().obj("launch") }
+            manager.recordSpawnPid(123)
+            assertEquals(123, saved!!.get("pid").asInt)
+            assertFalse(saved!!.has("birthIdentity"))
+            assertEquals("darwin:original-start", Json.parse(Files.readString(claim)).asObjectOrNull().obj("launch").str("birthIdentity"))
+
+            identity.onBirth = { error("inspection failed") }
+            manager.recordSpawn(5001)
+            manager.recordSpawnPid(123)
+            assertEquals("A failed identity read must keep the PID", 123, Json.parse(Files.readString(claim)).asObjectOrNull().obj("launch")!!.get("pid").asInt)
+            identity.onBirth = null
+        } finally { manager.endLaunch() }
+        assertFalse(Files.exists(claim))
+    }
+
+    @Test fun `only a new start stops a server left by an interrupted launch`() {
+        for (birth in listOf(null, "darwin:original-start")) fixture { shared, legacy, identity ->
+            val process = StoppingProcess()
+            val manager = ServerOwnership(4096, shared, legacy, identity, processHandle = { assertEquals(123L, it); process })
+            identity.listening = emptySet()
+            identity.started = System.currentTimeMillis()
+            interruptedClaim(manager, 123, birth)
+            assertEquals(ServerOwnership.InterruptedLaunch(123), manager.interruptedLaunch())
+
+            assertFalse("A background check must not stop a server that may be in use", manager.refresh(5001))
+            assertEquals(0, process.signals)
+            assertNotNull(manager.interruptedLaunch())
+            interruptedClaim(manager, 123, birth, System.currentTimeMillis() - 120_000)
+            identity.started = System.currentTimeMillis() - 120_000
+            assertFalse(manager.refresh(5001))
+            assertNotNull("The record must last until a new start handles it", manager.interruptedLaunch())
+
+            assertTrue(manager.beginLaunch())
+            assertEquals(1, process.signals)
+            assertFalse(process.alive)
+            assertNull(manager.interruptedLaunch())
+            manager.endLaunch()
+        }
+    }
+
+    @Test fun `a process that took over the PID of an interrupted launch is not stopped`() = fixture { shared, legacy, identity ->
+        val process = StoppingProcess()
+        val manager = ServerOwnership(4096, shared, legacy, identity, processHandle = { process })
+        identity.listening = emptySet()
+        val created = System.currentTimeMillis()
+        for ((started, birth) in listOf(created + 60_000 to null, created - 60_000 to null, null to null, created to "darwin:other-start")) {
+            identity.started = started
+            interruptedClaim(manager, 123, birth, created)
+            assertFalse(manager.beginLaunch())
+            assertEquals(0, process.signals + process.forced)
+            Files.delete(Path.of("${manager.path}.claim"))
+        }
+    }
+
+    @Test fun `stopping an interrupted launch also stops the server behind its launcher`() {
+        assumeTrue(Files.isExecutable(Path.of("/bin/sh")))
+        fixture { shared, legacy, _ ->
+            // Like cmd.exe, this shell ends without passing the signal on.
+            val launcher = ProcessBuilder("/bin/sh", "-c", "sleep 60 & wait").start()
+            var children = emptyList<ProcessHandle>()
+            try {
+                val deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5)
+                while (children.isEmpty() && System.nanoTime() < deadline) { Thread.sleep(20); children = launcher.descendants().toList() }
+                assertEquals(1, children.size)
+                val identity = object : ProcessIdentity() {
+                    override fun listeners(port: Int) = emptySet<Long>()
+                    override fun alive(pid: Long) = pid != 999L && super.alive(pid)
+                }
+                val manager = ServerOwnership(4096, shared, legacy, identity)
+                interruptedClaim(manager, launcher.pid())
+                assertTrue(manager.beginLaunch())
+                manager.endLaunch()
+                assertFalse(launcher.isAlive)
+                assertFalse("The launcher's child must not outlive it", children.single().isAlive)
+            } finally { (children + launcher.toHandle()).forEach { it.destroyForcibly() } }
+        }
     }
 
     @Test fun `corrupt records are retained and cannot authorize a launch`() = fixture { shared, legacy, identity ->

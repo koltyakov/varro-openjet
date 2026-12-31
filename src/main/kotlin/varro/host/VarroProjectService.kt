@@ -149,7 +149,10 @@ class VarroProjectService(private val project: Project) : Disposable {
             LocalSessionDirectories.symlinked(LocalUsageDatabase.defaultPath(com.intellij.util.EnvironmentUtil.getEnvironmentMap()), version)
         },
         workspaceCwd = { project.guessProjectDir()?.path ?: project.basePath },
-    )
+    ).also {
+        it.trustedServers = varro.server.TrustedServers({ store.trustedServers }, { value -> store.trustedServers = value })
+        it.confirmConnection = ServerConnectionPrompt(project)::ask
+    }
 
     val context: ContextProvider = ContextProvider(project) { panels.isNotEmpty() || queue.hasPending() }
 
@@ -249,6 +252,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         isHidden = ::isHiddenOrRecycled,
         serverApprovals = { server.transport.savedPermissions.approvals(it) },
         notify = { message, warning -> notify(message, if (warning) NotificationType.WARNING else NotificationType.INFORMATION) },
+        cancellable = ::requestSessionUpdate,
         request = ::requestSessionUpdate,
     )
 
@@ -312,9 +316,13 @@ class VarroProjectService(private val project: Project) : Disposable {
         return "default"
     }
 
-    private fun requestSessionUpdate(method: String, path: String, body: JsonElement?, directory: String?): JsonElement? {
+    private fun requestSessionUpdate(method: String, path: String, body: JsonElement?, directory: String?): JsonElement? =
+        requestSessionUpdate(method, path, body, directory) { false }
+
+    private fun requestSessionUpdate(method: String, path: String, body: JsonElement?, directory: String?, isCancelled: () -> Boolean): JsonElement? {
         if (method != "GET") path.substringAfter("/session/", "").substringBefore('/').takeIf { it.isNotEmpty() }?.let(transfers::checkWritable)
-        return server.transport.request(method, path, body, varro.server.RequestOptions(directory = directory)).data
+        return server.transport.request(method, path, body,
+            varro.server.RequestOptions(directory = directory, isCancelled = { project.isDisposed || isCancelled() })).data
     }
 
     private fun selectionDirectory(sessionId: String): String? =
@@ -330,6 +338,8 @@ class VarroProjectService(private val project: Project) : Disposable {
         quota = hostServices::pinnedProviderLimit,
     )
 
+    internal fun isOpenAIPro(directory: String?): Boolean = hostServices.isOpenAIPro(directory)
+
     private fun acceptPinnedProviderUpdate(update: JsonObject): Unit = pinnedProviderLimits.acceptUpdate(update)
 
     /** Called on the EDT by status widgets, including widgets in detached IDE windows. */
@@ -339,6 +349,13 @@ class VarroProjectService(private val project: Project) : Disposable {
         panels.filter { it.isReady && it.component.isShowing }.mapNotNull { chatProviders[it] }.toSet(),
         settings.providerLimitsStatusBarDisplay,
     )
+    private val dailyUsage = DailyUsage({ now, checkCancelled ->
+        UsageReport { _, _ -> error("Today's usage is read from the local database only") }.today(now, checkCancelled)
+    })
+
+    /** Called on the EDT by status widgets. An external server is told apart from a local one only once it runs. */
+    internal fun dailyUsageDisplay(): DailyUsage.Display = dailyUsage.tick(
+        settings.usageReportsShowTodayInStatusBar && lastStatus.get() is ServerStatus.Running && !server.isAttachOnly())
     private val ralphJournal = varro.store.JsonJournal(java.nio.file.Path.of(
         com.intellij.openapi.application.PathManager.getConfigPath(), "varro", project.locationHash, "ralph.json",
     ))
@@ -357,10 +374,10 @@ class VarroProjectService(private val project: Project) : Disposable {
         onChildCreated = { child, mode ->
             selections.updateMode(child, Json.obj("mode" to mode, "preconfigured" to true), selectionDirectory(child))
         },
-        prepareTurn = sessionRules::prepareTurn,
+        prepareTurn = { child, directory, send -> sessionRules.prepareTurn(child, directory, send) },
+        turnNotSent = { child, send -> sessionRules.turnNotSent(child, send) },
         onStarted = { id, at -> saveContinuations { continuations.prompted(id, null, at) } },
         postPrompt = { path, body, directory, check ->
-            check()
             server.transport.request("POST", path, body, varro.server.RequestOptions(directory = directory, beforePrompt = check))
         },
     )
@@ -503,6 +520,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             setupGuides.observe(server.url(), session)
             sessionGrants.observe(session)
             sessionCatalog.observe(session)
+            session.text("id")?.let { store.observeArchived(it, session.obj("time").long("archived") != null, order) }
             if (InternalHelperSessions.isHidden(session)) {
                 session.text("id")?.let(store::hideSession)
             } else {
@@ -543,7 +561,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 varro.store.SharedSessionMarks.Kind.PINS -> broadcast("pinned-sessions/sync", Json.obj("sessionIds" to pinnedSessionIds()))
                 varro.store.SharedSessionMarks.Kind.TODOS -> broadcast("todo-sessions/sync", Json.obj("sessionIds" to todoSessionIds()))
                 varro.store.SharedSessionMarks.Kind.TRASH -> {
-                    store.removeSessionUnreadState(marks.trash().flatMap { entry ->
+                    store.forgetUnreadCompletions(marks.trash().flatMap { entry ->
                         entry.arr("sessions")?.mapNotNull { it.asObjectOrNull().text("id") }.orEmpty()
                     })
                     historyChanged(false)
@@ -795,21 +813,30 @@ class VarroProjectService(private val project: Project) : Disposable {
     // --- Startup --------------------------------------------------------------
 
     private val titleFallback by lazy {
-        SessionTitleFallback(server.transport::request, { server.transport.apiVersion }, { settings.chatAutoRenameUntitledSessions }, store::hideSession)
+        SessionTitleFallback(server.transport::request, { server.transport.apiVersion }, { settings.chatAutoRenameUntitledSessions }, store::hideSession,
+            hostServices::isOpenAIPro)
     }
 
     /**
      * Starts OpenCode if it is not already running. Called when a surface first
      * signals `ready`, which keeps IDE startup free of any OpenCode work.
+     * [askAgain] lets an action the user just took ask about a refused server again.
      */
-    fun ensureServerStarted() {
+    fun ensureServerStarted(askAgain: Boolean = false) {
         if (!started.compareAndSet(false, true)) {
             // Already started once; a later call still nudges a stopped server, which
             // is what the webview's retry button relies on.
-            if (lastStatus.get() !is ServerStatus.Running) server.ensureStarted()
+            if (lastStatus.get() !is ServerStatus.Running) server.ensureStarted(askAgain)
             return
         }
-        server.ensureStarted()
+        server.ensureStarted(askAgain)
+    }
+
+    /** Connects for an action the user just took. */
+    fun awaitServer(checkCancelled: () -> Unit) {
+        ensureServerStarted(askAgain = true)
+        server.awaitStartup(checkCancelled)
+        check(server.currentStatus() is ServerStatus.Running) { "OpenCode is not running" }
     }
 
     // --- Initial state --------------------------------------------------------
@@ -849,6 +876,7 @@ class VarroProjectService(private val project: Project) : Disposable {
             addProperty("expandThinking", settings.chatExpandThinking)
             addProperty("groupActiveEdits", settings.chatGroupActiveEdits)
             addProperty("answerScrollGestures", settings.chatAnswerScrollGestures)
+            addProperty("autoHideScrollbar", settings.chatAutoHideScrollbar)
             addProperty("showChangedFiles", settings.chatShowChangedFiles)
             addProperty("showAutoApproveDots", settings.permissionsShowAutoApproveDots)
             addProperty("busySendMode", settings.chatBusySendMode)
@@ -856,10 +884,13 @@ class VarroProjectService(private val project: Project) : Disposable {
             addProperty("remoteImages", settings.remoteImageMode())
             addProperty("promptCompletionModel", settings.chatPromptCompletionModel)
             addProperty("followupsEnabled", settings.chatFollowupsEnabled)
+            addProperty("shellTitlesEnabled", settings.chatShellTitlesEnabled)
             addProperty("followupModel", settings.chatFollowupModel.trim())
             addProperty("promptCacheWarningTokens", settings.promptCacheWarningTokens())
             addProperty("desktopSessionPaneSide", settings.sessionPaneSide())
             addProperty("defaultPermissionMode", settings.permissionMode())
+            addProperty("chatMaxWidth", settings.maxWidth())
+            addProperty("composerMaxWidth", settings.inputMaxWidth())
             add("permissionAutomation", Json.obj("owner" to (permissionOwner?.viewId == viewId), "lease" to permissionLease))
             addProperty("chatFontSize", resolvedChatFontSize())
             addProperty("chatEditorFontSize", resolvedEditorFontSize())
@@ -899,6 +930,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 "expandThinking" to settings.chatExpandThinking,
                 "groupActiveEdits" to settings.chatGroupActiveEdits,
                 "answerScrollGestures" to settings.chatAnswerScrollGestures,
+                "autoHideScrollbar" to settings.chatAutoHideScrollbar,
                 "showChangedFiles" to settings.chatShowChangedFiles,
                 "showAutoApproveDots" to settings.permissionsShowAutoApproveDots,
                 "busySendMode" to settings.chatBusySendMode,
@@ -906,10 +938,13 @@ class VarroProjectService(private val project: Project) : Disposable {
                 "remoteImages" to settings.remoteImageMode(),
                 "promptCompletionModel" to settings.chatPromptCompletionModel,
                 "followupsEnabled" to settings.chatFollowupsEnabled,
+                "shellTitlesEnabled" to settings.chatShellTitlesEnabled,
                 "followupModel" to settings.chatFollowupModel.trim(),
                 "promptCacheWarningTokens" to settings.promptCacheWarningTokens(),
                 "desktopSessionPaneSide" to settings.sessionPaneSide(),
                 "defaultPermissionMode" to settings.permissionMode(),
+                "chatMaxWidth" to settings.maxWidth(),
+                "composerMaxWidth" to settings.inputMaxWidth(),
                 "chatFontSize" to resolvedChatFontSize(),
                 "chatEditorFontSize" to resolvedEditorFontSize(),
                 "chatFontFamily" to settings.chatFontFamily,
@@ -933,6 +968,7 @@ class VarroProjectService(private val project: Project) : Disposable {
     private fun forwardServerEvent(event: JsonElement) {
         val parsed = ServerEvents.parse(event) ?: return
         if (!parsed.sequenceOnly) inspector?.event(parsed)
+        dailyUsage.event(parsed)
         val info = parsed.properties.obj("info")
         if (info != null && InternalHelperSessions.isHidden(info)) {
             info.text("id")?.let(store::hideSession)
@@ -1027,11 +1063,15 @@ class VarroProjectService(private val project: Project) : Disposable {
                 busySessions.add(sessionId)
                 sessionRules.turnReported(sessionId)
             }
-            "session.idle", "session.error" -> busySessions.remove(sessionId)
+            "session.idle" -> busySessions.remove(sessionId)
+            "session.error" -> {
+                busySessions.remove(sessionId)
+                sessionRules.turnFailed(sessionId, parsed.properties.obj("error"))
+                ralph.sessionFailed(sessionId, parsed.properties.obj("error"))
+            }
             "session.deleted" -> {
                 busySessions.remove(sessionId)
                 transfers.remove(sessionId)
-                store.removeSessionUnreadState(listOf(sessionId))
             }
         }
         if (parsed.type == "server.connected") streamingToolContent.clear()
@@ -1039,9 +1079,13 @@ class VarroProjectService(private val project: Project) : Disposable {
             // After routing, so a deleted subagent's event still reaches the view that lists it.
             proxies.values.forEach { it.history.deleted(id) }
             sessionGrants.forget(id)
+            store.forgetUnreadCompletions(listOf(id))
+            store.forgetArchived(id)
             sessionCatalog.forget(id)
             selections.forget(id)
         }
+        // The view reports nothing for a chat that was archived unread.
+        parsed.archiveState?.let { (id, archived) -> store.setArchived(id, archived) }
         promptCacheObserver.handleServerEvent(parsed.type, parsed.properties)
         notifications.event(parsed)
         broadcast("server/event", streamingToolContent.project(payload))
@@ -1165,7 +1209,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                     proxy.submitRequest(request, com.intellij.util.concurrency.AppExecutorUtil.getAppExecutorService())
                 }
                 "session/send-pending" -> payload.text("messageID")?.let { id ->
-                    proxies[host]?.trackPrompt(id, payload.bool("pending") == true)
+                    proxies[host]?.trackPrompt(id, payload.bool("pending") == true, payload.text("previousMessageID"))
                 }
                 "api/cancel" -> payload?.let { proxies[host]?.cancelRequest(it) }
 
@@ -1349,19 +1393,8 @@ class VarroProjectService(private val project: Project) : Disposable {
 
                 "session-unread-state/update" -> {
                     val sessionId = payload.str("sessionId") ?: return
-                    synchronized(store) {
-                        val unread = store.sessionUnreadState
-                        if (payload.bool("unread") == true) {
-                            unread.add(sessionId, Json.obj(
-                                "kind" to payload.str("kind"),
-                                "unread" to true,
-                                "markerAt" to payload.long("markerAt"),
-                            ))
-                        } else {
-                            unread.remove(sessionId)
-                        }
-                        store.sessionUnreadState = unread
-                    }
+                    // Plans wait for a review and have their own list.
+                    store.setUnreadCompletion(sessionId, payload.bool("unread") == true && payload.str("kind") == "completed")
                 }
 
                 "session-read-state/update" -> {
@@ -1369,14 +1402,6 @@ class VarroProjectService(private val project: Project) : Disposable {
                     val seenAt = varro.store.SessionReadStore.timestamp(payload?.get("seenAt")) ?: return
                     // Every window, including this one, receives the change through the store's topic.
                     sessionReads.merge(mapOf(sessionId to seenAt))
-                }
-
-                "session-unread-state/sync" -> {
-                    store.retainSessionUnreadState(payload?.getAsJsonArray("sessionIds")?.strings()?.toSet().orEmpty())
-                }
-
-                "session-unread-state/summary" -> {
-                    store.completedSessionUnreadIds = payload?.getAsJsonArray("completedSessionIds")?.strings().orEmpty()
                 }
 
                 "model-preferences/update" -> payload.obj("preferences")?.let {
@@ -1495,7 +1520,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                     it.markCommandsReady()
                     val provider = payload.obj("model").text("providerID")?.takeIf { payload.bool("modelVisible") != false }
                     if (provider == null) chatProviders.remove(it) else chatProviders[it] = provider
-                    // Walkthroughs without a review model use exactly the sidebar chat's selection.
+                    // Walkthroughs without a review model use exactly the sidebar chat's selection. Commit messages follow it.
                     if (it.surface == WebviewHost.Surface.SIDEBAR) activeChatModel = payload.obj("model")?.takeIf { model ->
                         model.text("providerID") != null && model.text("modelID") != null
                     }?.deepCopy()
@@ -1723,6 +1748,11 @@ class VarroProjectService(private val project: Project) : Disposable {
         return outcome == OpenCodeServer.RestartOutcome.RESTARTED || outcome == OpenCodeServer.RestartOutcome.BLOCKED
     }
 
+    fun forgetTrustedServers() {
+        server.forgetTrustedServers()
+        notify("Varro forgot the trusted servers of this workspace. It will ask again when a connection needs approval.", NotificationType.INFORMATION)
+    }
+
     fun newSession() {
         sidebarCommand("command/new-session")
     }
@@ -1758,7 +1788,7 @@ class VarroProjectService(private val project: Project) : Disposable {
 
     fun statusBarText(): String {
         val attention = server.transport.attentionCount()
-        val unread = store.completedSessionUnreadIds.size
+        val unread = store.unreadCompletionCount
         return when {
             attention > 0 -> "Varro: $attention need attention"
             lastStatus.get() is ServerStatus.Error -> "Varro: server error"
@@ -1931,15 +1961,9 @@ class VarroProjectService(private val project: Project) : Disposable {
         }
     }
 
-    private fun awaitServer(indicator: com.intellij.openapi.progress.ProgressIndicator) {
-        ensureServerStarted()
-        server.awaitStartup(indicator::checkCanceled)
-        check(server.currentStatus() is ServerStatus.Running) { "OpenCode is not running" }
-    }
-
     private fun usageReport(indicator: com.intellij.openapi.progress.ProgressIndicator) = UsageReport(
         attachOnly = server.isAttachOnly(), apiVersion = { server.transport.apiVersion },
-        showCacheWrite = settings.usageReportsShowCacheWrite, ensureServerStarted = { awaitServer(indicator) },
+        showCacheWrite = settings.usageReportsShowCacheWrite, ensureServerStarted = { awaitServer(indicator::checkCanceled) },
     ) { path, options -> server.transport.request("GET", path, options = options) }
 
     private val sessionUsageReports = java.util.concurrent.ConcurrentHashMap.newKeySet<String>()
@@ -1952,7 +1976,7 @@ class VarroProjectService(private val project: Project) : Disposable {
                 override fun run(indicator: com.intellij.openapi.progress.ProgressIndicator) {
                     try {
                         val report = usageReport(indicator)
-                        awaitServer(indicator)
+                        awaitServer(indicator::checkCanceled)
                         val location = sessionLocations.location(sessionId, directory, transfers.get(sessionId),
                             store.sessionHistoryScope, sessionId in store.hiddenSessionIds, indicator::isCanceled)
                         val result = report.buildSession(sessionId, location.str("directory"), checkCancelled = indicator::checkCanceled)
@@ -2098,7 +2122,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         val app = ApplicationManager.getApplication()
         return CompletableFuture.supplyAsync({
             check(!project.isDisposed) { "Project is closed" }
-            ensureServerStarted()
+            ensureServerStarted(askAgain = true)
             server.awaitStartup { check(!project.isDisposed) { "Project is closed" } }
             val session = sessionLocations.chatSession(sessionId, directory, { isHiddenOrRecycled(sessionId) }, project::isDisposed, authorized)
             sessionGrants.observe(session)
@@ -2272,6 +2296,7 @@ class VarroProjectService(private val project: Project) : Disposable {
         auxiliaryExecutor.shutdownNow()
         promptCacheObserver.dispose()
         pinnedProviderLimits.close()
+        dailyUsage.close()
         streamingToolContent.clear()
         ralph.close()
         hostServices.dispose()

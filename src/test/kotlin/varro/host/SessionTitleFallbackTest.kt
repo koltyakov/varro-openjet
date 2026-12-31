@@ -88,4 +88,27 @@ class SessionTitleFallbackTest {
         repeat(4) { assertNull(service.rename("ses_title", null, "/repo") { false }) }
         assertEquals(2, count)
     }
+
+    @Test fun `a Claude chat is named with its subscription's Haiku`() {
+        var model: com.google.gson.JsonObject? = null
+        val service = SessionTitleFallback({ method, path, body, _ ->
+            OpenCodeResponse(when {
+                method == "PATCH" -> Json.obj("id" to "s", "title" to body.asObjectOrNull().str("title"))
+                path == "/session/s" -> Json.obj("id" to "s", "title" to "New session")
+                path.endsWith("/message?limit=20") -> Json.parse("""[{"info":{"role":"user","model":{"providerID":"claude-agent","modelID":"opus"}},
+                    "parts":[{"type":"text","text":"Fix the parser"}]}]""")
+                path == "/config" -> Json.obj()
+                path == "/config/providers" -> Json.parse("""{"providers":[{"id":"openai","models":{"gpt-6-luna":{"name":"GPT-6 Luna"}}},
+                    {"id":"claude-agent","models":{"opus":{},"haiku":{"name":"Claude Haiku 5.5"}}}]}""")
+                path == "/openapi.json" -> Json.obj("paths" to Json.obj("/api/experimental/generate/text" to Json.obj("post" to Json.obj())))
+                path == "/api/experimental/generate/text" -> {
+                    model = body.asObjectOrNull().obj("model")
+                    Json.obj("data" to Json.obj("text" to "{\"title\":\"Fix the Parser\"}"))
+                }
+                else -> throw AssertionError(path)
+            })
+        }, { 2 }, { true }, { fail("Unexpected helper") })
+        assertEquals("Fix the Parser", service.rename("s", null, "/repo") { false }.str("title"))
+        assertEquals(Json.obj("providerID" to "claude-agent", "id" to "haiku"), model)
+    }
 }

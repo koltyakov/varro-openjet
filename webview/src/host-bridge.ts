@@ -31,6 +31,7 @@ import { registerHostExtension } from '../vendor/webview/host/extensions';
 import { adaptHostContext, databaseProvider } from './database-extension';
 import pluginMetadata from './plugin-metadata';
 import { supportsDetachedEditors } from './host-capabilities';
+import { installDraftStart } from './draft-start';
 import { installLinkIntegration } from './link-integration';
 import { matchNativeDropPaths } from './native-drop-paths';
 import { installReceiveChannel as installNativeReceiveChannel } from './receive-channel';
@@ -110,8 +111,13 @@ function adaptSetup(status: unknown) {
 }
 
 function installReceiveChannel() {
+  const moveToDraftStart = installDraftStart((message) => hostWindow.__sendToExtension?.(message));
   adaptSetup(hostWindow.__initialWebviewState?.serverStatus);
   installNativeReceiveChannel(hostWindow, (payload: unknown) => {
+    if (payload && typeof payload === 'object' && 'type' in payload && payload.type === 'host/draft-start') {
+      moveToDraftStart();
+      return;
+    }
     if (payload && typeof payload === 'object' && 'type' in payload &&
         payload.type === 'server/status' && 'payload' in payload) adaptSetup(payload.payload);
     window.dispatchEvent(new MessageEvent('message', { data: adaptOrPassThrough(payload) }));

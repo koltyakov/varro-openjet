@@ -601,24 +601,6 @@
   border-radius: var(--radius-control);
 }
 
-.provider-connect-oauth-icon {
-  display: flex;
-  align-items: center;
-  justify-content: center;
-  width: 36px;
-  height: 36px;
-  flex: none;
-  color: var(--color-vscode-accent);
-  background: color-mix(in srgb, var(--color-vscode-accent) 12%, transparent);
-  border: 1px solid color-mix(in srgb, var(--color-vscode-accent) 22%, transparent);
-  border-radius: 50%;
-}
-
-.provider-connect-oauth-icon .ui-icon {
-  width: 20px;
-  height: 20px;
-}
-
 .provider-connect-oauth-title {
   font-size: 12px;
   font-weight: 600;
@@ -802,6 +784,32 @@
   min-width: 0;
 }
 
+.provider-connect-command {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.provider-connect-command-field {
+  display: flex;
+  flex: 1 1 auto;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: var(--provider-connect-control-height);
+  padding: 0 4px 0 10px;
+  background: var(--color-vscode-bg);
+  border: 1px solid var(--color-vscode-border);
+  border-radius: var(--radius-control);
+}
+
+.provider-connect-command-field code {
+  font: 12px var(--font-mono);
+  white-space: nowrap;
+  user-select: all;
+}
+
+.provider-connect-command-field .tool-copy-button,
 .provider-connect-instructions .tool-copy-button,
 .provider-connect-url .tool-copy-button {
   display: inline-flex;
@@ -825,10 +833,12 @@
 .provider-connect-instructions:hover .tool-copy-button,
 .provider-connect-instructions .tool-copy-button.is-copied,
 .provider-connect-instructions .tool-copy-button:focus-visible,
+.provider-connect-command-field .tool-copy-button,
 .provider-connect-url .tool-copy-button {
   opacity: 1;
 }
 
+.provider-connect-command-field .tool-copy-button:hover,
 .provider-connect-instructions .tool-copy-button:hover,
 .provider-connect-url .tool-copy-button:hover {
   color: var(--color-vscode-fg);
@@ -888,19 +898,10 @@
   background: var(--color-vscode-toolbar-hover);
 }
 
-.provider-connect-danger-text {
-  color: var(--color-vscode-error);
-}
-
-.provider-connect-disclosure {
-  border: 1px solid var(--color-vscode-border);
-  border-radius: var(--radius-control);
-}
-
 .provider-connect-disclosure > summary {
-  padding: 8px 10px;
-  color: var(--color-vscode-muted);
-  font-size: 12px;
+  padding-block: 5px;
+  color: var(--service-accent);
+  font-size: 12.5px;
   cursor: pointer;
   user-select: none;
   border-radius: var(--radius-control);
@@ -920,7 +921,7 @@
   display: flex;
   flex-direction: column;
   gap: 8px;
-  padding: 2px 10px 10px;
+  padding-block: 6px;
 }
 
 .provider-connect-inline {
@@ -937,20 +938,95 @@
   flex: none;
 }
 
-.provider-connect-status-row {
-  flex-wrap: wrap;
+.mcp-auth-dialog .provider-connect-form {
+  gap: 14px;
 }
 
-.provider-connect-status {
-  margin-right: auto;
-  color: var(--color-vscode-muted);
-  font-size: 11px;
+.mcp-auth-status,
+.mcp-auth-steps {
+  border-radius: var(--radius-card);
+  border: 1px solid var(--service-line);
+  background: var(--service-list);
+  padding-inline: 10px;
 }
 
-.provider-connect-button-group {
+.mcp-auth-status,
+.mcp-auth-steps li {
   display: flex;
-  gap: 8px;
+  align-items: center;
+  gap: 9px;
+  padding-block: 8px;
+}
+
+.mcp-auth-steps li {
+  align-items: flex-start;
+  counter-increment: step;
+}
+
+.mcp-auth-steps li + li {
+  border-top: 1px solid var(--service-line);
+}
+
+.mcp-auth-steps li::before {
+  content: counter(step);
+  flex: none;
+  width: 20px;
+  text-align: center;
+  border-radius: 50%;
+  line-height: 20px;
+  font-weight: 600;
+  background: var(--service-button);
+}
+
+.mcp-auth-status .provider-connect-secondary {
+  flex: none;
   margin-left: auto;
+  min-height: 28px;
+  padding: 4px 7px;
+  color: var(--service-title);
+  background: var(--service-button);
+}
+
+.mcp-auth-options {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-inline: -14px;
+  padding: 10px 14px 0;
+  border-top: 1px solid var(--service-line);
+}
+
+.mcp-auth-options details[open] {
+  width: 100%;
+}
+
+.mcp-auth-options > button {
+  margin-left: auto;
+  background: none;
+  border: none;
+  color: var(--service-muted);
+  padding-block: 5px;
+  font-size: 12.5px;
+}
+
+.mcp-auth-options > button:hover:not(:disabled) {
+  color: var(--service-title);
+}
+
+.mcp-auth-options > button:disabled {
+  opacity: 0.55;
+}
+
+@container (max-width: 302px) {
+  .mcp-auth-status {
+    font-size: 12px;
+    gap: 6px;
+  }
+  .mcp-auth-status .provider-connect-secondary {
+    padding-inline: 5px;
+  }
 }
 
 .provider-disconnect-confirmation {
@@ -987,9 +1063,130 @@
   }
 }
 
-/* MCP authorization content is short; size to it instead of scrolling a fixed frame. */
-.provider-connect-dialog.mcp-auth-dialog {
+/* Only service dialogs opt in. Other modals share the provider shell. */
+.service-dialog {
+  --color-vscode-muted: var(--service-muted);
+  --color-vscode-border: var(--service-line);
+  --color-vscode-input-fg: var(--service-title);
+  --color-vscode-input-bg: var(--service-list);
+  --color-vscode-input-border: var(--service-border);
+  --color-vscode-toolbar-hover: var(--service-button);
+  font-size: 13px;
+  line-height: 1.45;
+}
+
+.service-dialog:is(.mcp-auth-dialog, .models-model-catalog-dialog) {
+  width: min(420px, 100%);
+}
+
+.service-dialog :is(.provider-connect-primary, .provider-connect-secondary) {
+  gap: 6px;
+}
+
+.service-dialog .service-form-actions {
+  margin: 4px -14px 0;
+  border-top: 1px solid var(--service-line);
+  padding: 12px 14px 0;
+}
+
+.service-form-actions .provider-connect-secondary {
+  border-color: transparent;
+  font-size: 13px;
+}
+
+.service-form-actions .provider-connect-danger {
+  color: white;
+  background: #b33235;
+  font-weight: 550;
+  font-size: 13px;
+  border-color: var(--color-vscode-contrast-border);
+}
+.service-form-actions .provider-connect-danger:hover {
+  background: #99282b;
+}
+
+.service-dialog .provider-connect-header {
+  gap: 10px;
+  padding-block: 15px;
+}
+
+.service-dialog :is(.provider-connect-footer, .provider-connect-actions) {
+  flex-wrap: wrap;
+  row-gap: 6px;
+}
+
+.service-dialog
+  :is(
+    .provider-connect-intro,
+    .provider-connect-oauth-copy,
+    .provider-connect-field,
+    .provider-connect-back,
+    .provider-connect-footer,
+    .provider-connect-footer button,
+    .provider-connect-subtitle
+  ) {
+  font-size: 12px;
+}
+
+.service-dialog :is(.provider-connect-back, .provider-connect-footer button) {
+  color: var(--service-accent);
+}
+
+.service-dialog
+  :is(
+    .provider-connect-options,
+    .provider-connect-oauth-handoff,
+    .provider-connect-command-field,
+    .provider-connect-method:not(:hover)
+  ) {
+  background: var(--service-list);
+  border-color: var(--service-line);
+  box-shadow: none;
+}
+
+.service-dialog
+  :is(
+    .provider-connect-primary,
+    .provider-connect-secondary,
+    .provider-connect-danger,
+    .provider-connect-method
+  ) {
   height: auto;
+  min-height: var(--provider-connect-control-height);
+  padding-block: 7px;
+  line-height: 17px;
+}
+
+.service-dialog .provider-connect-primary {
+  color: var(--service-on-primary);
+  background: var(--service-primary);
+  font-size: 13px;
+  font-weight: 550;
+}
+
+.service-dialog .provider-connect-primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--service-primary) 88%, black);
+}
+
+/* Short sign-in steps fit their content without reserving space for a picker. */
+.service-dialog:has(.provider-connect-body:not(.is-provider-list)) {
+  height: auto;
+}
+
+.provider-connect-dialog.is-claude-code-login {
+  width: min(400px, 100%);
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.is-claude-code-login .provider-connect-actions {
+  justify-content: space-between;
+  flex-wrap: wrap;
+}
+
+.is-claude-code-login .provider-connect-back {
+  align-self: center;
+  min-height: var(--provider-connect-control-height);
 }
 
 .models-provider {
@@ -1117,17 +1314,45 @@
   background: var(--vscode-button-secondaryHoverBackground);
 }
 
-.models-model-catalog-dialog {
-  height: min(560px, calc(100vh - 32px));
+.models-model-catalog-search {
+  padding: 14px 14px 7px;
+  font-size: 12px;
+  color: var(--service-muted);
 }
 
-.models-model-catalog-search {
-  padding: 12px 14px;
-  border-bottom: 1px solid var(--color-vscode-border);
+.models-model-catalog-search .models-search > .ui-icon {
+  position: absolute;
+  top: 50%;
+  left: 10px;
+  transform: translateY(-50%);
+  pointer-events: none;
+}
+
+.models-model-catalog-search .models-search-input {
+  padding-left: 32px;
+  height: 36px;
+  font-size: 13px;
+  border-radius: var(--radius-control);
+}
+
+.models-model-catalog-search .models-search-input:focus {
+  border-color: var(--service-accent);
+}
+
+.models-model-catalog-search p {
+  margin-top: 10px;
+  font-weight: 500;
 }
 
 .models-model-catalog-body {
   padding: 0;
+  margin-inline: 14px;
+  max-height: 326px;
+  background: var(--service-list);
+  border-radius: var(--radius-card);
+  border: 1px solid var(--service-line);
+  scrollbar-width: thin;
+  overscroll-behavior: contain;
 }
 
 .models-model-catalog-empty {
@@ -1146,67 +1371,72 @@
   margin: 12px 14px 8px;
 }
 
-.models-model-catalog-list {
-  padding: 4px 0;
-}
-
 .models-model-catalog-row {
   display: grid;
-  grid-template-columns: auto minmax(0, 1fr);
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
-  gap: 2px 9px;
-  padding: 7px 14px;
+  gap: 8px;
+  padding: 5px 10px;
+  min-height: 36px;
+  color: var(--service-title);
   cursor: pointer;
 }
 
+.models-model-catalog-row + .models-model-catalog-row {
+  border-top: 1px solid var(--service-line);
+}
+
 .models-model-catalog-row:hover:not(:focus-within) {
-  background: var(--color-vscode-hover);
+  background: var(--service-button);
 }
 
 .models-model-catalog-name {
+  position: relative;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
-.models-model-catalog-name {
-  font-size: 12px;
+/* Keep the screen-reader label inside the row even when the name is truncated. */
+.models-model-catalog-id {
+  inset: 0 auto auto 0;
 }
 
-.models-model-catalog-id {
-  margin-left: 4px;
-  color: var(--color-vscode-muted);
-  font-size: 10px;
+.models-model-change {
+  color: var(--models-row-foreground, var(--service-accent));
+  font-size: 11.5px;
+  font-weight: 500;
+}
+
+.models-checkbox:not(:checked) ~ .models-model-change {
+  color: var(--models-row-foreground, var(--service-danger));
 }
 
 .models-model-catalog-footer {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 10px 14px;
-  border-top: 1px solid var(--color-vscode-border);
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 14px 12px;
 }
 
 .models-model-catalog-status {
   color: var(--color-vscode-muted);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 
-.models-model-catalog-actions {
-  flex-shrink: 0;
-  margin-top: 0;
-}
-
-@media (max-width: 480px) {
-  .models-model-catalog-footer {
-    align-items: stretch;
-    flex-direction: column;
+@media (max-height: 380px) {
+  .service-dialog.models-model-catalog-dialog {
+    --provider-connect-control-height: 28px;
   }
-
-  .models-model-catalog-actions {
-    width: 100%;
+  .models-model-catalog-dialog .provider-connect-header,
+  .models-model-catalog-search,
+  .models-model-catalog-footer {
+    padding-block: 5px;
+  }
+  .models-model-catalog-dialog .service-form-actions {
+    margin-top: 0;
+    padding-top: 5px;
   }
 }
 
@@ -1570,11 +1800,6 @@
   flex-direction: column;
   overflow-x: hidden;
   overflow-y: auto;
-  padding: 4px;
-  border: 1px solid color-mix(in srgb, var(--color-vscode-border-strong) 82%, transparent);
-  border-radius: var(--radius-card);
-  background: var(--color-vscode-widget-bg);
-  box-shadow: var(--shadow-popover);
 }
 
 .models-provider-context-menu {
@@ -1586,7 +1811,7 @@
   white-space: nowrap;
 }
 
-.models-context-menu-separator {
+.models-provider-actions-menu .models-context-menu-separator {
   height: 1px;
   margin: 4px 2px;
   background: color-mix(in srgb, var(--color-vscode-border-strong) 70%, transparent);
@@ -1594,6 +1819,9 @@
 
 .models-context-menu-item {
   width: 100%;
+}
+
+.models-provider-actions-menu .models-context-menu-item {
   border: 0;
   border-radius: var(--radius-inset);
   background: transparent;
@@ -1604,19 +1832,18 @@
   cursor: pointer;
 }
 
-.models-context-menu-item strong {
-  font-weight: 500;
-}
-
-.models-context-menu-item:hover,
-.models-context-menu-item:focus-visible {
+.models-provider-actions-menu .models-context-menu-item:is(:hover, :focus-visible) {
   background: var(--color-vscode-hover);
   outline: none;
 }
 
-.models-context-menu-item:disabled {
+.models-provider-actions-menu .models-context-menu-item:disabled {
   cursor: default;
   color: var(--color-vscode-muted);
+}
+
+.models-context-menu-item strong {
+  font-weight: 500;
 }
 
 .models-model-rename-dialog {
@@ -1626,7 +1853,7 @@
 
 .models-model-rename-hint {
   color: var(--color-vscode-muted);
-  font-size: 11px;
+  font-size: 12.5px;
 }
 
 .decision-provider {

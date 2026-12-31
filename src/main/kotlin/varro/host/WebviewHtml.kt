@@ -55,6 +55,18 @@ object WebviewHtml {
         body { background: var(--vscode-sideBar-background, #181818); }
         body.vscode-dark, body.vscode-high-contrast { color-scheme: dark; }
         body.vscode-light, body.vscode-high-contrast-light { color-scheme: light; }
+        /* Keep the fallback readable even if the webview stylesheet could not load. */
+        :where(.varro-startup-error) {
+          box-sizing: border-box;
+          display: grid;
+          place-content: safe center;
+          min-height: 100vh;
+          padding: 24px;
+          color: var(--vscode-foreground, #ccc);
+          font: 13.5px/20px var(--vscode-font-family, system-ui, sans-serif);
+        }
+        :where(.varro-startup-error h2) { font-size: 18px; }
+        :where(.varro-startup-error h2)::before { content: '!'; margin-right: 8px; }
         .varro-startup-loading {
           box-sizing: border-box;
           display: flex;
@@ -207,12 +219,15 @@ object WebviewHtml {
                 root.replaceChildren();
                 var fallback = document.createElement('div');
                 fallback.setAttribute('role', 'alert');
-                fallback.style.cssText = 'box-sizing:border-box;display:flex;min-height:100vh;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center;font-family:system-ui,sans-serif;color:var(--vscode-errorForeground,#f48771);background:var(--vscode-sideBar-background,#181818)';
-                var title = document.createElement('strong');
+                fallback.className = 'server-status-surface varro-startup-error';
+                var content = document.createElement('div');
+                content.className = 'server-status-content';
+                var title = document.createElement('h2');
                 title.textContent = 'Something went wrong';
-                var message = document.createElement('span');
+                var message = document.createElement('p');
                 message.textContent = 'Varro could not start. Reload the tool window to try again.';
-                fallback.append(title, message);
+                content.append(title, message);
+                fallback.append(content);
                 root.append(fallback);
               };
               var clearHandlers = function() {

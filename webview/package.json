@@ -20,10 +20,10 @@
   "dependencies": {
     "@solidjs/signals": "2.0.6",
     "@solidjs/web": "2.0.6",
-    "dompurify": "3.5.2",
+    "dompurify": "3.5.3",
     "highlight.js": "11.13.0",
     "jsonc-parser": "3.3.1",
-    "katex": "0.19.5",
+    "katex": "0.19.6",
     "marked": "18.4.5",
     "mermaid": "^13.0.0",
     "solid-js": "2.0.6"

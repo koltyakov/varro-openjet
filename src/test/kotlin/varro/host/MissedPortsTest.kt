@@ -140,12 +140,7 @@ class MissedPortsTest {
 
     @Test fun `recycle retains the complete tree and restore preserves session identities`() {
         val store = VarroStore().apply {
-            completedSessionUnreadIds = listOf("root", "child", "other")
-            sessionUnreadState = Json.obj(
-                "root" to Json.obj("unread" to true),
-                "child" to Json.obj("unread" to true),
-                "other" to Json.obj("unread" to true),
-            )
+            listOf("root", "child", "other").forEach { setUnreadCompletion(it, true) }
         }
         val sessions = linkedMapOf("root" to Json.obj("id" to "root", "directory" to "/workspace", "time" to JsonObject()),
             "child" to Json.obj("id" to "child", "parentID" to "root", "directory" to "/workspace", "time" to Json.obj("archived" to 50)))
@@ -174,8 +169,7 @@ class MissedPortsTest {
         assertFalse(trash.isHidden("other"))
         assertTrue(deleted.isEmpty())
         assertEquals(2, store.recycleBin[0].asJsonObject.arr("sessions")!!.size())
-        assertEquals(setOf("other"), store.sessionUnreadState.keySet())
-        assertEquals(listOf("other"), store.completedSessionUnreadIds)
+        assertEquals(1, store.unreadCompletionCount)
         trash.remove("root", true)
         assertFalse(trash.isHidden("root"))
         assertFalse(trash.isHidden("child"))
@@ -190,20 +184,13 @@ class MissedPortsTest {
         assertEquals(listOf("root"), deleted)
     }
 
-    @Test fun `unread reconciliation removes sessions missing from the catalog`() {
-        val store = VarroStore().apply {
-            sessionUnreadState = Json.obj(
-                "current" to Json.obj("kind" to "completed", "unread" to true),
-                "plan" to Json.obj("kind" to "plan-ready", "unread" to true),
-                "deleted" to Json.obj("kind" to "completed", "unread" to true),
-            )
-        }
-        store.completedSessionUnreadIds = listOf("current", "deleted")
-        store.retainSessionUnreadState(setOf("current", "plan"))
-        assertEquals(listOf("current"), store.completedSessionUnreadIds)
-        assertEquals(setOf("current", "plan"), store.sessionUnreadState.keySet())
-        store.removeSessionUnreadState(listOf("current"))
-        assertEquals(setOf("plan"), store.sessionUnreadState.keySet())
+    @Test fun `unread completions count each chat once until it is read or gone`() {
+        val store = VarroStore()
+        listOf("a", "b", "c", "a").forEach { store.setUnreadCompletion(it, true) }
+        assertEquals(3, store.unreadCompletionCount)
+        store.setUnreadCompletion("a", false)
+        store.forgetUnreadCompletions(listOf("b", "missing"))
+        assertEquals(1, store.unreadCompletionCount)
     }
 
     @Test fun `failed restore and failed permanent deletion retain tombstones`() {
@@ -545,7 +532,7 @@ class MissedPortsTest {
             assertEquals("/session", path)
             assertEquals(SessionPermissionRules.forMode("full").toJson(), body.asObjectOrNull().arr("permission"))
             Json.obj("id" to "child")
-        }, { _, _ -> "- [ ] Work" }, prepareTurn = { child, directory -> prepared += "$child $directory"; error("rules unconfirmed") }, pollMs = 1)
+        }, { _, _ -> "- [ ] Work" }, prepareTurn = { child, directory, _ -> prepared += "$child $directory"; error("rules unconfirmed") }, pollMs = 1)
         try {
             runner.handle("ralph/start", Json.obj("config" to config()))
             assertTrue(done.await(5, TimeUnit.SECONDS))
@@ -553,6 +540,161 @@ class MissedPortsTest {
             assertTrue(requests.none { "prompt" in it })
             assertTrue(run.get().arr("iterations")!!.all { it.asObjectOrNull().str("promptId") == null })
         } finally { runner.close() }
+    }
+
+    @Test fun `Ralph reports a prompt that certainly started no turn`() {
+        fun released(post: (() -> Unit) -> Unit): Boolean {
+            val done = CountDownLatch(1)
+            val prepared = AtomicReference<SessionSend>()
+            val released = AtomicReference<SessionSend>()
+            val runner = RalphRunner(JsonObject(), "/workspace", {}, { state ->
+                if (state.obj("runs").obj("manager").str("status") in setOf("done", "failed", "incomplete")) done.countDown()
+            }, { _, _, _, _ -> Json.obj("id" to "child") }, { _, _ -> "- [ ] Work" },
+                prepareTurn = { _, _, send -> prepared.set(send) },
+                turnNotSent = { child, send -> assertEquals("child", child); released.set(send) },
+                pollMs = 1, postPrompt = { _, _, _, check -> post(check) })
+            try {
+                runner.handle("ralph/start", Json.obj("config" to config()))
+                assertTrue(done.await(5, TimeUnit.SECONDS))
+                assertNotNull(prepared.get())
+                return released.get()?.also { assertSame(prepared.get(), it) } != null
+            } finally { runner.close() }
+        }
+        assertTrue(released { error("connection refused") })
+        assertTrue(released { check -> check(); error("400 Bad Request") })
+        assertTrue(released { check -> check(); throw varro.server.OpenCodeRequestException("refused", java.net.ConnectException()) })
+        // The answer was lost, so OpenCode may be running it.
+        assertFalse(released { check -> check(); error("timed out") })
+        assertFalse(released { check -> check(); throw varro.server.OpenCodeRequestException("reset", java.io.IOException("Connection reset")) })
+    }
+
+    @Test fun `Ralph fails a prompt that OpenCode reports as failed without a reply`() {
+        fun finished(status: (Int) -> String, reply: (Int) -> Boolean): JsonObject {
+            val done = CountDownLatch(1)
+            val last = AtomicReference<JsonObject>()
+            val polls = AtomicInteger()
+            val promptId = AtomicReference<String>()
+            lateinit var runner: RalphRunner
+            runner = RalphRunner(JsonObject(), "/workspace", {}, { state ->
+                val run = state.obj("runs").obj("manager")!!
+                if (run.str("status") != "running") { last.set(run.deepCopy()); done.countDown() }
+            }, { _, path, _, _ -> when (path) {
+                "/session" -> Json.obj("id" to "child")
+                "/session/status" -> Json.obj("child" to Json.obj("type" to status(polls.get())))
+                else -> Json.array(listOf(Json.obj("info" to Json.obj("id" to promptId.get(), "role" to "user"))) +
+                    if (!reply(polls.incrementAndGet())) emptyList() else listOf(Json.obj(
+                        "info" to Json.obj("id" to "a", "parentID" to promptId.get(), "role" to "assistant", "time" to Json.obj("completed" to 1)),
+                        "parts" to listOf(Json.obj("type" to "text", "text" to "test: PASS")))))
+            } }, { _, _ -> "- [ ] Work" }, pollMs = 1, timeoutMs = 3_000, postPrompt = { _, body, _, check ->
+                check()
+                promptId.set(body.str("messageID"))
+                runner.sessionFailed("other", Json.obj("name" to "OtherError"))
+                runner.sessionFailed("child", Json.obj("name" to "UnknownError", "data" to Json.obj("message" to "Agent not found\n    at prompt (server.js:1)")))
+                runner.sessionFailed("child", Json.obj("name" to "UnknownError"))
+            })
+            try {
+                runner.handle("ralph/start", Json.obj("config" to config().apply { addProperty("iterations", 1) }))
+                assertTrue(done.await(10, TimeUnit.SECONDS))
+                return last.get()
+            } finally { runner.close() }
+        }
+        val failed = finished({ "idle" }) { false }
+        assertEquals("failed", failed.str("status"))
+        assertEquals("Ralph prompt failed: Agent not found", failed.str("note"))
+        // OpenCode can compact a full context and go on, or save the reply just after the history was read.
+        assertNotEquals("failed", finished({ if (it < 5) "busy" else "idle" }) { it >= 5 }.str("status"))
+        assertNotEquals("failed", finished({ "idle" }) { it >= 2 }.str("status"))
+    }
+
+    @Test fun `an unread chat leaves the count while it is archived on both OpenCode versions`() {
+        val store = VarroStore().apply { setUnreadCompletion("a", true) }
+        fun receive(event: varro.server.ParsedServerEvent): Int {
+            event.archiveState?.let { (id, archived) -> store.setArchived(id, archived) }
+            return store.unreadCompletionCount
+        }
+        fun v1(time: JsonObject) = varro.server.ParsedServerEvent("session.updated", properties = Json.obj("info" to Json.obj("id" to "a", "time" to time)))
+        fun v2(type: String, data: JsonObject = Json.obj("sessionID" to "a")) = varro.server.ServerEvents.parse(varro.server.OpenCodeV2Events.project(
+            Json.obj("type" to type, "id" to "evt_1", "created" to 5, "data" to data), JsonObject()).single())!!
+        assertEquals(1, receive(v1(Json.obj("created" to 1))))
+        assertEquals(0, receive(v1(Json.obj("created" to 1, "archived" to 2))))
+        assertEquals(1, receive(v1(Json.obj("created" to 1))))
+        assertEquals(0, receive(v2("session.archived")))
+        // A rename of an archived V2 chat does not say that it is archived.
+        assertEquals(0, receive(v2("session.renamed", Json.obj("sessionID" to "a", "title" to "New"))))
+        assertEquals(1, receive(v2("session.unarchived")))
+        // A session list also tells, unless an event came after its request.
+        val before = varro.server.ReadOrder.next()
+        store.observeArchived("a", true, varro.server.ReadOrder.next())
+        assertEquals(0, store.unreadCompletionCount)
+        store.observeArchived("a", false, before)
+        assertEquals(0, store.unreadCompletionCount)
+        store.observeArchived("a", false, varro.server.ReadOrder.next())
+        assertEquals(1, store.unreadCompletionCount)
+    }
+
+    @Test fun `Ralph resume repairs in the session whose prompt was refused`() {
+        val run = Json.obj("config" to config().apply { addProperty("iterations", 1) }, "status" to "failed", "iterations" to listOf(Json.obj(
+            "index" to 1, "childSessionId" to "child", "status" to "running", "phase" to "repair", "repairSessionIds" to listOf("first", "second"),
+            "verification" to Json.obj("test" to "fail"), "filesChanged" to JsonArray())))
+        val prompted = java.util.concurrent.CopyOnWriteArrayList<String>()
+        val prompt = AtomicReference<String>()
+        val ended = CountDownLatch(1)
+        val runner = RalphRunner(Json.obj("manager" to run), "/workspace", {}, { state ->
+            if (state.obj("runs").obj("manager").str("status") in setOf("done", "incomplete", "failed")) ended.countDown()
+        }, { _, path, _, _ -> when (path) {
+            "/session/status" -> JsonObject()
+            "/session/second/message" -> Json.array(listOf(Json.obj("info" to Json.obj("id" to prompt.get(), "role" to "user")),
+                Json.obj("info" to Json.obj("id" to "a", "parentID" to prompt.get(), "role" to "assistant", "time" to Json.obj("completed" to 1)),
+                    "parts" to listOf(Json.obj("type" to "text", "text" to "test: PASS")))))
+            else -> error("Unexpected $path")
+        } }, { _, _ -> "- [ ] Work" }, pollMs = 1, postPrompt = { path, body, _, check -> check(); prompted += path; prompt.set(body.str("messageID")) })
+        try {
+            runner.handle("ralph/resume", Json.obj("managerSessionId" to "manager"))
+            assertTrue(ended.await(5, TimeUnit.SECONDS))
+            assertEquals(listOf("/session/second/prompt_async"), prompted.toList())
+        } finally { runner.close() }
+    }
+
+    @Test fun `Ralph resume starts over after a failed turn and resends a refused prompt`() {
+        fun resumed(fail: (RalphRunner) -> Unit): Pair<JsonObject, List<String>> {
+            val posts = java.util.concurrent.CopyOnWriteArrayList<String>()
+            val children = AtomicInteger()
+            val ended = java.util.concurrent.LinkedBlockingQueue<JsonObject>()
+            val prompts = java.util.concurrent.ConcurrentHashMap<String, String>()
+            lateinit var runner: RalphRunner
+            runner = RalphRunner(JsonObject(), "/workspace", {}, { state ->
+                // The last snapshot of a run comes after it is no longer active.
+                if (state.arr("activeIds")!!.isEmpty) state.obj("runs").obj("manager")?.takeIf { it.str("status") != "running" }?.let { ended.add(it.deepCopy()) }
+            }, { _, path, _, _ -> when {
+                path == "/session" -> Json.obj("id" to "child${children.incrementAndGet()}")
+                path == "/session/status" -> JsonObject()
+                else -> {
+                    val child = path.split('/')[2]
+                    val prompt = prompts[child]
+                    Json.array(listOfNotNull(prompt).flatMap { listOf(Json.obj("info" to Json.obj("id" to it, "role" to "user")),
+                        Json.obj("info" to Json.obj("id" to "a", "parentID" to it, "role" to "assistant", "time" to Json.obj("completed" to 1)),
+                            "parts" to listOf(Json.obj("type" to "text", "text" to "test: PASS")))) })
+                }
+            } }, { _, _ -> "- [ ] Work" }, pollMs = 1, timeoutMs = 3_000, postPrompt = { path, body, _, check ->
+                check()
+                posts += path.split('/')[2]
+                if (posts.size == 1) fail(runner) else prompts[path.split('/')[2]] = body.str("messageID")!!
+            })
+            try {
+                runner.handle("ralph/start", Json.obj("config" to config().apply { addProperty("iterations", 1) }))
+                assertEquals("failed", ended.poll(5, TimeUnit.SECONDS).str("status"))
+                ended.clear()
+                runner.handle("ralph/resume", Json.obj("managerSessionId" to "manager"))
+                return ended.poll(5, TimeUnit.SECONDS)!! to posts.toList()
+            } finally { runner.close() }
+        }
+        val (failed, failedPosts) = resumed { it.sessionFailed("child1", Json.obj("name" to "UnknownError")) }
+        assertEquals("child2", failedPosts[1])
+        assertNotEquals("failed", failed.str("status"))
+        assertEquals("failed", failed.arr("iterations")!![0].asJsonObject.str("status"))
+        val (refused, refusedPosts) = resumed { error("400 Bad Request") }
+        assertEquals("child1", refusedPosts[1])
+        assertNotEquals("failed", refused.str("status"))
     }
 
     @Test fun `Ralph recovery waits for persisted prompt instead of sending twice`() {

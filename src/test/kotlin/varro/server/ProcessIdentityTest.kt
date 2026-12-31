@@ -47,7 +47,7 @@ class ProcessIdentityTest {
     @Test fun `Windows probes reach PowerShell intact and return process identity`() {
         val identity = Windows { script ->
             when {
-                "GetOwnerSid" in script -> "S-1-5-21-1\r\nS-1-5-21-1"
+                "GetOwnerSid" in script -> "639335881915854690\r\n639335881915854690\r\nS-1-5-21-1\r\nS-1-5-21-1"
                 "ExecutablePath" in script -> "C:\\Program Files\\OpenCode\\opencode2.exe"
                 "CreationDate" in script -> "639335881915854690"
                 else -> error("Unexpected script: $script")

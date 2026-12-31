@@ -44,12 +44,27 @@ it('preserves busy send preferences and opt-in Auto approve dots in host config 
   const message = { type: 'config/update', payload: {
     desktopSessionPaneSide: 'right', defaultPermissionMode: 'auto',
     chatFontSize: 13, chatEditorFontSize: 12, chatFontFamily: 'default', showAutoApproveDots: true,
-    groupActiveEdits: true, answerScrollGestures: false,
+    groupActiveEdits: true, answerScrollGestures: false, autoHideScrollbar: true,
   } };
   for (const busySendMode of ['queue', 'steer', 'interrupt']) {
     const update = { ...message, payload: { ...message.payload, busySendMode } };
     expect(parseExtensionMessage(update)).toEqual(busySendMode === 'interrupt' ? message : update);
   }
+});
+
+it('accepts every chat and input width the settings page offers', () => {
+  // VarroSettings.kt lists the same values.
+  const base = {
+    desktopSessionPaneSide: 'right', defaultPermissionMode: 'auto',
+    chatFontSize: 13, chatEditorFontSize: 12, chatFontFamily: 'default',
+  };
+  const parse = (widths: object) => parseExtensionMessage({ type: 'config/update', payload: { ...base, ...widths } });
+  for (const chatMaxWidth of ['narrow', 'standard', 'wide', 'extraWide']) {
+    for (const composerMaxWidth of ['matchChat', 'compact', 'narrow', 'standard', 'wide']) {
+      expect(parse({ chatMaxWidth, composerMaxWidth })).toMatchObject({ payload: { chatMaxWidth, composerMaxWidth } });
+    }
+  }
+  expect(parse({ chatMaxWidth: '960px', composerMaxWidth: 'extraWide' })).toEqual({ type: 'config/update', payload: base });
 });
 
 it('keeps the draft tag beside each host attachment payload', () => {
@@ -97,6 +112,8 @@ it('matches the strings the Kotlin host uses for a withheld send and skill delet
   // PromptAdmissions.kt and ApiRoutes.kt repeat these.
   expect(STOPPED_BEFORE_ADMISSION).toBe('Stopped before sending.');
   expect(VARRO_API_ENDPOINTS.skill).toBe('/varro/skill');
+  expect(VARRO_API_ENDPOINTS.dictationPolish).toBe('/varro/dictation-polish');
+  expect(VARRO_API_ENDPOINTS.shellTitle).toBe('/varro/shell-title');
 });
 
 it('lists OpenJet and Varro recycle-bin entries together', () => {

@@ -52,7 +52,9 @@ Background updates apply only while a managed server is running and idle. They d
 3. Read the tool-window error and IDE log for startup output. A missing executable, early process exit, and incompatible server require different fixes.
 4. Reopen the project after changing the port. If the CLI path changes, restart the managed server. For an externally managed server, restart it from its owner.
 
-Varro connects to a healthy OpenCode server already listening at the configured address. Automatic selection can try subsequent ports after a collision; a fixed port never falls back. The server status shows the actual URL.
+Varro connects to a healthy OpenCode server already listening at the configured address, after [your approval](user-guide.md#connection-approval) if it may belong to someone else. Automatic selection can try subsequent ports after a collision; a fixed port never falls back. The server status shows the actual URL.
+
+If the message says that you have not approved the server, it runs as another OS user or Varro cannot verify its owner. This is expected for Docker on Linux. Choose **Restart OpenCode** to be asked again. See [connection approval](user-guide.md#connection-approval).
 
 If chat cannot authenticate with a provider, run `opencode auth login` or use `/connect` in chat. Provider authentication is separate from starting the local server.
 

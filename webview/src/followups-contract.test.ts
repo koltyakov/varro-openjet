@@ -3,10 +3,11 @@ import { parseExtensionMessage } from '../vendor/shared/extension-message';
 import { getFollowupActionTitle, parseFollowupSource, parseFollowupSuggestions } from '../vendor/shared/followups';
 import type { Message, Part } from '../vendor/shared/opencode-types';
 
-it.each([true, false])('accepts application follow-up preferences from the Kotlin host: %s', (followupsEnabled) => {
+it.each([true, false])('accepts application model-request preferences from the Kotlin host: %s', (followupsEnabled) => {
   const message = { type: 'config/update', payload: {
     desktopSessionPaneSide: 'right', defaultPermissionMode: 'auto', chatFontSize: 13,
     chatEditorFontSize: 12, chatFontFamily: 'default', followupsEnabled, followupModel: 'provider/model',
+    shellTitlesEnabled: followupsEnabled,
   } };
   expect(parseExtensionMessage(JSON.parse(JSON.stringify(message)))).toEqual(message);
 });

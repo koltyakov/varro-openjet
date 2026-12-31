@@ -1,6 +1,6 @@
 # OpenCode V2 support
 
-OpenJet supports V1 from 1.17.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `0153d9e7`, version 1.7.0. Tested baselines are V1 1.19.6 and V2 2.7.0. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
+OpenJet supports V1 from 1.17.0 and V2 from 2.0.6. The webview and shared sources were synced from Varro's `main` branch at `8c32ea43`, version 1.7.1. Tested baselines are V1 1.19.6 and V2 2.7.0. The Kotlin adapter handles released-server contracts, including generated skill, shell and synthetic transcript records. Synthetic text appears as automatic-action notices, except goal kickoffs, which appear as user prompts. Canonical subagent completion metadata produces linked subagent activities. Pending and running V2 patch calls render as active edits. Assistant history preserves automatic retry metadata for recovery notices. History attachments use deferred references with Kotlin-generated thumbnails and on-demand original reads. Chat annotations retain bounded display context before deferral. [Session cleanup and usage export](session-cleanup.md) preserve statistics and optional parent transcripts before confirmed deletions.
 
 V2 sessions support `/pause` and a Resume action in the transcript. Pausing parks queued messages and interrupts with `resume=false`. Pause markers persist in the shared Varro session annotations, and session summaries and usage reports exclude paused time. Commit-message generation uses the stateless endpoint when the server advertises it, falling back to a helper session when the endpoint or selected model is unavailable before generation starts.
 
@@ -5045,6 +5045,262 @@ with "OpenCode transport disposed". The restart screen never opened by itself, a
 in it did not restart the server. The check now runs first, and again after ownership is
 verified. `OpenCodeManagedServiceIntegrationTest` covers a refused and a completed restart
 on the published 2.7.0 server. The differences listed above still apply.
+
+### Follow-up to `3b5ed420`
+
+Reviewed Varro `0153d9e7..3b5ed420`. The Varro version, the OpenCode baselines and the
+support floors did not change.
+
+| Upstream change | OpenJet |
+| --- | --- |
+| Long pastes with names such as `@Alex` or `@team/pkg` collapse into a text chip | Vendored UI and `EditorIntegration.describeWithinRoots`. An older gap: `/varro/workspace-path/resolve` described a missing path instead of returning null, so such names became file chips and the paste would have stayed expanded |
+| The caret keeps its position when the composer refreshes, and Cmd+Up/Down moves it to the start or end of the draft | Vendored UI. See the difference below |
+| A Windows `.exe` server outlives the extension host | Not applicable. Node.js puts its children in a job that ends with it. The JDK starts processes without one, and the Windows run below confirmed that servers outlive the IDE |
+| Stopping a Windows launch ends its whole process tree | `OpenCodeProcess.stopProcess` already records the launcher's descendants before it stops them. Cleanup after a killed IDE now does the same |
+
+The default macOS keymap gives Cmd+Up to **Jump to Navigation Bar**, which takes the key before
+the chat. `DraftStartShortcut` claims it only while a composer has focus, including the side
+question box. `webview/src/draft-start.ts` reports that focus and replays the key. Cmd+Down is
+not bound to an enabled IDE action there and needs no change.
+
+A sandbox run on IDE 2026.2.2 for macOS checked the pastes and, with keys sent directly to
+the browser, the caret moves.
+
+#### Server lifecycle runs on Windows, macOS and Linux
+
+Checked with a headless IDE 2026.2.2 in an isolated folder on Windows 11 (x64), macOS
+(Apple silicon) and Ubuntu 26.10 (x64), with OpenCode 2.7.0 and 1.19.6. Each was started
+directly and through a launcher script (`.cmd` on Windows, `sh` on macOS and Linux). Chats used
+a local fake provider. The Kotlin tests also passed in a Linux container (ARM64).
+
+A started server and its running chat survive closing or killing the IDE. The next IDE manages
+the same server, Restart waits for running chats, and an idle restart replaces the whole process
+tree. A start that times out never leaves two servers, and a fixed port that is in use is
+reported and works after Retry.
+
+The first Windows run found four ways to leave an unmanaged or missing server when the project
+closed or the IDE died during startup. All are fixed. See
+[Interrupted startup](server-ownership.md#interrupted-startup).
+
+| Interruption | Checked | Result |
+| --- | --- | --- |
+| Project closes 0.1 to 3 s after the launch | 7 moments for each of 2.7.0, 2.7.0 through a launcher, and 1.19.6 | An unconfirmed server is stopped. A confirmed one stays and is managed after reopening |
+| IDE is killed 0 to 4 s after the launch | 8 moments for each of the same three | An unpublished server is replaced and a published one is kept. The next IDE has one managed server and can start a chat |
+
+On Linux, ten more close moments (0 to 450 ms) and five more kill moments (50 to 350 ms) for each
+of the three gave the same results. The version before the fix failed the kill checks there.
+
+Remaining limits:
+
+| Situation | Effect |
+| --- | --- |
+| The IDE dies in the instant between recording a launch and saving its PID | The next start can wait up to a minute, because a server may still appear. On Windows a server that does appear cannot be identified, so 2.7.0 runs unmanaged and 1.19.6 rejects the connection until that process is ended by hand. Servers that older OpenJet versions left on Windows behave the same way |
+| A launcher starts OpenCode and exits at once | On Windows the server is used but not managed, because it cannot be traced to the launch. On Linux the start fails with "The OpenCode server exited before it became healthy" and no server is left. If a launcher fails instead, helpers it had started keep running. None of this changed |
+| Linux desktop | The IDE ran without a window, and only on Ubuntu. Snap, Flatpak and Toolbox installs were not run |
+
+### Follow-up to `1644db97`
+
+Reviewed Varro `3b5ed420..1644db97`. The Varro version, the OpenCode baselines and the
+support floors did not change.
+
+| Upstream change | OpenJet |
+| --- | --- |
+| Finish dictation and clean up the text with a helper model (`POST /varro/dictation-polish`) | `DictationPolishService`, `ApiRoutes`, `RestProxy` and `OpenCodeHostServices`. V2 uses stateless generation. V1, or V2 without the model, uses a hidden session that is deleted afterwards. The model order is shared with the permission reviewer |
+| Hide dictation helper sessions, also after a reload and in local history | `InternalHelperSessions`, which `LocalSessionDirectories` reads too |
+| `varro.chat.maxWidth` and `varro.chat.inputMaxWidth` | **Maximum chat width** and **Maximum input width** in the settings page. They apply at once. Unknown values fall back to Standard and Match Chat |
+| A background service has a row above the input only while its card is not near the end of the chat | Vendored UI. `OpenCodeV2Adapter` now reports the `callID` of the tool call that started each process |
+| Context menus with platform colors | Vendored UI. See the difference below |
+| The web-search preference closes its database before it answers | Not needed. `WebSearchPreference` already closes the connection before it returns |
+| Test tooling, demo and AI-workflow changes | Not applicable |
+
+On macOS, upstream picks context menu colors from the system appearance. An IDE can be dark on a
+light desktop, and the embedded browser then reports a light system. `webview/src/host-theme.css`
+picks them from the IDE theme instead.
+
+The chat column is now 880 px by default, where it was 960 px. **Wide** restores the old width.
+
+A sandbox run on IDE 2026.2.2 for macOS with OpenCode 2.7.0 checked both settings, the menu
+colors, polishing (including Undo and Cancel) and a real background service. The dictation app
+was simulated in the page and the model was a local fixture. V1 polishing has unit tests only.
+
+### Follow-up to `c55284da`
+
+Reviewed Varro `1644db97..c55284da`. The Varro version, the OpenCode baselines and the
+support floors did not change. The checks against OpenCode 2.7.0 passed again.
+
+| Upstream change | OpenJet |
+| --- | --- |
+| Short descriptions of running shell commands (`POST /varro/shell-title`, `varro.shellTitles.enabled`) | `ShellTitleService`, `ApiRoutes`, `RestProxy`, `OpenCodeHostServices` and **Describe running commands in a few words** in the settings page. V2 only |
+| Titles that a tool reports for itself, kept across progress events and history reads | `OpenCodeV2Projection.toolTitle`, `OpenCodeV2Events`, `OpenCodeV2Adapter` and `StreamingToolContent` |
+| Dictation in side questions | Vendored UI. The host already handles its requests |
+| Status badge menu, ToDo mark on saved prompts, running tool count, shorter history reads during a turn | Vendored UI on existing routes |
+| **Always connect in this workspace** and `Varro: Forget Trusted Servers` (`trusted-servers.ts`, `server-connection-admission.ts`) | `ServerConnectionAdmission`, `TrustedServers`, `ServerConnectionPrompt` and **Tools > Varro > Forget Trusted Servers** |
+| Windows process test timing | Not applicable |
+
+A server that has just started can answer `404 Model not found` until its models are loaded.
+Upstream then leaves the command without a description. OpenJet waits up to five seconds for the
+model and asks once more, as follow-up suggestions already do.
+
+Connection approval was an older gap: OpenJet used any healthy server on its port. It now
+follows `server-connection-admission.ts` and `trusted-servers.ts`, with these differences:
+
+- Saved consent is also offered with an automatic port if automatic startup is off, because
+  OpenJet then always connects to port 4096.
+- An unapproved server gets a health request without a password first. Upstream includes one.
+- A server that matches a Varro lease skips the account lookup, which takes seconds on Windows.
+- Switching folders reopens the event stream without another question.
+
+See [connection approval](server-ownership.md#connection-approval).
+
+A sandbox run on IDE 2026.2.2 for macOS with OpenCode 2.7.0 checked descriptions of foreground and
+background commands, credential removal, the setting, the badge menu, the ToDo mark, menu colors and
+side question dictation. The dictation app was simulated in the page and the model was a local fixture.
+
+A second run checked approval against OpenCode 1.19.6: rejecting, connecting, a server restart, a
+second IDE session with the saved choice, and forgetting it. The owner was unknown because a second
+process listened on the same port over IPv6. Account inspection was also checked against servers of
+other accounts in a Linux container and against system processes on Windows.
+
+#### Connection approval on real hosts
+
+Checked with the packaged 0.21.0 plugin in IDE 2026.2.2 and OpenCode 1.19.6. A helper plugin inside
+the IDE pressed the buttons and keys and read the screens, so nobody used a mouse or keyboard.
+The results below were observed. The Wayland run covered only rejecting, connecting once and the
+saved choice.
+
+| Environment | Owner that Varro saw |
+| --- | --- |
+| Debian NAS with Docker 29.6.2. The IDE ran as a normal user and root's `docker-proxy` published the port | Unknown |
+| Windows 11. The IDE ran without administrator rights and a relay owned by SYSTEM held the port | Unknown |
+| Container on the NAS with the IDE as root and the server as another user | Another OS user |
+| Weston (native Wayland) in a container | Unknown |
+
+| Check | Result |
+| --- | --- |
+| Cancel and Enter | No connection, and the server keeps running. **Restart OpenCode** asks again. Escape did the same on Windows |
+| **Connect** | Covers one connection. Varro asks again after the server restarts |
+| **Always connect in this workspace** | Still connects without a question after the container restarts or is replaced, and in a new IDE session |
+| The IDE user takes over the server | Connects without a question |
+| Saved choice for an unknown owner, then a server of another account (`nobody`) on the same port | Connects without a question, because Varro cannot identify that owner either. The prompt warns about this |
+| Unknown owner, then the IDE user, then unknown again, with nothing saved (Windows) | Asks again |
+| Saved choice for one user, then a server of a second user (root IDE) | Asks again. After rejecting the second user, the first still connects without a question |
+| Server owned by root (root IDE) | Connects without a question |
+
+Three environments were not tested, so their behavior is only expected from the code:
+
+| Environment | Expected |
+| --- | --- |
+| A real GNOME desktop. The test machine's session did not answer new windows, so only Weston ran | The same prompt |
+| Windows with the IDE as administrator | A server of another account asks as "another OS user" |
+| The IDE as root directly on a Linux Docker host | No question, because root also owns `docker-proxy` |
+
+A change from SYSTEM to a third Windows account was also not tested.
+
+An earlier screenshot from Windows seemed to show the port cut off in the prompt. The prompt was
+fine. The screenshot helper painted a 100% layout at twice its size, which cut the text. On the real
+screen the whole address was visible at 100%, 125%, 150% and 200%. At 100% only 13 pixels were left,
+so an address of unknown ownership now has its own line. `ServerConnectionPromptTest` checks the
+longest port at each scale.
+
+During one NAS run OpenCode 1.19.6 stopped answering for about a minute while it installed an npm
+package. Varro then tried to start its own server on the occupied port and reported "The OpenCode
+server exited before it became healthy". This is older than connection approval and did not change.
+
+### Follow-up to `c736b833`
+
+Reviewed Varro `c55284da..c736b833`. The Varro version, the OpenCode baselines and the
+support floors did not change. The only dependency change is KaTeX 0.19.6.
+
+| Upstream change | OpenJet |
+| --- | --- |
+| V2 Auto approve keeps configured denials | `AutoPermissionRules`, `OpenCodeV2Adapter`, `SessionRules.prepareTurn` |
+| Reviews follow the rules of the agent that asked | `PermissionJudge.configuredDecision` |
+| V1 removes leftover agent rules before a send. A message that had to wait gets a new ID | `V1SessionRules.settle`, `SessionRules.prepareTurn`, `HeldBeforeAdmissionException`, `RestProxy`, `RalphRunner` |
+| A blank model is not a session's choice | `OpenCodeV2Projection.modelRef` |
+| Small models of the chat's own provider for short texts | `TextModelSelection`, used by commit messages, dictation cleanup, command descriptions and missing titles |
+| A refused server stays refused until the user acts | `OpenCodeServer.ensureStarted(askAgain)`, `VarroProjectService.awaitServer` |
+| A slow owner lookup is not an unknown owner | `ServerAccount.timedOut`, `ServerConnectionAdmission`, `ServerConnectionPrompt` |
+| `Forget Trusted Servers` is hidden while nothing is saved | The menu item is disabled instead |
+| Tokens used today in the status bar | `DailyUsage`, `DailyUsageWidget` and a setting under **Usage and Limits** |
+| No finished notifications from subagents after a reload | `AttentionNotifications`, `ProjectNotifications` |
+| Setup, recovery and notice styling, Alt-click in the status menu, scroll and loading fixes | Vendored UI and the startup fallback in `WebviewHtml` |
+| A walkthrough error no longer blocks the next attempt | Not needed. Errors are notifications here and never blocked it |
+
+Differences:
+
+- **Check again** repeats the lookup at once. Upstream repeats the whole start.
+- If the owner is found while the timeout question is open, OpenJet asks about that owner. Upstream
+  reports an error.
+- Generating a commit message now starts OpenCode if needed, as upstream does.
+- Judge reads run one after another with two seconds each. Upstream runs them in parallel.
+- OpenJet has no notification for a failed chat, so that part of the reload fix has no equivalent.
+
+`OpenCodeV2IntegrationTest` checks on the published server that Auto keeps a denial from the first
+request, applies one added later at the next send, and hides the carried rules from the UI.
+`OpenCodeV1IntegrationTest` checks that leftover agent rules are gone before another agent's message.
+Upstream's live checks of subagents, plugin reloads and the tool catalog have unit tests only or, for the
+tool catalog, no equivalent.
+
+A sandbox run on IDE 2026.2.2 for macOS with OpenCode 2.7.0 and a local fixture model checked the
+token widget (hidden before OpenCode runs, 0 at first, then the exact total of one reply), its click,
+its settings row and the chat view.
+
+A run of the packaged plugin on Windows 11 with OpenCode 1.19.6 and a server owned by SYSTEM checked the
+new prompt with automated input. The whole address was visible at 100%, 125%, 150% and 200%. After Cancel,
+opening the chat did not ask again, but **OpenCode Usage Report** did, once. **Forget Trusted Servers** was enabled
+only while a choice was saved. The question for a slow owner lookup has unit tests only.
+
+### Follow-up to `aee7cdb0`
+
+Reviewed Varro `c736b833..aee7cdb0`. Both commits change only the UI: steadier scroll positions while
+editing a message or opening a tool result, status colors in dark themes, and a larger spinner in the session
+menu. The host, shared protocol, configuration, dependencies and OpenCode baselines did not change.
+
+Two older OpenJet issues were fixed with it:
+
+- The status bar never showed unread replies, because it waited for a message that the UI no longer
+  sends. `VarroStore` now counts the chats that `session-unread-state/update` reports.
+- A Ralph prompt that OpenCode refused, or that failed before it was posted, no longer delays a later V1
+  message that must first remove leftover rules. `RalphRunner` reports it through `SessionRules.turnNotSent`.
+
+### Follow-up to `ff5d534f`
+
+Reviewed Varro `aee7cdb0..ff5d534f`. The one commit changes only `MessageList.tsx`: follow resumes when an open
+tool is removed and the last output is still in view. The host, shared protocol, configuration, dependencies and
+OpenCode baselines did not change.
+
+The real `RalphRunner` and `SessionRules` were run against OpenCode 1.19.6 and 1.17.0, and the plugin in a sandbox
+IDE 2026.2.2 on macOS with OpenCode 2.7.0 and 1.19.6. This found and fixed:
+
+- On V2, an unread chat stayed in the status bar count after it was archived. V2 reports `session.archived`,
+  and V1 `session.updated`. `ParsedServerEvent.archiveState` reads both. A restored chat counts again.
+- Ralph ignored `session.error` and showed "running" for up to 30 minutes after a prompt that failed before its
+  turn started. It now ends the run once the session is also idle without a reply at two checks in a row,
+  because OpenCode can recover from a reported error, such as a full context. **Resume** starts a new iteration
+  after a failed turn, and sends a refused prompt again.
+- On V1, a refused connection or an unknown agent still delayed a later message that must first remove leftover
+  rules. See `RestProxy.startedNoTurn` and `SessionRules.turnFailed`.
+
+### Follow-up to `d5f023d1`
+
+Reviewed Varro `ff5d534f..d5f023d1`:
+
+- On V1, a queued steer that never arrived gets a new message ID before it is sent again. `RestProxy.trackPrompt`
+  gives the new ID the Stop cutoff of the old one, so a Stop in another view still withholds it.
+- UI only: closing a tool that was opened while the chat still scrolled to it resumes follow, and skill settings
+  show the MCP server of a skill in a badge.
+
+Protocol, configuration, dependencies and OpenCode baselines are otherwise unchanged.
+
+### Varro 1.7.1: follow-up to `8c32ea43`
+
+Reviewed Varro `d5f023d1..8c32ea43`:
+
+- The new `autoHideScrollbar` setting is **Chat > Hide scrollbars in narrow chats and session lists**, off by
+  default. The host sends it on startup and with settings changes.
+- UI only: closing a tool ignores hidden parts and counts live text when it decides whether to resume follow, and
+  the session list has its own scrollbar and edge shades.
+- DOMPurify is 3.5.3. OpenCode baselines and server adapters did not change.
 
 ## Verification
 

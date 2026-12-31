@@ -36,8 +36,13 @@ class SessionRulesTest {
         var status = "idle"
         var now = 0L
         var onMessage: () -> Unit = {}
+        var sessionAgent = "build"
+        var undone = false
+        /** Runs while a held message waits. */
+        var onPause: () -> Unit = {}
         val rules = SessionRules({ version }, { it in busy }, { it in hidden },
-            { project -> assertEquals("project-1", project); approvals }, { text, warning -> notices += text to warning }, { now }, ::request)
+            { project -> assertEquals("project-1", project); approvals }, { text, warning -> notices += text to warning }, { now },
+            { now += TimeUnit.MILLISECONDS.toNanos(it); onPause() }, request = ::request)
 
         private fun request(method: String, path: String, body: JsonElement?, directory: String?): JsonElement? {
             assertEquals("/repo", directory)
@@ -46,7 +51,8 @@ class SessionRulesTest {
             val value = body.asObjectOrNull()
             when (name) {
                 "GET /session/status" -> return if (status == "idle") JsonObject() else Json.obj("session-1" to Json.obj("type" to status))
-                "GET /agent" -> return Json.array((agents ?: error("No agents")).map { Json.obj("permission" to it.toJson()) })
+                "GET /agent" -> return Json.array((agents ?: error("No agents")).mapIndexed { index, rules ->
+                    Json.obj("name" to listOf("build", "ask").getOrNull(index), "permission" to rules.toJson()) })
                 "GET /session?roots=true&limit=1000000" -> return Json.array(others + session())
                 "POST /session/session-1/abort" -> { status = "idle"; return Json.toElement(true) }
                 message -> {
@@ -72,14 +78,25 @@ class SessionRulesTest {
         }
 
         fun session() = Json.obj("id" to "session-1", "projectID" to "project-1", "directory" to "/repo", "title" to "Current",
-            "permission" to list.toJson(), "metadata" to metadata.deepCopy(), "agent" to "build",
-            "model" to Json.obj("id" to "model-1", "providerID" to "provider-1"))
+            "permission" to list.toJson(), "metadata" to metadata.deepCopy(), "agent" to sessionAgent,
+            "model" to Json.obj("id" to "model-1", "providerID" to "provider-1"),
+            "revert" to if (undone) Json.obj("messageID" to "message-1") else null)
 
-        fun select(mode: String) = rules.installMode("session-1", mode, agent.takeIf { mode == "default" }, "/repo")
+        fun select(mode: String, saved: List<PermissionRule> = agent) = rules.installMode("session-1", mode, saved.takeIf { mode == "default" }, "/repo")
         fun own() = rules.own("session-1", "/repo")
         fun save(vararg own: PermissionRule) = rules.update("session-1", own.toList(), agent, "/repo")
         fun approve(pattern: String = approval.pattern) = rules.allow("session-1", "bash", listOf(pattern), "/repo")
-        fun send() { rules.prepareTurn("session-1", "/repo"); synchronized(requests) { requests += "SEND" } }
+        fun send(sender: String = "build", messageID: String? = null, command: Boolean = false): Boolean {
+            val turn = SessionSend(Json.obj("agent" to sender, "messageID" to messageID), command, returnsHeld = messageID != null)
+            val held = rules.prepareTurn("session-1", "/repo", turn)
+            if (held && turn.returnsHeld) return true
+            sessionAgent = sender
+            synchronized(requests) { requests += "SEND" }
+            return held
+        }
+        fun sent() = requests.count { it == "SEND" }
+        /** The list that decides, without the rule that starts every replaced list. */
+        fun inForce() = list.filterNot { it.permission.startsWith("varro-rule-reset") }
         /** The turn of the last message was reported and has ended. */
         fun finishTurn() { status = "idle"; busy.clear(); rules.turnReported("session-1") }
 
@@ -216,7 +233,7 @@ class SessionRulesTest {
     }
 
     @Test fun `a removal from a running V1 turn finishes before the next message`() {
-        val server = Server(1, listOf(denial, removed))
+        val server = Server(1, listOf(denial, removed), agents = listOf(agent))
         server.status = "busy"
         server.save(denial)
         server.send()
@@ -341,15 +358,223 @@ class SessionRulesTest {
         assertFalse(Server(2, listOf(denial)).rules.limitV1Approval("session-1", "bash", listOf("npm run *"), "/repo"))
     }
 
-    @Test fun `V2 sends do not read the session first`() {
+    @Test fun `V2 sends without Auto rules only read the session`() {
         val server = Server(2, listOf(denial))
         server.send()
-        assertEquals(listOf("SEND"), server.requests)
+        assertEquals(listOf("GET /session/session-1", "SEND"), server.requests)
     }
 
     @Test fun `an id that is not a session is rejected before any request`() = both { version ->
         val server = Server(version)
         for (id in listOf("", "../config", "a/b")) assertThrows(IllegalArgumentException::class.java) { server.rules.own(id, "/repo") }
         assertTrue(server.requests.isEmpty())
+    }
+
+    @Test fun `the Auto rules are saved again before a send so V2 applies current denials`() = both { version ->
+        val server = Server(version, auto + approval)
+        server.send()
+        assertEquals(if (version == 2) listOf(auto + approval) else emptyList(), server.patches)
+        assertEquals(1, server.sent())
+        for (mode in listOf("full", "default")) {
+            val other = Server(version, SessionPermissionRules.forMode(mode))
+            other.send()
+            assertTrue(other.patches.isEmpty())
+        }
+        val failing = Server(2, auto).apply { rejectedUpdates = 1 }
+        assertThrows(IllegalStateException::class.java) { failing.send() }
+        assertEquals(0, failing.sent())
+    }
+
+    private val build = listOf(PermissionRule("*", "*", "allow"), PermissionRule("question", "*", "allow"))
+    private val ask = listOf(PermissionRule("*", "*", "allow"), PermissionRule("*", "*", "deny"), PermissionRule("read", "*", "allow"))
+    private fun withAgents(list: List<PermissionRule> = emptyList(), metadata: JsonElement = JsonObject()) =
+        Server(1, list, metadata, listOf(build, ask))
+
+    @Test fun `saved V1 agent rules do not apply to another agent`() {
+        for ((saved, to) in listOf(build to "ask", ask to "build")) {
+            val server = withAgents()
+            server.select("full")
+            server.select("default", saved)
+            server.save(denial, approval)
+            server.send(to)
+            assertEquals(listOf(denial, approval), server.inForce())
+            assertEquals(listOf(denial, approval), server.own())
+            assertTrue(server.messages.isEmpty())
+            assertTrue(server.requests.lastIndexOf(message) < server.requests.lastIndexOf("SEND"))
+            server.finishTurn()
+            server.send(to)
+            assertEquals(1, server.requests.count { it == message })
+        }
+        for (mode in listOf("auto", "full")) {
+            val server = withAgents()
+            server.select("default", ask)
+            server.select(mode)
+            server.save(denial)
+            server.send()
+            assertEquals(SessionPermissionRules.forMode(mode) + denial, server.inForce())
+        }
+    }
+
+    @Test fun `V1 agent rules of an older chat are found without a recorded end`() {
+        val metadata = Json.obj("varro" to Json.obj("permissionMode" to "default"))
+        val exact = withAgents(SessionPermissionRules.forMode("full") + build + approval, metadata)
+        exact.send("ask")
+        assertEquals(listOf(approval), exact.inForce())
+        // The agent changed since, so only denials are kept.
+        val changed = Server(1, listOf(PermissionRule("*", "*", "allow"), approval, denial), metadata, listOf(ask, ask))
+        changed.send("ask")
+        assertEquals(listOf(denial), changed.inForce())
+        val unknown = Server(1, SessionPermissionRules.forMode("full") + build, metadata)
+        assertThrows(IllegalStateException::class.java) { unknown.send("ask") }
+        assertEquals(0, unknown.sent())
+    }
+
+    @Test fun `a V1 message of another agent waits outside the lock until the running turn ends`() {
+        val server = withAgents()
+        server.send()
+        server.select("default", build)
+        var waits = 0
+        server.onPause = {
+            assertFalse(server.rules.locks.isBusy("session-1"))
+            if (++waits == 1) server.approve() else server.finishTurn()
+        }
+        assertTrue(server.send("ask"))
+        assertEquals(2, waits)
+        assertEquals(2, server.sent())
+        assertEquals(listOf(approval), server.inForce())
+    }
+
+    @Test fun `a held V1 message goes back to its sender and its renewed copy is sent at once`() {
+        val server = withAgents()
+        server.send()
+        server.select("default", build)
+        server.onPause = server::finishTurn
+        assertTrue(server.send("ask", "msg_before"))
+        assertEquals(1, server.sent())
+        assertTrue(server.inForce().isEmpty())
+        assertFalse(server.send("ask", "msg_after"))
+        assertEquals(2, server.sent())
+    }
+
+    @Test fun `a V1 message stops when the running turn does not end or the wait is cancelled`() {
+        val server = withAgents().apply { status = "busy" }
+        server.select("default", build)
+        assertThrows(IllegalStateException::class.java) { server.send("ask") }
+        assertEquals(TimeUnit.SECONDS.toNanos(10), server.now)
+        var cancelled = false
+        server.onPause = { cancelled = true }
+        assertThrows(java.util.concurrent.CancellationException::class.java) {
+            server.rules.prepareTurn("session-1", "/repo", SessionSend(Json.obj("agent" to "ask"), isCancelled = { cancelled }))
+        }
+        assertFalse(server.rules.locks.isBusy("session-1"))
+        assertEquals(0, server.sent())
+        assertFalse(message in server.requests)
+    }
+
+    @Test fun `a V1 message joins a running turn only when that has the same agent`() {
+        val same = withAgents()
+        same.send()
+        same.select("default", build)
+        assertFalse(same.send())
+        assertEquals(2, same.sent())
+        assertFalse(message in same.requests)
+
+        val other = withAgents()
+        other.send("ask")
+        other.select("default", build)
+        other.onPause = other::finishTurn
+        assertTrue(other.send())
+        assertTrue(other.inForce().isEmpty())
+    }
+
+    @Test fun `V1 messages with undone history stop unless the leftover rules are their agent's own`() {
+        val server = withAgents()
+        server.select("default", build)
+        server.undone = true
+        assertThrows(IllegalStateException::class.java) { server.send("ask") }
+        // A command can select another agent than it names.
+        assertThrows(IllegalStateException::class.java) { server.send(command = true) }
+        assertEquals(0L, server.now)
+        server.send()
+        assertEquals(1, server.sent())
+
+        // Subagents would get the denials of the other agent.
+        val inherited = withAgents()
+        inherited.select("default", ask)
+        inherited.select("default", build)
+        inherited.undone = true
+        assertThrows(IllegalStateException::class.java) { inherited.send() }
+    }
+
+    @Test fun `a V1 message that was never sent does not hold the next one`() {
+        val server = withAgents()
+        val turn = SessionSend(Json.obj("agent" to "build"))
+        server.rules.prepareTurn("session-1", "/repo", turn)
+        server.rules.turnNotSent("session-1", turn)
+        server.select("default", build)
+        assertFalse(server.send("ask"))
+        assertTrue(server.inForce().isEmpty())
+    }
+
+    @Test fun `a V1 turn that fails before it starts does not hold the next message`() {
+        val server = withAgents()
+        server.rules.prepareTurn("session-1", "/repo", SessionSend(Json.obj("agent" to "missing")))
+        server.select("default", build)
+        // The abort of the turn before it says nothing about this one.
+        server.rules.turnFailed("session-1", Json.obj("name" to "MessageAbortedError"))
+        assertThrows(IllegalStateException::class.java) { server.send("ask") }
+
+        val failed = withAgents()
+        failed.rules.prepareTurn("session-1", "/repo", SessionSend(Json.obj("agent" to "missing")))
+        failed.select("default", build)
+        failed.rules.turnFailed("session-1", Json.obj("name" to "UnknownError"))
+        assertFalse(failed.send("ask"))
+        assertTrue(failed.inForce().isEmpty())
+        failed.rules.turnReported("session-1")
+
+        // The second error of the failed start must not release the message that was just prepared.
+        fun error(message: String) = Json.obj("name" to "UnknownError", "data" to Json.obj("message" to message))
+        failed.rules.prepareTurn("session-1", "/repo", SessionSend(Json.obj("agent" to "ask")))
+        failed.rules.turnFailed("session-1", error("UnknownError\n    at prompt (server.js:1)"))
+        failed.select("default", build)
+        assertThrows(IllegalStateException::class.java) { failed.send("ask") }
+        // Another reason is a new failure.
+        failed.rules.turnFailed("session-1", error("Agent not found"))
+        assertFalse(failed.send("ask"))
+
+        // With two messages on their way, the error does not tell which one failed.
+        val both = withAgents()
+        both.rules.prepareTurn("session-1", "/repo", SessionSend(Json.obj("agent" to "missing")))
+        val second = SessionSend(Json.obj("agent" to "build"))
+        both.rules.prepareTurn("session-1", "/repo", second)
+        both.select("default", build)
+        both.rules.turnFailed("session-1", error("Agent not found"))
+        assertThrows(IllegalStateException::class.java) { both.send("ask") }
+        both.rules.turnNotSent("session-1", second)
+        both.rules.turnFailed("session-1", error("Agent not found"))
+        assertFalse(both.send("ask"))
+    }
+
+    @Test fun `a chat without messages takes the agent and model of its first message`() {
+        for (model in listOf("provider/model/x", Json.obj("providerID" to "provider", "modelID" to "model/x"))) {
+            var list = build
+            var placeholder: JsonObject? = null
+            var metadata = Json.obj("varro" to Json.obj("permissionMode" to "default",
+                "permissionRulesStart" to Json.obj("sessionID" to "new", "index" to build.size)))
+            val rules = SessionRules { method, path, body, _ ->
+                val value = body.asObjectOrNull()
+                if (path == "/session/status") return@SessionRules JsonObject()
+                if (method == "DELETE") return@SessionRules Json.toElement(true)
+                if (method == "POST") { placeholder = value; list = value.obj("tools")!!.keySet().map { PermissionRule(it, "*", "allow") } }
+                value.arr("permission")?.let { list = list + SessionPermissionRules.read(it) }
+                value.obj("metadata")?.let { metadata = it }
+                Json.obj("id" to "new", "permission" to list.toJson(), "metadata" to metadata)
+            }
+            rules.prepareTurn("new", "/repo", SessionSend(Json.obj("agent" to "ask", "model" to model, "variant" to "high")))
+            assertEquals("ask", placeholder.str("agent"))
+            assertEquals(Json.obj("providerID" to "provider", "modelID" to "model/x"), placeholder.obj("model"))
+            assertEquals("high", placeholder.str("variant"))
+            assertEquals(1, list.size)
+        }
     }
 }

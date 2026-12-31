@@ -6,6 +6,7 @@ import org.junit.Assume.assumeTrue
 import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
+import varro.host.toJson
 import varro.protocol.*
 import java.net.ServerSocket
 import java.nio.file.Files
@@ -83,6 +84,45 @@ class OpenCodeV2IntegrationTest {
             assertEquals(emptyList<varro.host.PermissionRule>(), rules.update(id, emptyList(), emptyList(), directory))
             assertEquals(emptyList<varro.host.PermissionRule>(), layers().own)
         } finally { transport.request("DELETE", "/session/$id", options = RequestOptions(directory = directory)) }
+    }
+
+    /** Auto rules follow the agent's, so the adapter repeats configured denials behind them. Nothing reports those as the user's. */
+    private fun verifyAutoDenials(transport: OpenCodeTransport, root: java.nio.file.Path) {
+        val workspace = Files.createDirectories(root.resolve("auto-denials"))
+        val file = workspace.resolve("opencode.json")
+        val options = RequestOptions(directory = workspace.toString())
+        fun rule(action: String, effect: String, resource: String = "*") = Json.obj("action" to action, "resource" to resource, "effect" to effect)
+        fun configure(vararg rules: JsonObject) = Files.writeString(file, Json.stringify(Json.obj("permissions" to rules.toList(),
+            "agents" to Json.obj("build" to Json.obj("permissions" to listOf(rule("websearch", "deny")))))))
+        configure(rule("mymcp_*", "deny"), rule("mymcp_read", "allow"), rule("read", "deny", "~/private/*"))
+        val auto = varro.host.SessionPermissionRules.forMode("auto")
+        val body = Json.obj("permission" to auto.toJson())
+        // The first request of this folder: OpenCode still loads its plugins and agents.
+        val created = transport.request("POST", "/session", body, options).data.asObjectOrNull()!!
+        val id = created.str("id")!!
+        fun stored() = transport.request("GET", "/api/session/$id", options = options).data.asObjectOrNull().obj("data").arr("permissions")!!
+        fun decide(action: String) = varro.host.NativePermissionRules.resolveAgent(stored(), action, listOf("*"))
+        fun hidden(session: JsonObject) {
+            assertFalse(varro.host.SessionPermissionRules.read(session.get("permission")).any { it.permission.contains("mcp_") || it.permission.startsWith("varro_auto") })
+            varro.host.SessionPermissionRules.split(session).let { assertEquals("auto", it.mode); assertTrue(it.own.isEmpty()) }
+        }
+        fun read() = transport.request("GET", "/session/$id", options = options).data.asObjectOrNull()!!
+        try {
+            hidden(created); hidden(read())
+            assertTrue(stored().size() > auto.size)
+            assertEquals("deny", decide("mymcp_echo"))
+            assertEquals("ask", decide("mymcp_read"))
+            assertEquals("ask", decide("othermcp_echo"))
+            // Every send saves the rules again, which applies denials that were configured meanwhile.
+            configure(rule("mymcp_*", "deny"), rule("othermcp_*", "deny"))
+            transport.request("POST", "/instance/dispose", options = options)
+            varro.host.SessionRules({ 2 }) { method, path, value, scope ->
+                transport.request(method, path, value, RequestOptions(directory = scope)).data
+            }.prepareTurn(id, workspace.toString())
+            assertEquals("deny", decide("mymcp_read"))
+            assertEquals("deny", decide("othermcp_echo"))
+            hidden(read())
+        } finally { transport.request("DELETE", "/session/$id", options = options) }
     }
 
     private fun verifyMcpDefaults(root: java.nio.file.Path, transport: OpenCodeTransport) {
@@ -337,9 +377,10 @@ class OpenCodeV2IntegrationTest {
             }
         }.apply { isDaemon = true; start() }
         val events = CopyOnWriteArrayList<com.google.gson.JsonElement>()
+        var listener: ((com.google.gson.JsonElement) -> Unit)? = null
         val permissionStore = varro.store.VarroStore()
         fun newTransport() = OpenCodeTransport({ "http://127.0.0.1:$port" }, { workspace.toString() },
-            { ServerStatus.Running("http://127.0.0.1:$port", EventStreamState.HEALTHY) }, { false }, {}, events::add,
+            { ServerStatus.Running("http://127.0.0.1:$port", EventStreamState.HEALTHY) }, { false }, {}, { events.add(it); listener?.invoke(it) },
             { password.get()?.let(OpenCodeConnection::authorization) }, root.resolve("annotations"),
             initialSavedPermissions = permissionStore.serverMemoryPermissions,
             persistSavedPermissions = { permissionStore.serverMemoryPermissions = it })
@@ -359,6 +400,7 @@ class OpenCodeV2IntegrationTest {
             }
             assertNotNull(password.get())
             verifySessionRules(transport, workspace)
+            verifyAutoDenials(transport, root)
             if (OpenCodeCli.compareVersions(version, "2.4.5") >= 0) verifySchedules(transport, workspace)
             if (OpenCodeCli.compareVersions(version, "2.0.27") >= 0) verifyMcpDefaults(root, transport)
             verifySymlinkedWorkspace(root, workspace, port, password, version)
@@ -493,6 +535,7 @@ class OpenCodeV2IntegrationTest {
             transport.request("PATCH", "/session/$id", Json.obj("title" to "Renamed", "permission" to listOf(Json.obj("permission" to "bash", "pattern" to "*", "action" to "ask"))))
             assertEquals("Renamed", transport.request("GET", "/session/$id").data.asObjectOrNull().str("title"))
             verifyArchive(transport, root, events, id)
+            verifyRalphFailure(transport, workspace) { listener = it }
             transport.request("POST", "/session/$id/prompt_async", Json.obj("noReply" to true, "parts" to listOf(Json.obj("type" to "text", "text" to "Pending input only; no provider request"))))
             val messages = transport.request("GET", "/session/$id/message?limit=10", options = RequestOptions(captureNextCursor = true)).data!!.asJsonArray
             assertTrue(messages.any { it.asObjectOrNull().arr("parts")?.any { it.asObjectOrNull().str("text") == "Pending input only; no provider request" } == true })
@@ -1100,7 +1143,7 @@ class OpenCodeV2IntegrationTest {
         assertNotNull(archived.obj("time").num("archived"))
         if (native) {
             assertTrue(archived.obj("time").num("archived")!! > 100)
-            waitFor { events.any { it.asObjectOrNull().str("type") == "session.archived" && it.asObjectOrNull().obj("properties").str("sessionID") == id } }
+            waitFor { events.any { ServerEvents.parse(it)?.archiveState == (id to true) } }
             assertTrue(transport.request("GET", "/session?archived=true").data!!.asJsonArray.any { it.asObjectOrNull().str("id") == id })
             val archivePath = "/session?limit=100&roots=true&archivedOnly=true"
             val roots = transport.request("GET", archivePath).data!!.asJsonArray
@@ -1114,7 +1157,7 @@ class OpenCodeV2IntegrationTest {
         }
         transport.request("PATCH", "/session/$id", Json.obj("time" to Json.obj("archived" to null)))
         assertNull(transport.request("GET", "/session/$id").data.asObjectOrNull().obj("time").num("archived"))
-        if (native) waitFor { events.any { it.asObjectOrNull().str("type") == "session.unarchived" && it.asObjectOrNull().obj("properties").str("sessionID") == id } }
+        if (native) waitFor { events.any { ServerEvents.parse(it)?.archiveState == (id to false) } }
     }
 
     private fun verifySavedPermission(transport: OpenCodeTransport, sessionID: String, reload: () -> OpenCodeTransport) {

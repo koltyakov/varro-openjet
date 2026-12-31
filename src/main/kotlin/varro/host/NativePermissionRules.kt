@@ -4,12 +4,15 @@ import com.google.gson.JsonArray
 import com.google.gson.JsonElement
 import varro.protocol.*
 
+internal data class NativePermissionRule(val action: String, val resource: String, val effect: String) {
+    fun toJson() = Json.obj("action" to action, "resource" to resource, "effect" to effect)
+}
+
 /** Native last-match semantics. Unknown rules cannot preserve an earlier grant. */
 internal object NativePermissionRules {
-    private data class Rule(val action: String, val resource: String, val effect: String)
-    private fun parse(value: JsonElement): Rule? {
+    fun parse(value: JsonElement?): NativePermissionRule? {
         val rule = value.asObjectOrNull()
-        return Rule(rule.str("action") ?: return null, rule.str("resource") ?: return null,
+        return NativePermissionRule(rule.str("action") ?: return null, rule.str("resource") ?: return null,
             rule.str("effect")?.takeIf { it in setOf("allow", "ask", "deny") } ?: return null)
     }
     private val windows = System.getProperty("os.name").lowercase().contains("windows")
@@ -24,7 +27,7 @@ internal object NativePermissionRules {
     }
 
     fun resolve(rules: JsonArray, action: String, resource: String): String? {
-        var last: Rule? = null
+        var last: NativePermissionRule? = null
         var matchedAllow = false
         for (value in rules) {
             val rule = parse(value) ?: return null
@@ -57,7 +60,7 @@ internal object NativePermissionRules {
         return effect
     }
 
-    private fun covers(existing: String, proposed: String): Boolean {
+    fun covers(existing: String, proposed: String): Boolean {
         val left = normalize(existing)
         val right = normalize(proposed)
         if (left == right || left == "*") return true
@@ -66,7 +69,7 @@ internal object NativePermissionRules {
         return right.startsWith(left.dropLast(1))
     }
 
-    private fun mayOverlap(left: String, right: String): Boolean {
+    fun mayOverlap(left: String, right: String): Boolean {
         val a = normalize(left)
         val b = normalize(right)
         if (a.none { it == '*' || it == '?' }) return matches(a, b)
@@ -136,12 +139,8 @@ internal object NativePermissionRules {
     fun overridesDenial(denials: List<PermissionRule>, permission: String, patterns: List<String>): Boolean =
         denials.any { rule -> rule.action == "deny" && patterns.any { mayOverlap(rule, PermissionRule(permission, it, "allow")) } }
 
-    /**
-     * The user's rules in a list that also has agent rules without a recorded end, as older Varro
-     * versions left it. When no agent matches exactly, its rules changed since. Rules that an agent
-     * still has are then not the user's.
-     */
-    fun withoutAgentRules(rules: List<PermissionRule>, agents: List<List<PermissionRule>>): List<PermissionRule> {
+    /** Where the last complete copy of an agent's rules ends in a list, or 0. */
+    fun agentRulesEnd(rules: List<PermissionRule>, agents: List<List<PermissionRule>>): Int {
         var end = 0
         for (agent in agents) {
             if (agent.isEmpty()) continue
@@ -150,6 +149,16 @@ internal object NativePermissionRules {
             } ?: continue
             end = maxOf(end, start + agent.size)
         }
+        return end
+    }
+
+    /**
+     * The user's rules in a list that also has agent rules without a recorded end, as older Varro
+     * versions left it. When no agent matches exactly, its rules changed since. Rules that an agent
+     * still has are then not the user's.
+     */
+    fun withoutAgentRules(rules: List<PermissionRule>, agents: List<List<PermissionRule>>): List<PermissionRule> {
+        val end = agentRulesEnd(rules, agents)
         if (end > 0) return rules.drop(end)
         val known = agents.flatten()
         return rules.filter { rule -> known.none(rule::isSame) }

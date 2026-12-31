@@ -104,24 +104,33 @@ function trackEditorLayoutSettling() {
 export function showBootstrapFailure(root: HTMLElement) {
   const fallback = document.createElement('div');
   fallback.setAttribute('role', 'alert');
-  fallback.style.cssText =
-    'box-sizing:border-box;display:flex;min-height:100vh;flex-direction:column;align-items:center;justify-content:center;gap:12px;padding:24px;text-align:center;font-family:system-ui,sans-serif;color:var(--vscode-errorForeground,#f48771);background:var(--vscode-sideBar-background,#181818)';
-
-  const title = document.createElement('strong');
+  fallback.className = 'server-status-surface varro-startup-error';
+  const content = document.createElement('div');
+  content.className = 'server-status-content';
+  const title = document.createElement('h2');
   title.textContent = 'Something went wrong';
-  const message = document.createElement('span');
+  const message = document.createElement('p');
   message.textContent = 'Varro could not start. Reload the sidebar to try again.';
   const button = document.createElement('button');
   button.type = 'button';
+  button.className = 'server-status-action-button';
   button.textContent = 'Reload sidebar';
   button.addEventListener('click', () => postMessage({ type: 'webview/reload' }));
-  fallback.append(title, message, button);
+  content.append(title, message, button);
+  fallback.append(content);
   root.replaceChildren(fallback);
 }
 
 export function bootstrap(root: HTMLElement) {
   const initialState = readInitialWebviewState();
   const isEditorSurface = initialState.webviewContext?.surface === 'editor';
+  // Menus follow the local webview even when the extension host runs remotely.
+  document.documentElement.classList.toggle(
+    'varro-macos',
+    /Macintosh|Mac OS X/.test(navigator.userAgent)
+  );
+  document.documentElement.dataset.chatMaxWidth = initialState.chatMaxWidth ?? 'standard';
+  document.documentElement.dataset.composerMaxWidth = initialState.composerMaxWidth ?? 'matchChat';
   if (
     initialState.chatFontSize !== undefined &&
     initialState.chatEditorFontSize !== undefined &&
@@ -177,7 +186,9 @@ export function bootstrap(root: HTMLElement) {
     disposeWebview();
     stopTrackingEditorLayout?.();
     stopSteppedAnimationClock();
-    document.documentElement.classList.remove(EDITOR_SURFACE_CLASS);
+    delete document.documentElement.dataset.chatMaxWidth;
+    delete document.documentElement.dataset.composerMaxWidth;
+    document.documentElement.classList.remove(EDITOR_SURFACE_CLASS, 'varro-macos');
   };
 }
 

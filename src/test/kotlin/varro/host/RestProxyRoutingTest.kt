@@ -27,10 +27,9 @@ class RestProxyRoutingTest {
         val records = mutableMapOf<String, JsonObject>()
         val observed = mutableMapOf<String, String>()
         var verified = true
-        /** V1 sends read the session first. */
-        var responder: (String, String, String?) -> JsonElement? = { method, path, _ ->
-            if (version == 1 && method == "GET" && path == "/session/ses_local") Json.obj("id" to "ses_local") else JsonArray()
-        }
+        var responder: (String, String, String?) -> JsonElement? = { _, _, _ -> JsonArray() }
+        /** The session that a send reads first, when [responder] has none. */
+        var sendSession: (String) -> JsonElement? = { Json.obj("id" to it) }
         var approval: varro.server.StandingApproval? = null
         var nextCursor: (String) -> String? = { null }
         val responses = mutableListOf<JsonObject>()
@@ -67,7 +66,10 @@ class RestProxyRoutingTest {
                     options.beforePrompt?.invoke()
                     calls += Call(method, path, options.directory, options.unscoped)
                     lastBody = body
-                    return OpenCodeResponse(responder(method, path, options.directory), if (options.captureNextCursor) nextCursor(path) else null)
+                    val answer = responder(method, path, options.directory)
+                    val id = Regex("^/session/(ses_\\w+)$").matchEntire(path)?.groupValues?.get(1)
+                        ?.takeIf { method == "GET" && answer.asObjectOrNull().str("id") == null }
+                    return OpenCodeResponse(id?.let(sendSession) ?: answer, if (options.captureNextCursor) nextCursor(path) else null)
                 }
                 return options.admitPrompt?.invoke(::wire) as? OpenCodeResponse ?: wire()
             }
@@ -110,6 +112,8 @@ class RestProxyRoutingTest {
             arrayOf(RestProxy.HostServices::class.java)) { _, method, args ->
             when (method.name) {
                 "clearFollowups" -> null
+                "polishDictation" -> Json.obj("text" to "Polished.", "directory" to args[1])
+                "shellTitle" -> Json.obj("title" to "Running tests", "directory" to args[1])
                 "openReferencedSession" -> (args[0] as JsonObject).let { opened += Triple(it.str("id"), it.bool("external"), args[1] as Boolean); null }
                 "globalConfigDirectory" -> temporary.root.toPath().resolve("config/opencode")
                 else -> error("Unexpected host service ${method.name}")
@@ -126,9 +130,10 @@ class RestProxyRoutingTest {
             queuedDispatchCurrent = { _, _, _ -> currentLease }, now = { now }, waitForClaim = { waitForClaim(it) },
             transfers = transfers, grants = grants, catalog = catalog, rejectionGuidance = { rejectionGuidance },
             setupGuides = setupGuides, openContextInspector = { inspector = it }, isPermissionAutomationLeaseCurrent = { it == 7L }, folders = folders,
-            promptAdmissions = admissions, completeQueuedDispatch = { _, success, rejected -> dispatches += success to rejected })
+            promptAdmissions = admissions, completeQueuedDispatch = { _, success, rejected -> dispatches += success to rejected; answeredAtDispatch = responses.size })
 
         val dispatches = mutableListOf<Pair<Boolean, Boolean>>()
+        var answeredAtDispatch = -1
         private var nextId = 1
 
         /** Sends one request and returns its `data`, or throws its `error`. */
@@ -211,6 +216,22 @@ class RestProxyRoutingTest {
         assertThrows(IllegalStateException::class.java) { f.send("POST", "$route?directory=/foreign") }
     }
 
+    @Test fun `running commands are described only in a folder this window may use`() {
+        val f = Fixture()
+        val body = Json.obj("command" to "npm test", "sessionID" to "ses_one")
+        assertEquals("/origin", f.send("POST", "/varro/shell-title?directory=%2Forigin", body).asObjectOrNull().str("directory"))
+        assertThrows(Exception::class.java) { f.send("POST", "/varro/shell-title?directory=%2Fother", body) }
+        assertTrue(f.calls.none { it.path.contains("shell-title") })
+    }
+
+    @Test fun `dictation is polished only in a folder this window may use`() {
+        val f = Fixture()
+        val body = Json.obj("text" to "um fix it", "before" to "", "after" to "")
+        assertEquals("/origin", f.send("POST", "/varro/dictation-polish?directory=%2Forigin", body).asObjectOrNull().str("directory"))
+        assertThrows(Exception::class.java) { f.send("POST", "/varro/dictation-polish?directory=%2Fother", body) }
+        assertTrue(f.calls.none { it.path.contains("dictation") })
+    }
+
     @Test fun `held Stop ends on successful steering resume only`() {
         val f = Fixture()
         val path = "/session/ses_local/resume-steering"
@@ -264,7 +285,7 @@ class RestProxyRoutingTest {
             Json.toElement(true)
         }
         f.send("POST", path, claim("b", "retry2"))
-        assertEquals(listOf(path, "/session/$id/abort"), f.calls.map { it.path })
+        assertEquals(listOf(path, "/session/$id/abort"), f.calls.filter { it.method == "POST" }.map { it.path })
         assertEquals(true, f.lastBody.asObjectOrNull().bool("hold"))
         assertTrue(f.prompts.isEmpty())
     }
@@ -298,7 +319,7 @@ class RestProxyRoutingTest {
             "body" to Json.obj("messageID" to "msg$id"), "queuedMessageDispatch" to Json.obj("itemId" to "item", "lease" to id)))
         f.inspect = { _, _ -> f.currentLease = false }
         send(1)
-        assertTrue(f.calls.isEmpty())
+        assertTrue(f.calls.none { it.method == "POST" })
         f.inspect = { _, _ -> }
         f.currentLease = true
         f.responder = { _, route, _ ->
@@ -503,6 +524,62 @@ class RestProxyRoutingTest {
         assertNull(fixture.lastBody)
     }
 
+    @Test fun `a quota continuation that waited for another turn gets a newer automatic ID`() {
+        for (held in listOf(false, true)) {
+            val f = Fixture(version = 1)
+            val model = Json.obj("providerID" to "fixture", "modelID" to "fixture")
+            val build = listOf(Json.obj("permission" to "*", "pattern" to "*", "action" to "allow"))
+            val session = f.session("ses_local", "/origin").apply {
+                add("model", Json.obj("providerID" to "fixture", "id" to "fixture", "modelID" to "fixture")); addProperty("agent", "build")
+            }
+            var statuses = Json.obj()
+            var statusReads = 0
+            f.responder = { method, path, _ ->
+                val body = f.lastBody.asObjectOrNull()
+                when {
+                    path == "/session/status" -> { if (++statusReads == 2) statuses = Json.obj(); statuses }
+                    path in listOf("/permission", "/question") -> JsonArray()
+                    path == "/agent" -> Json.array(listOf(Json.obj("name" to "build", "permission" to build)))
+                    path.contains("/message?") -> Json.array(listOf(Json.obj("info" to Json.obj("id" to "msg_quota", "sessionID" to "ses_local",
+                        "role" to "assistant", "error" to Json.obj("data" to Json.obj("statusCode" to 429, "message" to "Quota exhausted"))))))
+                    method == "DELETE" || path.endsWith("/prompt_async") -> Json.toElement(true)
+                    else -> {
+                        if (method == "POST") session.add("permission", Json.array(body.obj("tools")!!.keySet().map {
+                            Json.obj("permission" to it, "pattern" to "*", "action" to "allow") }))
+                        body.obj("metadata")?.takeIf { method == "PATCH" }?.let { session.add("metadata", it) }
+                        session.deepCopy()
+                    }
+                }
+            }
+            val send = f.proxy.prepareQuotaContinuation(Json.obj("sessionId" to "ses_local", "messageId" to "msg_quota", "directory" to "/origin",
+                "resetAt" to 1234, "agent" to "build", "model" to model)) { false }!!
+            val prepared = OpenCodeId.message()
+            if (held) {
+                // Another client's turn runs with rules that this agent does not have anymore.
+                statuses = Json.obj("ses_local" to Json.obj("type" to "busy")); statusReads = 0
+                session.add("permission", Json.array(listOf(Json.obj("permission" to "edit", "pattern" to "*", "action" to "allow"))))
+                session.add("metadata", Json.obj("varro" to Json.obj("permissionMode" to "default",
+                    "permissionRulesStart" to Json.obj("sessionID" to "ses_local", "index" to 1))))
+            }
+            send()
+            val id = f.lastBody.asObjectOrNull().str("messageID")!!
+            assertEquals("/session/ses_local/prompt_async", f.calls.last().path)
+            assertTrue(OpenCodeId.isAutomatic(id))
+            assertEquals(held, id > prepared)
+        }
+    }
+
+    @Test fun `a held queued message is released before its sender can claim it again`() {
+        val f = Fixture(version = 1)
+        f.sendSession = { null }
+        f.responder = { _, path, _ -> if (path == "/session/ses_local") throw varro.server.HeldBeforeAdmissionException() else Json.obj() }
+        f.proxy.handleRequest(Json.obj("id" to 1, "method" to "POST", "path" to "/session/ses_local/prompt_async",
+            "body" to Json.obj("messageID" to "msg1"), "queuedMessageDispatch" to Json.obj("itemId" to "item", "lease" to 1)))
+        assertEquals(varro.server.HeldBeforeAdmissionException.MESSAGE, f.responses.last().obj("payload").str("error"))
+        assertEquals(listOf(false to true), f.dispatches)
+        assertEquals(0, f.answeredAtDispatch)
+    }
+
     @Test fun `prompt forwarding applies the current rejection setting without changing existing system text`() {
         val fixture = Fixture()
         val body = Json.obj("system" to "Existing system text.")
@@ -544,7 +621,11 @@ class RestProxyRoutingTest {
             assertTrue(sidebar.calls.none { it.method == "POST" })
             // Nothing reached OpenCode, so the queue can offer the message again.
             assertEquals(listOf(false to true), sidebar.dispatches)
+            // A steer that gets a new ID after the Stop is still the send from before it.
+            sidebar.proxy.trackPrompt("msg_renewed", true, "msg_before")
             sidebar.proxy.trackPrompt("msg_before", false)
+            assertEquals("Stopped before sending.", runCatching { sidebar.send("POST", prompt, Json.obj("messageID" to "msg_renewed")) }.exceptionOrNull()?.message)
+            assertTrue(sidebar.calls.none { it.method == "POST" })
             sidebar.send("POST", prompt, Json.obj("messageID" to "msg_after"))
             assertEquals(1, sidebar.calls.count { it.method == "POST" })
         }
@@ -575,18 +656,51 @@ class RestProxyRoutingTest {
         }
     }
 
-    @Test fun `V1 sends stop when the session rules cannot be confirmed`() {
+    @Test fun `sends stop when the session rules cannot be confirmed`() {
         for (action in listOf("prompt_async", "command")) for (version in listOf(1, 2)) {
             val fixture = Fixture(version = version)
             fixture.send("POST", "/session/ses_local/$action", Json.obj())
-            assertEquals(if (version == 1) listOf("GET /session/ses_local", "POST /session/ses_local/$action") else listOf("POST /session/ses_local/$action"),
-                fixture.calls.map { "${it.method} ${it.path}" })
+            assertEquals(listOf("GET /session/ses_local", "POST /session/ses_local/$action"), fixture.calls.map { "${it.method} ${it.path}" })
             fixture.calls.clear()
             fixture.responder = { method, _, _ -> if (method == "GET") error("offline") else JsonArray() }
-            if (version == 2) fixture.send("POST", "/session/ses_local/$action", Json.obj())
-            else assertThrows(IllegalStateException::class.java) { fixture.send("POST", "/session/ses_local/$action", Json.obj()) }
-            assertEquals(version == 2, fixture.calls.any { it.method == "POST" })
+            fixture.sendSession = { null }
+            assertThrows(IllegalStateException::class.java) { fixture.send("POST", "/session/ses_local/$action", Json.obj()) }
+            assertFalse(fixture.calls.any { it.method == "POST" })
         }
+    }
+
+    @Test fun `a held V1 message is rejected for a new ID and only then sent`() {
+        val f = Fixture(version = 1)
+        val agents = listOf("build" to "allow", "ask" to "deny").map { (name, action) ->
+            Json.obj("name" to name, "permission" to listOf(Json.obj("permission" to "*", "pattern" to "*", "action" to action))) }
+        var rules = agents[0].arr("permission")!!
+        var metadata = Json.obj("varro" to Json.obj("permissionMode" to "default",
+            "permissionRulesStart" to Json.obj("sessionID" to "ses_local", "index" to 1)))
+        var busyReads = 1
+        f.sendSession = { null }
+        f.responder = { method, path, _ ->
+            val body = f.lastBody.asObjectOrNull()
+            when {
+                path == "/session/status" -> if (busyReads-- > 0) Json.obj("ses_local" to Json.obj("type" to "busy")) else Json.obj()
+                path == "/agent" -> Json.array(agents)
+                method == "DELETE" || path.endsWith("/prompt_async") -> Json.toElement(true)
+                else -> {
+                    if (method == "POST") rules = Json.array(body.obj("tools")!!.keySet().map { Json.obj("permission" to it, "pattern" to "*", "action" to "allow") })
+                    body.obj("metadata")?.takeIf { method == "PATCH" }?.let { metadata = it }
+                    Json.obj("id" to "ses_local", "agent" to "build", "directory" to "/origin", "permission" to rules, "metadata" to metadata,
+                        "model" to Json.obj("providerID" to "fixture", "id" to "fixture"))
+                }
+            }
+        }
+        val path = "/session/ses_local/prompt_async"
+        fun sent() = f.calls.count { it.path == path }
+        assertEquals("Another response finished first. Send the message again.", assertThrows(IllegalStateException::class.java) {
+            f.send("POST", path, Json.obj("messageID" to "msg_before", "agent" to "ask"))
+        }.message)
+        assertEquals(0, sent())
+        f.send("POST", path, Json.obj("messageID" to "msg_after", "agent" to "ask"))
+        assertEquals(1, sent())
+        assertEquals("msg_after", f.lastBody.asObjectOrNull().str("messageID"))
     }
 
     @Test fun `a V1 always reply becomes a single approval when it would override a deny rule`() {

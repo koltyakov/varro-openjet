@@ -56,225 +56,151 @@
     ]]></description>
 
     <change-notes><![CDATA[
+        <h3>0.21.x</h3>
+        <ul>
+            <li>Finish dictation with an AI cleanup that removes filler words and fixes grammar. Undo brings back your own words.</li>
+            <li>Dictate in side questions.</li>
+            <li>On OpenCode V2, long-running and background commands show a short description from a helper model. Turn it off under Utilities.</li>
+            <li>Right-click a status badge in the header to list the chats behind it and open one. Alt-click opens it in an editor tab.</li>
+            <li>Saving a paused prompt marks its chat as ToDo.</li>
+            <li>Varro asks before connecting to a server of another OS user, or one whose owner it cannot verify, such as Docker on Linux. Set a fixed port and choose "Always connect in this workspace" to approve it once.</li>
+            <li>On OpenCode V2, Auto approve keeps tools and skills blocked that your OpenCode config denies.</li>
+            <li>On OpenCode V1, switching agents after you select Default no longer carries over the previous agent's permissions.</li>
+            <li>Commit messages and other short texts use the newest small model of your chat's provider.</li>
+            <li>Show the tokens used today in the status bar. Turn it on under Usage and Limits.</li>
+            <li>Subagents that were running while the IDE reloaded no longer send finished notifications.</li>
+            <li>Set the maximum width of the chat and its input. The default is slightly narrower; choose Wide for the previous width.</li>
+            <li>On macOS, Cmd+Up jumps to the start of your draft.</li>
+            <li>Closing or losing the IDE while OpenCode starts no longer leaves a server that Varro cannot manage.</li>
+            <li>Fixed caret jumps and false file links in long pastes.</li>
+            <li>Editing a message or opening a long tool result no longer shifts the chat.</li>
+            <li>The status bar shows how many finished replies you have not read.</li>
+        </ul>
         <h3>0.20.x</h3>
         <ul>
-            <li>Dictate phrase by phrase with a local Hex model. Each phrase appears after a short pause while the microphone stays on.</li>
-            <li>Start or finish dictation with Ctrl+Alt+M (Control+Option+M on macOS), and dictate with Wispr Flow on macOS.</li>
-            <li>Stop also ends background commands and subagents, and names any that are still running. Automatic retries and Stop are coordinated between JetBrains IDEs and VS Code.</li>
-            <li>Choose the permission mode for chats started by other OpenCode clients. By default they copy the current chat's mode, which can be Full access.</li>
-            <li>Show SVG images in chat.</li>
-            <li>See which chats are open in editor tabs, and hide the sessions pane on wide layouts.</li>
-            <li>Show slow requests and reconnecting once, instead of in every open chat.</li>
-            <li>Open session summaries for very long chats, and count file edits made by subagents.</li>
-            <li>Usage reports credit compactions to the model that ran them.</li>
-            <li>Notify once when a chat moved to a folder that is open in another window.</li>
-            <li>Keep web access in the Ask agent with OpenCode 2.7.0. Its setting now says that web requests can change remote data.</li>
-            <li>Ask before a forced OpenCode restart interrupts running chats.</li>
-            <li>Return a chat to Default access when its new permission mode could not be saved completely.</li>
-            <li>Restart OpenCode when the last running chat finishes. The restart screen used to keep waiting.</li>
-            <li>Fix restarts that failed with "OpenCode transport disposed" unless they were forced.</li>
-            <li>Keep the model shown in the sessions pane when a chat without its own model opens in a new editor tab.</li>
-            <li>Keep following new output while the scrollbar is held at the bottom of a chat.</li>
-            <li>Continue an interrupted chat when its failed reply arrives after the error.</li>
-            <li>Without a local database, usage reports count chats up to 256 MiB and list any they had to leave out.</li>
-            <li>Session usage reports no longer warn about a usage log that OpenCode did return.</li>
-            <li>Keep expired chats in the recycle bin while they have OpenCode side threads.</li>
+            <li>Dictate phrase by phrase with local Hex or use Wispr Flow on macOS. Toggle dictation with Ctrl+Alt+M or Control+Option+M on macOS.</li>
+            <li>Stop ends background commands and subagents and lists any still running. JetBrains IDEs and VS Code coordinate stops and retries.</li>
+            <li>Set permissions for chats started by other OpenCode clients. By default, they inherit the current chat's mode, including Full access.</li>
+            <li>Chats revert to Default access if permission changes fail to save.</li>
+            <li>Ask keeps web access on OpenCode 2.7.0. The setting warns that requests can change remote data.</li>
+            <li>OpenCode restarts after active chats finish and asks before interrupting them.</li>
+            <li>View SVGs and long-chat summaries, see which chats are open in tabs and hide the sessions pane on wide screens.</li>
+            <li>Usage reports credit compactions to the correct model. Without a local database, they cover chats up to 256 MiB and list omissions.</li>
+            <li>Fixed duplicate alerts, scrolling and recovery after interrupted replies.</li>
         </ul>
         <h3>0.19.x</h3>
         <ul>
-            <li>Keep Claude Agent limits visible for up to a day when Anthropic refuses usage checks. Varro now checks about every five minutes, because frequent checks get refused for hours.</li>
-            <li>Open or minimize a side question with Ctrl+/ or Cmd+/ on OpenCode V2.</li>
-            <li>Keep your place in a chat when older messages load or a Retry button disappears.</li>
-            <li>List automatic compactions under Explored instead of between messages.</li>
-            <li>Load chats when OpenCode cannot identify the Git project, and bring worktree chats back once it can.</li>
-            <li>On OpenCode V2, signing in again after a sign-in failure replaces the failed sign-in instead of adding another.</li>
-            <li>Start new chats with your default agent when OpenCode is still loading a folder.</li>
-            <li>Return a command that failed to send to the composer.</li>
-            <li>Keep the deny rules you add to a chat when its permission mode changes or a broader approval is added.</li>
-            <li>Keep chat approvals when you send a message.</li>
-            <li>OpenCode V1 now needs 1.17.0 or newer, because older versions ignore a chat's deny rules in subagents.</li>
-            <li>Leave out time spent waiting for your answers from usage durations.</li>
-            <li>Count only active schedules in the composer.</li>
-            <li>Smoother scrolling when older messages load.</li>
-            <li>List chats saved under a symlinked folder path.</li>
-            <li>Show which chat sent a prompt, and click the sender to open it.</li>
+            <li>OpenCode V1 requires 1.17.0 or newer so subagents respect chat deny rules.</li>
+            <li>Chats retain deny rules across permission changes and approvals across messages.</li>
+            <li>On OpenCode V2, toggle side questions with Ctrl+/ or Cmd+/ and retry sign-in without duplicate entries.</li>
+            <li>Click a prompt's sender to open its chat. Find automatic compactions under Explored.</li>
+            <li>Varro checks Claude Agent limits about every five minutes and shows cached limits for up to a day if Anthropic refuses checks.</li>
+            <li>Usage time excludes waits for your replies. The composer counts only active schedules and restores unsent commands.</li>
+            <li>Fixed scroll jumps, default agent selection and missing chats in worktrees and symlinked folders.</li>
         </ul>
         <h3>0.18.x</h3>
         <ul>
-            <li>Share pinned chats and ToDo marks with Varro in VS Code and between projects. Chats deleted in VS Code also appear in the recycle bin here.</li>
-            <li>Stop a message that is still being sent before it reaches OpenCode.</li>
-            <li>Find a file in Worktree Files, reveal the open file, or view a worktree's uncommitted changes.</li>
-            <li>Delete MCP servers and skills from settings, or open a server's entry in its config file.</li>
-            <li>Keep an unsent draft with the chat it starts.</li>
-            <li>Keep pasted images in unsent drafts when the chat reloads or the IDE restarts.</li>
-            <li>Fix Reload sidebar leaving the chat unresponsive.</li>
+            <li>Sync pins and ToDo marks across projects and VS Code. Restore chats deleted in VS Code from the recycle bin.</li>
+            <li>Search worktree files and review uncommitted changes.</li>
+            <li>Remove MCP servers and skills in settings.</li>
+            <li>Cancel outgoing messages and keep pasted images in drafts across restarts.</li>
         </ul>
         <h3>0.17.x</h3>
         <ul>
-            <li>Fix chats failing on Windows with "Missing start identity for PID".</li>
-            <li>Optionally keep a separate unsent draft for each chat.</li>
-            <li>Open a terminal in a chat's folder, or browse a worktree's files without opening it as a project.</li>
-            <li>Keep replies unread while you are away from the IDE.</li>
-            <li>Find files with @ by typing letters from their name or path in order.</li>
+            <li>Save drafts per chat and keep replies unread while away.</li>
+            <li>Open a terminal in a chat's folder, browse worktrees and use fuzzy file search with @.</li>
+            <li>Fixed chat startup on Windows.</li>
         </ul>
         <h3>0.16.x</h3>
         <ul>
-            <li>Archive a folder's or worktree's chats in bulk. On OpenCode V2, remove a clean worktree from its group menu.</li>
-            <li>Clear Waiting once a woken turn has used its subagent's result.</li>
-            <li>Show full error details from a toast. Persistent reasoning now warns that a task can run for up to 24 hours and use much of your limits.</li>
-            <li>Group chats by Git worktree. Search for * to see only other worktrees or only nested folders.</li>
-            <li>Continue searching older chats without losing your place.</li>
-            <li>Keep link icons highlighted while selecting text or writing an annotation.</li>
-            <li>Browse archived chats separately and manage several sessions at once.</li>
-            <li>Hold Ctrl or Cmd and scroll over an answer to jump to its start or end.</li>
-            <li>Keep persistent OpenCode shells running when you stop a chat.</li>
-            <li>Fix spurious Ask agent warnings when changing settings on an attached server.</li>
-            <li>Set up OpenCode from chat, choose an installed copy, or try an available free model.</li>
-            <li>Start a chat with suggestions based on the current file, project and Git changes.</li>
-            <li>See token usage and the largest context categories in the OpenCode V2 context meter.</li>
-            <li>Keep pending permissions and questions visible when a Git worktree disappears.</li>
-            <li>Redo in a forked chat without starting a turn for the fork notice.</li>
-            <li>Keep your place while streaming, resizing the chat or expanding file previews.</li>
-            <li>Keep the reasoning summary visible after Stop, even if more progress arrives.</li>
-            <li>Check the requesting agent's permissions before Auto approve applies a saved shell or tool grant.
-                Turn on review dots in Permissions to see each decision.</li>
-            <li>Generate more specific titles for chats that start with screenshots.</li>
+            <li>Group chats by worktree, archive them in bulk and browse archived chats separately.</li>
+            <li>Set up OpenCode in chat and get prompt suggestions based on your files and Git changes.</li>
+            <li>On V2, remove clean worktrees and see what uses the most context.</li>
+            <li>Auto approve checks agent permissions before reusing grants. Review dots show each decision.</li>
+            <li>Stop keeps persistent shells running. Persistent reasoning warns about quota use and runs of up to 24 hours.</li>
+            <li>Hold Ctrl or Cmd and scroll to jump to either end of an answer.</li>
         </ul>
         <h3>0.15.x</h3>
         <ul>
-            <li>Composer tabs now show icons and highlight the selected tab.</li>
-            <li>Open HTML links at the cited section in an IDE preview.</li>
-            <li>Stop individual background jobs without reporting a missing shell to the agent on OpenCode 2.4.0 and later.</li>
-            <li>Show each schedule's location and last result in the list.</li>
-            <li>Keep the transcript steady during slow scrollbar drags and the model picker beside its button.</li>
-            <li>Choose whether Enter queues a follow-up or steers a running turn.</li>
-            <li>Prevent duplicate text after reconnects, stabilize long transcripts and count failed tools separately.</li>
-            <li>Keep paused steering messages separate from automatic sends. A failed quota journal write no longer delays other sessions.</li>
-            <li>Keep schedule controls and outdated-service stops tied to the server you selected.</li>
+            <li>Choose whether Enter queues a follow-up or steers the current turn.</li>
+            <li>View schedule locations and results. Stop individual background jobs on OpenCode 2.4.0+.</li>
+            <li>Open HTML previews at the cited section.</li>
+            <li>Fixed duplicate text after reconnects, scroll jumps and controls targeting the wrong server.</li>
         </ul>
         <h3>0.14.x</h3>
         <ul>
-            <li>Inspect and control existing OpenCode schedules from a native dialog or the composer count.</li>
-            <li>Opt into one automatic Continue after a quota reset, with durable no-replay admission.</li>
-            <li>Show Claude Agent reset grants and warn about outdated shared OpenCode services.</li>
-            <li>Allow longer side-question generation and retain cancellation through response reads.</li>
+            <li>Manage OpenCode schedules from the composer.</li>
+            <li>View Claude Agent reset grants and optionally resume once after a quota reset.</li>
+            <li>Get warnings about outdated shared OpenCode services.</li>
         </ul>
         <h3>0.12.x</h3>
         <ul>
-            <li>Edit plans before implementing, open summarized V2 plans, or hand a plan to a new chat
-                with a linked conversation and Markdown attachment.</li>
-            <li>Follow each agent's configured model, remember per-agent model choices, and preserve
-                the original agent when editing a prompt.</li>
-            <li>Add Yesterday usage reports based on the local calendar day and recorded per-follow-up
-                usage in V2 subagent task cards.</li>
-            <li>Keep unsent text across session navigation within each view and workspace, and restore
-                todos alongside the transcript.</li>
-            <li>Preserve pasted text and annotations through native V2 compaction and transcript export.</li>
-            <li>Respect effective native shell permission rules in Auto mode, avoid redundant saved grants,
-                and retain agent restrictions when configuration omits them.</li>
-            <li>Highlight recognized slash commands and improve inline editing, attachments and streaming scroll behavior.</li>
-            <li>Harden webview navigation and file access, store attachments privately, and keep project
-                UI state in the local workspace file.</li>
-            <li>Improve server restart and process cleanup, and protect retained conversations during trash cleanup.</li>
+            <li>Edit plans or send them to a new chat with a link to the original.</li>
+            <li>Remember model choices per agent and preserve drafts when switching chats.</li>
+            <li>View yesterday's usage and V2 subagent usage per follow-up.</li>
+            <li>Keep pasted text and annotations through V2 compaction and export.</li>
+            <li>Auto mode respects shell and agent restrictions. Varro limits webview file access and stores attachments privately.</li>
         </ul>
         <h3>0.11.x</h3>
         <ul>
-            <li>Show native V2 session goals with Pause, Resume, Clear and completed-goal Close controls
-                when supported. Start native commands such as <code>/goal</code> from a new chat.</li>
-            <li>Preview local Markdown images from open project folders and open their full-size originals.</li>
-            <li>Speed up V2 session summaries with bounded, read-only local history queries.</li>
-            <li>Keep verified moved conversations accessible even when their destination is not a Git worktree.</li>
-            <li>Sync pinned-session order across chat views and show clearer quota-reset estimates
-                and stale-data labels.</li>
-            <li>Improve large-transcript updates, streaming scroll stability, Markdown rendering and skill links.</li>
+            <li>Start <code>/goal</code> in a new chat and manage goals on supported V2 servers.</li>
+            <li>Preview local Markdown images and open them full size.</li>
+            <li>Sync pinned chat order, reopen moved chats and load V2 summaries faster.</li>
         </ul>
         <h3>0.10.x</h3>
         <ul>
-            <li>Manage MCP defaults, import JSON/JSONC, and open global or project configuration.</li>
-            <li>Sign in, sign out, or switch accounts for OAuth-enabled MCP servers.</li>
-            <li>Pin provider quotas to the status bar with custom names and optional rotation.</li>
-            <li>Add Hex dictation alongside Handy with automatic app discovery.</li>
-            <li>Copy follow-up suggestions or queue them paused without changing drafts.</li>
-            <li>Fix chat restoration, follow-up layout, subagent status, and settings-panel recovery.</li>
+            <li>Import MCP settings from JSON or JSONC and switch OAuth accounts.</li>
+            <li>Pin and rotate provider quotas in the status bar.</li>
+            <li>Dictate with Hex or Handy. Copy or queue suggestions without changing drafts.</li>
         </ul>
         <h3>0.9.x</h3>
         <ul>
-            <li>Archive and restore sessions across clients through native OpenCode V2 server support,
-                with local fallback for older servers.</li>
-            <li>Manage saved server allowances in Permissions, including editing when supported.
-                Keep management links after IDE restarts and follow changes made by other clients.</li>
-            <li>Preserve unrelated JSONC comments and formatting when saving project permissions.</li>
-            <li>Open Markdown file citations with line fragments at the referenced source line.</li>
-            <li>Preload and cache chat assets, batch browser updates and reduce repeated editor-context work.</li>
-            <li>Keep file searches and attachment actions off the chat message queue; include extensionless
-                files and path matches in search results.</li>
-            <li>Apply request cancellation and timeouts while reading server responses.</li>
-            <li>Preserve native model exclusions, keep global MCP forms out of session questions,
-                and update OpenCode Go quota polling.</li>
-            <li>Fix touch scrolling during streaming and composer feedback positioning.</li>
-            <li>Align OpenCode V2 support with 2.1.2, retaining support for V2 2.0.5 and V1 1.16.0 or newer.</li>
+            <li>Archive and restore chats across V2 clients or locally on older servers.</li>
+            <li>Manage saved server permissions and preserve JSONC comments when saving project rules.</li>
+            <li>Jump to cited source lines and search by path or extensionless filename.</li>
+            <li>Added OpenCode 2.1.2 support while retaining V2 2.0.5+ and V1 1.16.0+ compatibility.</li>
         </ul>
         <h3>0.8.x</h3>
         <ul>
-            <li>Ask V2 side questions with <code>/btw</code> without interrupting the running task.</li>
-            <li>Use native V2 commands and forms, navigate linked child tasks, and interrupt children
-                or let their parent continue in the background when supported.</li>
-            <li>Attach PDFs to models that support native PDF input, with validation before sending.</li>
-            <li>Control automatic active-file and problem attachments independently, while keeping manual attachments.</li>
-            <li>Track Handy dictation state and optionally show a usage histogram on the empty chat screen.</li>
-            <li>Read Codex quotas from an attached V2 server's active account and improve server-ownership recovery.</li>
-            <li>Fix excess scrolling space around summaries and diffs, and preserve queued-message retry identity.</li>
+            <li>On V2, ask side questions with <code>/btw</code>, use native commands and manage child tasks.</li>
+            <li>Attach PDFs to supported models and control automatic file and problem attachments separately.</li>
+            <li>Track Handy dictation, chat usage and the active V2 account's Codex quota.</li>
         </ul>
         <h3>0.7.x</h3>
         <ul>
-            <li>Inline prompt autocomplete with your chosen model; requires OpenCode V2 and an API key.</li>
-            <li>Automatic image-task delegation to a chosen vision agent, plus image previews and copying.</li>
-            <li>Shared OpenCode servers with VS Code Varro and safer restart recovery.</li>
-            <li>Keep read-only history links to moved conversations and open their destination folders.</li>
-            <li>Optional background alerts and sounds, with clearer task-progress indicators.</li>
-            <li>Remembered model preferences, Codex credit tracking and quota-reset reminders.</li>
+            <li>Autocomplete prompts with OpenCode V2 and an API key.</li>
+            <li>Route image tasks to a vision agent and share OpenCode servers with Varro in VS Code.</li>
+            <li>Enable background alerts, sounds and quota reminders. Track Codex credits.</li>
         </ul>
         <h3>0.6.x</h3>
         <ul>
-            <li>Keep drafts, attachments and model choices when a provider is unavailable; resume
-                cancelled work without duplicate prompts.</li>
-            <li>Status-bar connection details and warnings for outdated CLI or server versions.</li>
-            <li>Fixed streaming jumps and IME input; improved prompt navigation and model-speed labels.</li>
+            <li>Keep drafts, attachments and model choices during outages. Resume without duplicate prompts.</li>
+            <li>View connection details and version warnings in the status bar.</li>
         </ul>
         <h3>0.5.x</h3>
         <ul>
-            <li>Compress image attachments with size previews and an option to restore the original.</li>
-            <li>Reopen or implement skipped plans, and mark filtered session lists as read.</li>
-            <li>Clearer steering messages and more reliable timers, prompt history and diff scrolling.</li>
+            <li>Compress images, preview sizes and restore originals.</li>
+            <li>Reopen skipped plans and mark filtered chats as read.</li>
         </ul>
         <h3>0.4.x</h3>
         <ul>
-            <li>DataGrip context includes active datasources, SQL and related database objects.</li>
-            <li>Turn navigation with hover previews, custom agent icons and quota-expiration warnings.</li>
-            <li>Clearer provider errors and retry countdowns; improved scrolling and macOS editing shortcuts.</li>
+            <li>Include DataGrip data sources, SQL and database objects in chat.</li>
+            <li>Preview turns on hover, customize agent icons and get quota warnings.</li>
         </ul>
         <h3>0.3.x</h3>
         <ul>
-            <li>OpenCode V2 support alongside V1, automatic server discovery and V1 conversation import.</li>
-            <li>Pause and resume sessions, view costs including subagents, and paste long text or
-                matching editor and terminal selections as attachments.</li>
-            <li>Shared servers across Varro hosts, saved server credentials, optional TypeSafe Jev
-                permission review and controls for discovered local providers.</li>
+            <li>Connect to OpenCode V1 or V2, discover shared servers and import V1 chats.</li>
+            <li>Pause and resume chats, track subagent costs and attach editor or terminal selections.</li>
         </ul>
         <h3>0.2.x</h3>
         <ul>
-            <li>Support for JetBrains IDEs from 2025.2 without an upper build limit.</li>
-            <li>Model API pricing and provider quota details; permission prompts identify subagent requests.</li>
+            <li>Support for JetBrains IDEs 2025.2+.</li>
+            <li>View model prices, provider quotas and subagent permission requests.</li>
         </ul>
         <h3>0.1.x</h3>
         <ul>
-            <li>OpenCode chat for JetBrains IDEs with parallel sessions, plan and change review,
-                model and permission controls, and usage reports.</li>
-            <li>Detached chat windows and per-chat light/dark toggles.</li>
-            <li>Database schemas, selected rows and project problems as context; table drag-and-drop
-                and @ mentions.</li>
-            <li>Shared settings across JetBrains IDEs, a read-only Ask agent and synced session selections.</li>
-            <li>Fixed file drops and native editing shortcuts; improved streaming, diffs and scrolling.</li>
+            <li>Run parallel OpenCode chats in JetBrains IDEs, review plans and edits, and track usage.</li>
+            <li>Choose models and permissions, detach chats and attach database or project context.</li>
         </ul>
     ]]></change-notes>
 
@@ -331,6 +257,7 @@
         <toolWindow id="Varro Benchmark" anchor="right" canCloseContents="true"
                     factoryClass="varro.toolwindow.ScrollingBenchmarkToolWindowFactory"/>
         <statusBarWidgetFactory implementation="varro.toolwindow.VarroStatusWidgetFactory" id="VarroStatus"/>
+        <statusBarWidgetFactory implementation="varro.toolwindow.DailyUsageWidgetFactory" id="VarroDailyUsage"/>
         <statusBarWidgetFactory implementation="varro.toolwindow.ProviderLimitsWidgetFactory" id="VarroProviderLimits"/>
         <fileEditorProvider implementation="varro.host.VarroChatEditorProvider"/>
         <virtualFileSystem key="varro-chat" implementationClass="varro.host.VarroChatFileSystem" physical="false"/>
@@ -444,6 +371,11 @@
                     icon="AllIcons.Actions.Restart"
                     text="Restart OpenCode Server"
                     description="Restart the OpenCode server this IDE manages"/>
+
+            <action id="Varro.ForgetTrustedServers"
+                    class="varro.actions.ForgetTrustedServersAction"
+                    text="Forget Trusted Servers"
+                    description="Ask again before connecting to OpenCode servers this workspace always connects to"/>
 
             <action id="Varro.OpenDevTools"
                     class="varro.actions.OpenDevToolsAction"

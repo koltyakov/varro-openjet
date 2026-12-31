@@ -32,7 +32,6 @@ import varro.host.WalkthroughGit
 import varro.host.WalkthroughModel
 import varro.host.WalkthroughService
 import varro.host.WalkthroughTooLargeException
-import varro.server.ServerStatus
 import varro.settings.VarroSettings
 import java.util.concurrent.CancellationException
 import java.util.concurrent.atomic.AtomicBoolean
@@ -130,7 +129,7 @@ class WalkThroughChangesAction : AnAction(), DumbAware {
                     notify(project, "There are no textual changes to walk through.")
                     false
                 }
-                awaitServer(service, indicator)
+                service.awaitServer { check(indicator) }
                 // Size the request to the model, and refuse an oversized diff before spending a request.
                 val budget = Walkthrough.digestBudget(generator.readContextLimit(model, root,
                     varro.server.RequestOptions(directory = root, isCancelled = { cancelled(indicator) })))
@@ -201,12 +200,6 @@ class WalkThroughChangesAction : AnAction(), DumbAware {
         private fun check(indicator: ProgressIndicator) {
             indicator.checkCanceled()
             if (project.isDisposed) throw CancellationException("Project closed")
-        }
-
-        private fun awaitServer(service: VarroProjectService, indicator: ProgressIndicator) {
-            service.ensureServerStarted()
-            service.server.awaitStartup { check(indicator) }
-            check(service.server.currentStatus() is ServerStatus.Running) { "OpenCode is not running" }
         }
     }
 

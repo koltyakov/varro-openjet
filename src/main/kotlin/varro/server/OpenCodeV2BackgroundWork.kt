@@ -189,9 +189,9 @@ internal class OpenCodeV2BackgroundWork(private val now: () -> Long = System::cu
         BackgroundWorkSummary(it.command, it.kind, it.childSessionID)
     }
 
-    private fun summary(value: String?) = value?.take(512)?.replace(Regex("\\s+"), " ")?.trim()
+    private fun summarize(value: String?) = value?.let(::summary)
 
-    fun describeJob(job: JsonObject) = summary(when (job.str("kind")) {
+    fun describeJob(job: JsonObject) = summarize(when (job.str("kind")) {
         "shell" -> job.str("command")
         "subagent" -> job.text("title") ?: job.str("description")
         "codemode" -> job.text("title") ?: "Code Mode script"
@@ -200,6 +200,11 @@ internal class OpenCodeV2BackgroundWork(private val now: () -> Long = System::cu
 
     private fun shell(info: JsonObject, sessionID: String, directory: String?, service: Boolean) = Shell(
         sessionID, directory, info.obj("time").num("started")?.takeIf { it.isFinite() },
-        summary(info.str("command")), service,
+        summarize(info.str("command")), service,
     )
+
+    companion object {
+        /** The command as background rows know it: its start, on one line. */
+        fun summary(command: String): String = command.take(512).replace(Regex("\\s+"), " ").trim()
+    }
 }

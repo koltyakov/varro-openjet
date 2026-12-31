@@ -19,6 +19,20 @@ class OpenCodeV2BackgroundProcessTest {
         "cwd" to "/one", "pid" to 42, "time" to Json.obj("started" to 1000),
     )
 
+    @Test fun `processes name the tool call that started them`() {
+        val started = shell("started").apply { getAsJsonObject("metadata").apply { addProperty("callID", "call_one"); addProperty("persistent", true) } }
+        val invalid = shell("invalid").apply { getAsJsonObject("metadata").addProperty("callID", 7) }
+        val native = OpenCodeV2Adapter({ _, path, _, _ ->
+            OpenCodeResponse(if (path.substringBefore('?') == "/api/shell") Json.obj("data" to listOf(started, shell(), invalid)) else Json.obj("data" to Json.obj()))
+        }, OpenCodeV2SessionState(temporary.newFolder().toPath()))
+        val listed = native.request("GET", "/session/ses_one/background-process", null, RequestOptions(directory = "/one")).data.asArrayOrNull()!!
+            .map { it.asJsonObject }
+        assertEquals(true, listed[0].bool("service"))
+        assertEquals("call_one", listed[0].str("callID"))
+        assertFalse(listed[1].has("callID"))
+        assertFalse("the page rejects the whole list otherwise", listed[2].has("callID"))
+    }
+
     @Test fun `services persist across adapters and do not block or get stopped by abort`() {
         val state = OpenCodeV2SessionState(temporary.newFolder().toPath())
         val calls = mutableListOf<String>()

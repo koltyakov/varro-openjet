@@ -162,6 +162,13 @@ export function createMountBridgeOperations(deps: {
         },
         setConfig: (payload) => {
           applyChatFontConfig(payload);
+          const { dataset } = document.documentElement;
+          if (payload.chatMaxWidth && dataset.chatMaxWidth !== payload.chatMaxWidth) {
+            dataset.chatMaxWidth = payload.chatMaxWidth;
+          }
+          if (payload.composerMaxWidth && dataset.composerMaxWidth !== payload.composerMaxWidth) {
+            dataset.composerMaxWidth = payload.composerMaxWidth;
+          }
           if (payload.autoAttachProblems !== undefined) {
             appStore.setState(storePath('autoAttachProblems', payload.autoAttachProblems));
           }
@@ -179,6 +186,9 @@ export function createMountBridgeOperations(deps: {
           }
           if (payload.answerScrollGestures !== undefined) {
             appStore.setState(storePath('answerScrollGestures', payload.answerScrollGestures));
+          }
+          if (payload.autoHideScrollbar !== undefined) {
+            appStore.setState(storePath('autoHideScrollbar', payload.autoHideScrollbar));
           }
           if (payload.showChangedFiles !== undefined) {
             uiStore.setShowChangedFiles(payload.showChangedFiles);
@@ -201,6 +211,9 @@ export function createMountBridgeOperations(deps: {
           }
           if (payload.followupsEnabled !== undefined) {
             appStore.setState(storePath('followupsEnabled', payload.followupsEnabled));
+          }
+          if (payload.shellTitlesEnabled !== undefined) {
+            appStore.setState(storePath('shellTitlesEnabled', payload.shellTitlesEnabled));
           }
           if (payload.followupModel !== undefined) {
             appStore.setState(storePath('followupModel', payload.followupModel));
